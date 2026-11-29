@@ -1,24 +1,28 @@
 #!/bin/bash
-# Copy_File_Path.sh
-# 获取当前选中的文件或文件夹路径
+# 把当前选中的文件或文件夹路径复制到剪贴板。
+# CLOSE_AFTER：忘记点关闭时，多少秒后自己关掉。改成 0 就一直等到手动关闭。
+CLOSE_AFTER=8
 FILE_PATH="$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
-# 是否提醒
 zVerbose=1
 
-# 检查是否有选择的文件
-if [ -n "$FILE_PATH" ]; then
-    # 复制路径到剪贴板
-    # echo "$FILE_PATH" | xclip -selection clipboard
-    # sudo apt-get install wl-clipboard
-    # echo "$FILE_PATH" | wl-copy
-    # sudo apt-get install xsel
-    echo "$FILE_PATH" | xsel -b 
-    # 提示用户路径已复制
-    if [ "$zVerbose" -eq 1 ];then
-        zenity --info --text="路径已复制到剪贴板：\n$FILE_PATH"
-    fi
-else
-    # 提示用户没有选择任何文件
-    zenity --error --text="没有选择任何文件或文件夹。"
-fi
+tell() {
+  local kind="$1" text="$2"
+  local -a args=(--no-markup --width=520 "--${kind}" --text="$text")
+  if [[ "${CLOSE_AFTER:-0}" -gt 0 ]]; then
+    args+=(--timeout="$CLOSE_AFTER")
+  fi
+  zenity "${args[@]}" || true
+}
 
+if [[ -n "$FILE_PATH" ]]; then
+  if ! echo "$FILE_PATH" | xsel -b; then
+    tell error "复制失败。请先安装 xsel。"
+    exit 1
+  fi
+  if [[ "$zVerbose" -eq 1 ]]; then
+    tell info "路径已复制到剪贴板：
+$FILE_PATH"
+  fi
+else
+  tell error "没有选择任何文件或文件夹。"
+fi
