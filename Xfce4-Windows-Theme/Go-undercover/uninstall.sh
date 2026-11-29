@@ -53,17 +53,19 @@ session_remove() {
 					fi
 					;;
 				xcape)
-					if [[ -f "$win" ]] && grep -q "managed-by-go-undercover" "$win"; then
-						rm -f "$win"
-						pkill -x xcape 2>/dev/null || true
-						echo "已去掉单击 Win"
-					fi
+					# 旧版记录。现在单击 Win 已改成直接绑 Super。
 					;;
 			esac
 		done <"$stamp"
 		rm -f "$stamp"
 	elif [[ -f "$stamp" ]]; then
 		echo "快捷键记录还在，当前没有图形会话。登录后再运行一次 ./uninstall.sh 才会清掉。"
+	fi
+	# 旧版 xcape 自启动，不论 stamp 有没有都清。
+	if [[ -f "$win" ]] && grep -q "managed-by-go-undercover\|xcape" "$win"; then
+		rm -f "$win"
+		pkill -x xcape 2>/dev/null || true
+		echo "已去掉旧的 xcape 自启动"
 	fi
 	rm -f "${HOME}/.local/share/go-undercover/deploy.state"
 }
@@ -116,7 +118,7 @@ if [[ "${REMOVE_PACKAGES}" == "1" ]]; then
 	echo "正在删除额外软件包：${EXTRA_PACKAGES}"
 	apt-get remove -y $EXTRA_PACKAGES
 else
-	echo "软件包保留。要连 xcape、i3lock、flameshot 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
+	echo "软件包保留。要连 i3lock、flameshot 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
 fi
 
 echo "卸载完成。xfce4 本身还在。"

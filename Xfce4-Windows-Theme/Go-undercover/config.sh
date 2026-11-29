@@ -23,8 +23,9 @@ FIX_PANEL=1
 # 卸载时是否连软件包一起删。只影响下面 EXTRA_PACKAGES，不会卸载 xfce4。
 REMOVE_PACKAGES=0
 
-PACKAGES="xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-power-manager-plugins xfce4-notifyd python3-gi libnotify-bin fonts-liberation rsync xcape i3lock flameshot"
-EXTRA_PACKAGES="xcape i3lock flameshot"
+PACKAGES="xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-power-manager-plugins xfce4-notifyd python3-gi libnotify-bin fonts-liberation rsync i3lock flameshot"
+# 卸载时 REMOVE_PACKAGES=1 才删这些。不再依赖 xcape。
+EXTRA_PACKAGES="i3lock flameshot"
 
 # 快捷键总开关。0 = 一条都不动。
 # 每条再单独开关。命令在这台机器上不存在时，这一条会跳过。
@@ -67,9 +68,15 @@ SHORTCUT_MENU=1
 SHORTCUT_MENU_KEY='<Alt>F1'
 SHORTCUT_MENU_CMD='xfce4-popup-whiskermenu'
 
+# Win+D 显示桌面。这是窗口管理器动作，不是自定义命令。
 SHORTCUT_DESKTOP=1
 SHORTCUT_DESKTOP_KEY='<Super>d'
 SHORTCUT_DESKTOP_ACTION='show_desktop_key'
 
-# 单击 Win 打开 Whisker 菜单。会把 Ctrl+Esc 留给这个菜单。
+# 单击 Win 打开 Whisker。直接绑 Super_L，不用 xcape。
+# 右侧 Win 要不要一起绑，看 SHORTCUT_WIN_RIGHT。
 SHORTCUT_WIN=1
+SHORTCUT_WIN_KEY='Super_L'
+SHORTCUT_WIN_CMD='xfce4-popup-whiskermenu'
+SHORTCUT_WIN_RIGHT=1
+SHORTCUT_WIN_RIGHT_KEY='Super_R'
