@@ -1,9 +1,23 @@
 #!/bin/bash
 # 把当前选中的文件或文件夹路径复制到剪贴板。
 # CLOSE_AFTER：忘记点关闭时，多少秒后自己关掉。改成 0 就一直等到手动关闭。
+# 剪贴板工具按会话自动选：Wayland 用 wl-copy，X11 用 xsel/xclip。
 CLOSE_AFTER=8
 FILE_PATH="$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
 zVerbose=1
+
+_office_clip=""
+for _office_clip in \
+  "${HOME}/.local/share/nautilus/lib/Office/clipboard.sh" \
+  "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../clipboard.sh"
+do
+  if [[ -f "$_office_clip" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_clip"
+    break
+  fi
+done
+unset _office_clip
 
 tell() {
   local kind="$1" text="$2"
@@ -15,8 +29,12 @@ tell() {
 }
 
 if [[ -n "$FILE_PATH" ]]; then
-  if ! echo "$FILE_PATH" | xsel -b; then
-    tell error "复制失败。请先安装 xsel。"
+  if ! command -v office_clip_copy >/dev/null 2>&1; then
+    tell error "缺少 clipboard.sh。请重新运行 Office/0-Off-init.sh。"
+    exit 1
+  fi
+  if ! printf '%s' "$FILE_PATH" | office_clip_copy; then
+    tell error "复制失败。请安装 xsel、xclip 或 wl-clipboard。"
     exit 1
   fi
   if [[ "$zVerbose" -eq 1 ]]; then

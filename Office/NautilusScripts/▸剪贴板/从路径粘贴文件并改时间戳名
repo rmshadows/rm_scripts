@@ -6,8 +6,24 @@
 # 获取当前时间戳（格式: YYYYMMDD_HHMMSS）
 timestamp=$(date +"%Y%m%d_%H%M%S")
 
-# 获取剪贴板中的文件（使用 `xclip` 和 `xsel` 兼容不同系统）
-files=$(xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null)
+# 获取剪贴板中的路径（按会话自动选工具）
+_office_clip=""
+for _office_clip in \
+  "${HOME}/.local/share/nautilus/lib/Office/clipboard.sh" \
+  "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../../clipboard.sh"
+do
+  if [ -f "$_office_clip" ]; then
+    # shellcheck disable=SC1090
+    . "$_office_clip"
+    break
+  fi
+done
+unset _office_clip
+if command -v office_clip_paste >/dev/null 2>&1; then
+  files=$(office_clip_paste 2>/dev/null || true)
+else
+  files=$(xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true)
+fi
 
 # 确保获取到文件路径
 if [ -z "$files" ]; then

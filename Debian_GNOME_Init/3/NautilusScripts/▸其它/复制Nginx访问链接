@@ -92,17 +92,22 @@ done
 
 [[ ${#ALL_URLS[@]} -gt 0 ]] || die "没有生成任何链接"
 
-# 多行复制到剪贴板
+# 多行复制到剪贴板（按会话自动选工具）
+_office_clip=""
+for _office_clip in \
+  "${HOME}/.local/share/nautilus/lib/Office/clipboard.sh" \
+  "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../../clipboard.sh"
+do
+  if [[ -f "$_office_clip" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_clip"
+    break
+  fi
+done
+unset _office_clip
 CLIP_TEXT=$(printf '%s\n' "${ALL_URLS[@]}")
-if command -v wl-copy >/dev/null 2>&1; then
-    printf '%s\n' "$CLIP_TEXT" | wl-copy
-elif command -v xsel >/dev/null 2>&1; then
-    printf '%s\n' "$CLIP_TEXT" | xsel -b
-elif command -v xclip >/dev/null 2>&1; then
-    printf '%s\n' "$CLIP_TEXT" | xclip -selection clipboard
-else
-    die "需要 wl-copy / xsel / xclip 才能复制到剪贴板"
-fi
+command -v office_clip_copy >/dev/null 2>&1 || die "缺少 clipboard.sh。请重新运行 Office/0-Off-init.sh。"
+printf '%s\n' "$CLIP_TEXT" | office_clip_copy || die "复制失败。请安装 xsel、xclip 或 wl-clipboard。"
 
 MSG="已复制 ${#ALL_URLS[@]} 条链接（$BASE_URL）：\n\n$CLIP_TEXT"
 if [[ "$OUTSIDE" -eq 1 ]]; then

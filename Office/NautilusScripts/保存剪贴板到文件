@@ -20,6 +20,8 @@ is_image_file() {
 
 paste_image_wl() {
     local mime outfile="$1"
+    # X11 上 wl-paste 会连不上，先看会话再试
+    [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == "wayland" ]] || return 1
     command -v wl-paste &>/dev/null || return 1
     mime=$(wl-paste -l 2>/dev/null | grep -E '^image/' | head -n 1)
     [ -z "$mime" ] && return 1
@@ -80,8 +82,26 @@ if [ -n "$SAVED" ]; then
 fi
 rm -f "$IMG_CANDIDATE"
 
-# 2) 再试文本
-TEXT=$(xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true)
+# 2) 再试文本（按会话自动选工具）
+_office_clip=""
+for _office_clip in \
+  "${HOME}/.local/share/nautilus/lib/Office/clipboard.sh" \
+  "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../clipboard.sh"
+do
+  if [ -f "$_office_clip" ]; then
+    # shellcheck disable=SC1090
+    . "$_office_clip"
+    break
+  fi
+done
+unset _office_clip
+
+TEXT=""
+if command -v office_clip_paste >/dev/null 2>&1; then
+  TEXT=$(office_clip_paste 2>/dev/null || true)
+else
+  TEXT=$(xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true)
+fi
 if [ -n "$TEXT" ]; then
     OUT="$TARGET_DIR/${timestamp}.txt"
     printf '%s\n' "$TEXT" > "$OUT"
@@ -89,5 +109,5 @@ if [ -n "$TEXT" ]; then
     exit 0
 fi
 
-zenity --error --text="剪贴板里没有可用的图片或文本。\n\n图片请安装：xclip 或 wl-clipboard\n文本请安装：xclip 或 xsel"
+zenity --error --text="剪贴板里没有可用的图片或文本。\n\n请安装：xsel / xclip / wl-clipboard"
 exit 1
