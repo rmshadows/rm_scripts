@@ -120,9 +120,8 @@ session_apply() {
 			echo "已套用 Windows 外观。"
 		fi
 	fi
-	if [[ "${ADD_SHORTCUTS}" == "1" ]]; then
-		bash "$HERE/add-shortcuts.sh"
-	fi
+	# 里面先写窗口键（EASY_CLICK），再按 ADD_SHORTCUTS 决定要不要快捷键。
+	bash "$HERE/add-shortcuts.sh"
 }
 
 if [[ "${1:-}" == "--session" ]]; then

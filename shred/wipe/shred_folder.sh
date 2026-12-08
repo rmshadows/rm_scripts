@@ -3,7 +3,7 @@
 # 只处理文件内容；文件名 / journal 等元数据痕迹见同目录 ext4-find / ext4-wipe。
 # 依赖：coreutils 的 shred、find（Debian 默认就有）。
 #
-# 用法（在 shred/ 下）：
+# 用法（在 shred/wipe/ 下）：
 #   ./shred_folder.sh
 #   ./shred_folder.sh /path/to/dir
 #

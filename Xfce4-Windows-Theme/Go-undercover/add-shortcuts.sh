@@ -9,6 +9,7 @@ source "$HERE/config.sh"
 
 CHANNEL="xfce4-keyboard-shortcuts"
 STAMP="${HOME}/.local/share/go-undercover/managed-shortcuts.txt"
+EASY_STAMP="${HOME}/.local/share/go-undercover/easy-click.txt"
 # 旧版用 xcape 时留下的自启动，部署时清掉。
 OLD_XCAPE_DESKTOP="${HOME}/.config/autostart/xcape-whisker.desktop"
 
@@ -16,11 +17,6 @@ if [[ "$(id -u)" -eq 0 ]]; then
 	echo "快捷键要写到桌面用户。请不要用 root 运行本脚本。" >&2
 	echo "用桌面用户执行：sudo ./deploy.sh" >&2
 	exit 1
-fi
-
-if [[ "${ADD_SHORTCUTS:-1}" != "1" ]]; then
-	echo "快捷键总开关是关的，跳过。"
-	exit 0
 fi
 
 if [[ -z "${DISPLAY:-}" ]]; then
@@ -44,6 +40,45 @@ if [[ -z "$bus" || ! -S "$bus" ]]; then
 fi
 
 mkdir -p "$(dirname "$STAMP")" "${HOME}/.config/autostart"
+
+# 按住修饰键拖窗口。和快捷键总开关分开。
+apply_easy_click() {
+	local choice cur
+	choice="${EASY_CLICK:-Alt}"
+	case "$choice" in
+		off|0|"")
+			echo "窗口键  不改（EASY_CLICK=${choice:-off}）"
+			return 0
+			;;
+		Super|Alt|Hyper) ;;
+		*)
+			echo "窗口键  EASY_CLICK 只能是 Super、Alt、Hyper、off（当前 ${choice}）" >&2
+			return 0
+			;;
+	esac
+	cur=$(xfconf-query -c xfwm4 -p /general/easy_click 2>/dev/null || true)
+	if [[ "$cur" == "$choice" ]]; then
+		echo "已正确  窗口键 ${choice}"
+	elif [[ -z "$cur" ]]; then
+		xfconf-query -c xfwm4 -p /general/easy_click -n -t string -s "$choice" >/dev/null
+		echo "已添加  窗口键 ${choice}"
+	else
+		xfconf-query -c xfwm4 -p /general/easy_click -t string -s "$choice" >/dev/null
+		echo "已设置  窗口键 ${choice}  （原来是 ${cur}）"
+	fi
+	printf '%s\n' "$choice" >"$EASY_STAMP"
+	if [[ "$choice" == "Super" && ( "${SHORTCUT_WIN:-0}" == "1" || "${SHORTCUT_WIN_RIGHT:-0}" == "1" ) ]]; then
+		echo "提示    按住 Super 拖动窗口可以用。松手会再弹出 Whisker。"
+	fi
+}
+
+apply_easy_click
+
+if [[ "${ADD_SHORTCUTS:-1}" != "1" ]]; then
+	echo "快捷键总开关是关的，跳过。"
+	exit 0
+fi
+
 : >"$STAMP"
 
 have_cmd() {
@@ -52,7 +87,7 @@ have_cmd() {
 
 is_bad_cmd() {
 	case "$1" in
-		*kylin-screenshot* | *"/home/ryan/"* | */home/ryan/* | i3lock-fancy | "i3lock-fancy "*)
+		*kylin-screenshot* | *"/home/ryan/"* | */home/ryan/* | i3lock)
 			return 0
 			;;
 	esac

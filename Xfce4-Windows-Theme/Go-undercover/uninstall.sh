@@ -10,6 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/config.sh"
 
 STAMP_REL=".local/share/go-undercover/managed-shortcuts.txt"
+EASY_REL=".local/share/go-undercover/easy-click.txt"
 WIN_REL=".config/autostart/xcape-whisker.desktop"
 CHANNEL="xfce4-keyboard-shortcuts"
 
@@ -68,6 +69,20 @@ session_remove() {
 		echo "已去掉旧的 xcape 自启动"
 	fi
 	rm -f "${HOME}/.local/share/go-undercover/deploy.state"
+	local easy="${HOME}/${EASY_REL}" want cur
+	if [[ -f "$easy" && -S "/run/user/$(id -u)/bus" ]] && command -v xfconf-query >/dev/null 2>&1; then
+		want=$(head -n 1 "$easy")
+		cur=$(xfconf-query -c xfwm4 -p /general/easy_click 2>/dev/null || true)
+		if [[ -n "$want" && "$cur" == "$want" ]]; then
+			xfconf-query -c xfwm4 -p /general/easy_click -t string -s Alt >/dev/null
+			echo "已还原窗口键为 Alt"
+		else
+			echo "保留窗口键  （已经改成别的）"
+		fi
+		rm -f "$easy"
+	elif [[ -f "$easy" ]]; then
+		echo "窗口键记录还在，当前没有图形会话。登录后再运行一次 ./uninstall.sh 才会还原。"
+	fi
 }
 
 if [[ "${1:-}" == "--session" ]]; then
@@ -118,7 +133,7 @@ if [[ "${REMOVE_PACKAGES}" == "1" ]]; then
 	echo "正在删除额外软件包：${EXTRA_PACKAGES}"
 	apt-get remove -y $EXTRA_PACKAGES
 else
-	echo "软件包保留。要连 i3lock、flameshot 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
+	echo "软件包保留。要连 i3lock-fancy、flameshot 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
 fi
 
 echo "卸载完成。xfce4 本身还在。"
