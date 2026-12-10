@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# netswitch —— 网卡独立开关 / 自动连接控制（zenity 图形界面）
+#
+# 每块网卡一个开关的现成界面只有这两处，都会拖进整套桌面，国产系统上常和现有桌面冲突：
+#   GNOME：sudo apt install gnome-control-center
+#          gnome-control-center network
+#   KDE：  sudo apt install systemsettings plasma-nm
+#          systemsettings kcm_networkmanagement
+# 不装这两个桌面时，发行版里没有同等的按网卡开关面板。
+# nm-connection-editor（包 nm-connection-editor，GTK3，不依赖 GNOME/KDE 会话）
+# 只能按「连接配置」激活、断开和绑定网卡，没有每块网卡一个开关。
+# 托盘里的 nm-applet、nm-tray 也没有这个开关。
+# 所以本脚本是备用控制器：只要 NetworkManager 和 zenity，XFCE / Fluxbox 都能用。
+# 以后把本脚本做成轻量控制器；上面的 GNOME 命令留作能装 GNOME 时的现成界面。
+#
+# 现在已经能做：
+#   * 每个网卡单独 连接 / 断开
+#   * 一键“只用这块网卡”（自动断开其它网卡）
+#   * 单独设置某网卡的配置是否开机自动连接
+#   * 直接跳到该网卡的 nm-connection-editor 编辑界面
+#
+# 用法：netswitch            图形界面
+#       netswitch --dump     只打印网卡清单（调试用，不起界面）
+#
+set -uo pipefail
+
+APP="网卡控制"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+info() { zenity --info  --title="$APP" --width=460 --text="$1" 2>/dev/null; }
+fail() { zenity --error --title="$APP" --width=520 --text="$1" 2>/dev/null; }
+
+need_deps() {
+    local miss=()
+    have nmcli  || miss+=("network-manager")
+    have zenity || miss+=("zenity")
+    if [ ${#miss[@]} -gt 0 ]; then
+        echo "缺少依赖: ${miss[*]}" >&2
+        have zenity && fail "缺少依赖：${miss[*]}\n请先安装后再运行。"
+        exit 1
+    fi
+}
+
+state_cn() {
+    case "$1" in
+        connected)     echo "已连接" ;;
+        disconnected)  echo "未连接" ;;
+        unavailable)   echo "不可用(未插网线/未上电)" ;;
+        unmanaged)     echo "未托管(NM 不管)" ;;
+        connecting)    echo "连接中" ;;
+        deactivating)  echo "断开中" ;;
+        *)             echo "${1:-未知}" ;;
+    esac
+}
+
+type_cn() {
+    case "$1" in
+        ethernet) echo "有线" ;;
+        wifi)     echo "无线" ;;
+        *)        echo "$1" ;;
+    esac
+}
+
+# 列出 NM 管理的有线/无线设备：DEVICE:TYPE:STATE:CONNECTION
+devices() {
+    nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null \
+        | awk -F: '$2=="ethernet"||$2=="wifi"{print}'
+}
+
+# 该网卡上可用的连接配置（按 interface-name 绑定；未绑定接口的通用配置也列出）
+# 输出：UUID<TAB>名称<TAB>自动连接<TAB>是否通用
+bound_profiles() {
+    local dev="$1" uuid name type ifn ac
+    nmcli -t -f UUID,NAME,TYPE connection show 2>/dev/null |
+    while IFS=: read -r uuid name type; do
+        case "$type" in
+            802-3-ethernet|802-11-wireless) ;;
+            *) continue ;;
+        esac
+        ifn=$(nmcli -g connection.interface-name connection show "$uuid" 2>/dev/null)
+        ac=$(nmcli -g connection.autoconnect      connection show "$uuid" 2>/dev/null)
+        if [ "$ifn" = "$dev" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$uuid" "$name" "${ac:-?}" "精确"
+        elif [ -z "$ifn" ] && [ "$type" = "802-3-ethernet" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$uuid" "$name" "${ac:-?}" "通用"
+        fi
+    done
+}
+
+dump_rows() {
+    local first=TRUE dev type st conn
+    while IFS=: read -r dev type st conn; do
+        [ -z "${dev:-}" ] && continue
+        printf '%s|%s|%s|%s|%s\n' "$first" "$dev" "$(type_cn "$type")" "$(state_cn "$st")" "${conn:--}"
+        first=FALSE
+    done < <(devices)
+}
+
+pick_device() {
+    local -a rows=() names=()
+    local first=TRUE dev type st conn sel d
+
+    while IFS=: read -r dev type st conn; do
+        [ -z "${dev:-}" ] && continue
+        rows+=("$first" "$dev" "$(type_cn "$type")" "$(state_cn "$st")" "${conn:--}")
+        names+=("$dev")
+        first=FALSE
+    done < <(devices)
+
+    if [ ${#rows[@]} -eq 0 ]; then
+        fail "没有找到可管理的网卡。\n\n可能是 NetworkManager 未运行，或网卡处于 unmanaged 状态。"
+        return 1
+    fi
+
+    sel=$(zenity --list --radiolist --title="$APP" \
+            --text="选择要操作的网卡：" \
+            --column="" --column="网卡" --column="类型" --column="状态" --column="当前配置" \
+            --width=660 --height=300 --print-column=2 \
+            "${rows[@]}" 2>/dev/null) || return 1
+    [ -z "${sel:-}" ] && return 1
+
+    DEV=""
+    for d in "${names[@]}"; do
+        case "|$sel|" in
+            *"|$d|"*) DEV="$d"; break ;;
+        esac
+    done
+    [ -z "$DEV" ] && DEV="$sel"
+    return 0
+}
+
+nm_run() {   # 执行 nmcli，成功静默、失败弹窗
+    local out
+    if out=$("$@" 2>&1); then
+        return 0
+    else
+        fail "命令失败：$*\n\n$out"
+        return 1
+    fi
+}
+
+action_connect() {
+    nm_run nmcli device connect "$DEV" || return
+    info "已启用 $DEV"
+}
+
+action_disconnect() {
+    nm_run nmcli device disconnect "$DEV" || return
+    info "已断开 $DEV"
+}
+
+action_only_this() {
+    local d line
+    while IFS=: read -r d _; do
+        [ "$d" = "$DEV" ] && continue
+        nmcli device disconnect "$d" >/dev/null 2>&1
+    done < <(devices)
+    nm_run nmcli device connect "$DEV" || return
+    info "已切到 $DEV，其它网卡已断开"
+}
+
+action_autoconnect() {   # $1 = yes|no
+    local val="$1" list uuid name
+    list=$(bound_profiles "$DEV")
+    if [ -z "$list" ]; then
+        fail "$DEV 上还没有连接配置，\n请先用“打开完整连接编辑器”新建一个。"
+        return
+    fi
+
+    # 只有一个配置就直接用；多个让用户挑
+    if [ "$(printf '%s\n' "$list" | wc -l)" -gt 1 ]; then
+        uuid=$(printf '%s\n' "$list" |
+                awk -F'\t' '{printf "%s|%s|%s|%s\n",$1,$2,($3=="yes"?"是":"否"),$4}' |
+                zenity --list --title="$APP" \
+                       --text="要修改哪个配置的“开机自动连接”？" \
+                       --column="UUID" --column="配置名" --column="当前自动连接" --column="作用范围" \
+                       --print-column=1 --width=640 --height=280 2>/dev/null) || return
+        [ -z "${uuid:-}" ] && return
+    else
+        uuid=$(printf '%s\n' "$list" | awk -F'\t' '{print $1; exit}')
+    fi
+
+    name=$(printf '%s\n' "$list" | awk -F'\t' -v u="$uuid" '$1==u{print $2}')
+    nm_run nmcli connection modify "$uuid" connection.autoconnect "$val" || return
+    if [ "$val" = yes ]; then
+        info "已开启开机自动连接：\n${name:-$uuid}"
+    else
+        info "已关闭开机自动连接：\n${name:-$uuid}"
+    fi
+}
+
+action_edit() {
+    local uuid
+    uuid=$(nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null |
+           awk -F: -v d="$DEV" '$2==d{print $1; exit}')
+    if [ -z "$uuid" ]; then
+        uuid=$(bound_profiles "$DEV" | awk -F'\t' '$4=="精确"{print $1; exit}')
+    fi
+    if [ -z "$uuid" ]; then
+        have nm-connection-editor || { fail "未安装 nm-connection-editor"; return; }
+        nm-connection-editor &
+        return
+    fi
+    have nm-connection-editor || { fail "未安装 nm-connection-editor\n(apt install network-manager-gnome)"; return; }
+    nm-connection-editor --edit="$uuid" &
+}
+
+menu_loop() {
+    local choice
+    while true; do
+        pick_device || return 0
+        choice=$(zenity --list --title="$APP - $DEV" --text="对 <b>$DEV</b> 执行：" \
+                    --column="操作" --width=520 --height=330 \
+                    "启用 / 连接" \
+                    "断开 / 禁用" \
+                    "只启用这块网卡（断开其它网卡）" \
+                    "开机自动连接 → 开启" \
+                    "开机自动连接 → 关闭" \
+                    "编辑这块网卡的连接设置…" \
+                    "打开完整连接编辑器" \
+                    2>/dev/null) || return 0
+
+        case "$choice" in
+            "启用 / 连接")                       action_connect ;;
+            "断开 / 禁用")                       action_disconnect ;;
+            "只启用这块网卡（断开其它网卡）")    action_only_this ;;
+            "开机自动连接 → 开启")               action_autoconnect yes ;;
+            "开机自动连接 → 关闭")               action_autoconnect no ;;
+            "编辑这块网卡的连接设置…")           action_edit ;;
+            "打开完整连接编辑器")                have nm-connection-editor && nm-connection-editor & ;;
+            *)                                    return 0 ;;
+        esac
+    done
+}
+
+need_deps
+if [ "${1:-}" = "--dump" ]; then
+    printf '%-6s %-22s %-6s %-10s %s\n' "选中" "网卡" "类型" "状态" "当前配置"
+    dump_rows
+    exit 0
+fi
+menu_loop

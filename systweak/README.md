@@ -46,7 +46,7 @@
 | `lightdm-gtk-background.sh` | 设置 LightDM GTK greeter 背景图 | 好（还原 conf） |
 | `wechat-recv-writable.sh` | GNOME：Alt+Shift+M 把微信接收文件目录设为可写（自动发现账号） | 好（还原原快捷键） |
 | `udisks-automount.sh` | 交互控制分区/整盘自动挂载：读写、只读、不自动、忽略（udev + udisks2；可选 GNOME 全局开关） | 好（删规则/清策略） |
-| `autostart-apps.sh` | 打开用户级/系统级自启动文件夹；开关交给 [Stacer](https://github.com/QuentiumYT/Stacer)（Startup Apps + Services）或 `systemctl` | —（本脚本不改配置） |
+| `autostart-apps.sh` | 交互管理三级自启动（用户桌面、用户 systemd、系统 systemd），可多选批量启用/禁用。桌面项只写用户目录覆盖 | 好（桌面覆盖可删；systemd 用 enable/disable 还原） |
 | `git-github-proxy.sh` | GitHub：平时直连；失败时按仓库地址走 SOCKS（HTTPS）或 SSH 代理（可在上层目录指定子文件夹） | 好（删 SSH 配置块） |
 | `_template.sh` | 新脚本模板 | — |
 
