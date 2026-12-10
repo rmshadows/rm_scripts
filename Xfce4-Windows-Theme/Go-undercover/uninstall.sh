@@ -54,7 +54,7 @@ session_remove() {
 					fi
 					;;
 				xcape)
-					# 旧版记录。现在单击 Win 已改成直接绑 Super。
+					# 自启动文件在下面按内容删除，并结束 xcape。
 					;;
 			esac
 		done <"$stamp"
@@ -133,7 +133,7 @@ if [[ "${REMOVE_PACKAGES}" == "1" ]]; then
 	echo "正在删除额外软件包：${EXTRA_PACKAGES}"
 	apt-get remove -y $EXTRA_PACKAGES
 else
-	echo "软件包保留。要连 i3lock-fancy、flameshot 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
+	echo "软件包保留。要连 i3lock-fancy、flameshot、xcape 一起删，把 config.sh 里的 REMOVE_PACKAGES 改成 1 再运行。"
 fi
 
 echo "卸载完成。xfce4 本身还在。"

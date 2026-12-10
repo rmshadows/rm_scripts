@@ -23,13 +23,14 @@ FIX_PANEL=1
 # 卸载时是否连软件包一起删。只影响下面 EXTRA_PACKAGES，不会卸载 xfce4。
 REMOVE_PACKAGES=0
 
-PACKAGES="xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-power-manager-plugins xfce4-notifyd python3-gi libnotify-bin fonts-liberation rsync i3lock-fancy flameshot"
-# 卸载时 REMOVE_PACKAGES=1 才删这些。不再依赖 xcape。
-EXTRA_PACKAGES="i3lock-fancy flameshot"
+PACKAGES="xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-power-manager-plugins xfce4-notifyd python3-gi libnotify-bin fonts-liberation rsync i3lock-fancy flameshot xcape"
+# 卸载时 REMOVE_PACKAGES=1 才删这些。
+EXTRA_PACKAGES="i3lock-fancy flameshot xcape"
 
 # 快捷键总开关。0 = 一条都不动。
 # 每条再单独开关。命令在这台机器上不存在时，这一条会跳过。
-# 已经设成别的命令时保留，不覆盖。指向 /home/ryan、kylin-screenshot 的会改正。
+# 已经设成别的命令时保留，不覆盖。指向 /home/ryan 的会改正。
+# 截图键：非麒麟上若是麒麟截图会改成 flameshot；银河麒麟上若是 flameshot 会改成麒麟截图。
 # 锁屏以前写的是 i3lock，再部署会改成 i3lock-fancy。
 ADD_SHORTCUTS=1
 
@@ -53,6 +54,7 @@ SHORTCUT_BROWSER=1
 SHORTCUT_BROWSER_KEY='<Alt><Shift>r'
 SHORTCUT_BROWSER_CMD='firefox'
 
+# 银河麒麟不看这一行，部署时改成 kylin-screenshot（或 kylinscreenshot）。
 SHORTCUT_SHOT=1
 SHORTCUT_SHOT_KEY='<Alt><Shift>s'
 SHORTCUT_SHOT_CMD='flameshot gui'
@@ -74,19 +76,18 @@ SHORTCUT_DESKTOP=1
 SHORTCUT_DESKTOP_KEY='<Super>d'
 SHORTCUT_DESKTOP_ACTION='show_desktop_key'
 
-# 单击 Win 打开 Whisker。直接绑 Super_L，不用 xcape。
-# 右侧 Win 要不要一起绑，看 SHORTCUT_WIN_RIGHT。
+# 单击 Win 打开 Whisker，交给 xcape，不把 Super_L 写成快捷键。
+# xcape 只在松开 Win、且按住期间没有别的键时，才送出下面的菜单键。
+# 这样 Win+D、Win+L 这些组合不会被开始菜单抢走。
+# 菜单键本身仍是 SHORTCUT_MENU。右边的 Win 看 SHORTCUT_WIN_RIGHT。
 SHORTCUT_WIN=1
-SHORTCUT_WIN_KEY='Super_L'
-SHORTCUT_WIN_CMD='xfce4-popup-whiskermenu'
 SHORTCUT_WIN_RIGHT=1
-SHORTCUT_WIN_RIGHT_KEY='Super_R'
 
 # 按住修饰键，用鼠标控制窗口（xfwm4 easy_click）。
 # 左键拖动移动，右键拖动缩放。和上面的快捷键无关，ADD_SHORTCUTS=0 也会写。
 # 可选：Alt、Super、Hyper、off
-#   Alt    XFCE 原来的键。默认。不和单击 Win 开 Whisker 抢。
-#   Super  和 GNOME 一样。单击 Win 也开 Whisker 时，拖完松手会再弹出开始菜单。
+#   Alt    XFCE 原来的键。默认。
+#   Super  和 GNOME 一样。xcape 不看鼠标，拖完松开 Win 仍会弹出 Whisker。
 #   Hyper  一般键盘上没有这个键。
 #   off    不改这项。
 EASY_CLICK=Alt

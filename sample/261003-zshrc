@@ -441,9 +441,45 @@ alias cncur='conda info --envs'
 alias ssh-key-install='ssh-copy-id -i /home/【$CURRENT_USER】/.ssh/id_rsa.pub'
 alias sshpwdconnect='pwdconnect(){sshpass -p "$1" ssh};pwdconnect'
 
-# 代理
-alias all_proxy_sock5='export ALL_PROXY=socks5://127.0.0.1:10808'
-alias all_proxy_http='export ALL_PROXY=http://127.0.0.1:10808'
+# 代理。只作用于当前这个终端，关掉就没了。默认端口 10808。
+#   allproxy http
+#   allproxy socks5
+#   allproxy http://127.0.0.1:7890
+#   unallproxy
+_ALLPROXY_PORT=10808
+allproxy() {
+	local spec="${1:-}" url
+	case "$spec" in
+		http|HTTP)
+			url="http://127.0.0.1:${_ALLPROXY_PORT}"
+			;;
+		socks5|socks|sock5|SOCKS5)
+			url="socks5://127.0.0.1:${_ALLPROXY_PORT}"
+			;;
+		http://*|https://*|socks5://*|socks5h://*|socks4://*)
+			url="$spec"
+			;;
+		off|none|clear)
+			unallproxy
+			return
+			;;
+		*)
+			print -u2 "用法: allproxy http|socks5|http://127.0.0.1:端口"
+			print -u2 "清空: unallproxy"
+			return 1
+			;;
+	esac
+	export ALL_PROXY="$url" all_proxy="$url"
+	export http_proxy="$url" https_proxy="$url"
+	export HTTP_PROXY="$url" HTTPS_PROXY="$url"
+	print "代理 ${url}"
+}
+unallproxy() {
+	unset ALL_PROXY all_proxy http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+	print "已清空代理"
+}
+alias all_proxy_http='allproxy http'
+alias all_proxy_sock5='allproxy socks5'
 
 # 应用程序
 # alias ffmpegss='ffmpegCutVideo(){ffmpeg -ss $3 -to $4 -i $1 -vcodec copy -acodec copy $2};ffmpegCutVideo'
