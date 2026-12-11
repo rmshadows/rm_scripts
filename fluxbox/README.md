@@ -215,7 +215,7 @@ EXTERNAL=DP-1
 | 键 | 功能 |
 |----|------|
 | 音量 +/- / 静音 | `scripts/media/volume.sh` |
-| 亮度 +/- | `scripts/media/brightness.sh`（优先 `brightnessctl`） |
+| 亮度 +/- | `scripts/media/brightness.sh` → `brightnessControl/brightness.sh`（脚本在本文件夹里，只拷 fluxbox 也能用；内屏背光，外接优先 ddcutil，否则 xrandr） |
 | 播放/暂停/上下曲 | `scripts/media/player.sh`（需 `playerctl`，`keys` 里默认注释） |
 
 ```bash

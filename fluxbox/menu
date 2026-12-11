@@ -239,10 +239,9 @@
 [submenu] (Brightness - 亮度)
     # [exec] (Increase - 亮度增加) {xbacklight -inc 10}
     # [exec] (Decrease - 亮度减少) {xbacklight -dec 10}
-    # [exec] (Increase - 亮度增加) {~/.fluxbox/scripts/brightnessControl/ddcutilBrightnessControl.sh 1}
-    # [exec] (Decrease - 亮度减少) {~/.fluxbox/scripts/brightnessControl/ddcutilBrightnessControl.sh 0}
-    [exec] (Increase - 亮度增加) {~/.fluxbox/scripts/brightnessControl/xrandrBrightnessControl.sh 1}
-    [exec] (Decrease - 亮度减少) {~/.fluxbox/scripts/brightnessControl/xrandrBrightnessControl.sh 0}
+    [exec] (Increase - 亮度增加) {~/.fluxbox/scripts/brightnessControl/brightness.sh 1}
+    [exec] (Decrease - 亮度减少) {~/.fluxbox/scripts/brightnessControl/brightness.sh 0}
+    [exec] (Configure - 重新配置) {~/.fluxbox/scripts/brightnessControl/brightness-setup.sh --reconfigure}
 [end]
 
 [submenu] (Keyboard - 键盘布局)

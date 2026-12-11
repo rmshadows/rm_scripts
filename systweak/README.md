@@ -47,6 +47,7 @@
 | `wechat-recv-writable.sh` | GNOME：Alt+Shift+M 把微信接收文件目录设为可写（自动发现账号） | 好（还原原快捷键） |
 | `udisks-automount.sh` | 交互控制分区/整盘自动挂载：读写、只读、不自动、忽略（udev + udisks2；可选 GNOME 全局开关） | 好（删规则/清策略） |
 | `autostart-apps.sh` | 交互管理三级自启动（用户桌面、用户 systemd、系统 systemd），可多选批量启用/禁用。桌面项只写用户目录覆盖 | 好（桌面覆盖可删；systemd 用 enable/disable 还原） |
+| `brightness/brightness-setup.sh` | 部署/卸载亮度调节。`--apply` 装到 `~/.local` 并写入 Ctrl+Super+左/右；`--undo` 卸快捷键和副本；`--reconfigure` 重走向导 | 好（卸快捷键、安装副本和配置；被覆盖的按键按备份恢复） |
 | `git-github-proxy.sh` | GitHub：平时直连；失败时按仓库地址走 SOCKS（HTTPS）或 SSH 代理（可在上层目录指定子文件夹） | 好（删 SSH 配置块） |
 | `_template.sh` | 新脚本模板 | — |
 

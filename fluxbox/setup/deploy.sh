@@ -19,6 +19,15 @@ source "${SCRIPT_DIR}/Config.sh"
 REPO="$(get_repo_root)"
 TARGET="$(resolve_target)"
 
+# 完整仓库里旁边有 systweak 时，先把亮度脚本抄进本文件夹。
+# 新机器只拷了 fluxbox 文件夹时没有 shared/，直接用 scripts/brightnessControl 里自带的脚本。
+if [ -f "${REPO}/../shared/sync-brightness.sh" ]; then
+    bash "${REPO}/../shared/sync-brightness.sh"
+    prompt -s "已从 systweak 同步亮度脚本"
+else
+    prompt -i "使用文件夹里自带的亮度脚本"
+fi
+
 prompt -i "仓库: $REPO"
 prompt -i "目标: $TARGET"
 
