@@ -1,0 +1,289 @@
+#!/bin/bash
+# 给不写命令的办公人员用的图形窗口（zenity）。
+# 只能：打开、关闭、从光盘新建、把一个文件夹共享给虚拟机。
+# 快照、网桥、加硬盘、迁移、改连接，由管理员用 ./kvm.sh。
+#
+#   ./kvm-guide.sh
+# 没有写入权限时：sudo -E ./kvm-guide.sh   （必须带上 -E，窗口才找得到桌面）
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=kvm_lib.sh
+source "$SCRIPT_DIR/kvm_lib.sh"
+# shellcheck source=6-kvm_create.sh
+source "$SCRIPT_DIR/6-kvm_create.sh"
+
+gui_err() {
+    zenity --error --title="虚拟机" --width=420 --text="$1" || true
+}
+
+gui_info() {
+    zenity --info --title="虚拟机" --width=420 --text="$1" || true
+}
+
+gui_state() {
+    local state="$1"
+    if kvm_domain_state_is "$state" running; then
+        printf '正在使用'
+    elif kvm_domain_state_is "$state" "shut off"; then
+        printf '已关闭'
+    elif kvm_domain_state_is "$state" paused; then
+        printf '已暂停'
+    else
+        printf '%s' "$state"
+    fi
+}
+
+# 取消返回 1。没有虚拟机时弹出说明并返回 1。
+gui_pick() {
+    local -a args=()
+    local name state
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        state=$(kvm_domain_state "$name")
+        args+=("$name" "$(gui_state "$state")")
+    done < <(kvm_list_domains)
+    if [ "${#args[@]}" -eq 0 ]; then
+        gui_info "还没有虚拟机。请先选「新建」。"
+        return 1
+    fi
+    zenity --list --title="选择虚拟机" --width=420 --height=320 \
+        --text="选一台，然后点确定。" \
+        --column="名称" --column="状态" \
+        "${args[@]}"
+}
+
+gui_ensure_uri() {
+    kvm_config_load
+    if [ -n "${KVM_VIRSH_URI:-}" ]; then
+        return 0
+    fi
+    local sys session choice uri
+    sys=$(kvm_probe_uri "qemu:///system" || true)
+    session=$(kvm_probe_uri "qemu:///session" || true)
+    choice=$(zenity --list --title="虚拟机" --width=520 --height=280 \
+        --text="这台电脑上的虚拟机放在哪个位置？一般选第一项。" \
+        --column="位置" --column="情况" \
+        "这台电脑上安装的" "${sys:-还没检测到}" \
+        "只属于当前登录用户的" "${session:-还没检测到}") || return 1
+    case "$choice" in
+        这台电脑上安装的) uri="qemu:///system" ;;
+        只属于当前登录用户的) uri="qemu:///session" ;;
+        *) return 1 ;;
+    esac
+    if ! virsh -c "$uri" uri >/dev/null 2>&1; then
+        gui_err "连不上。请管理员确认虚拟机服务已启动，或把你的账号加入 libvirt 组后重新登录。"
+        return 1
+    fi
+    kvm_config_save "$uri"
+}
+
+gui_check_desktop() {
+    local -a missing=()
+    command -v virsh >/dev/null 2>&1 || missing+=(libvirt-clients)
+    command -v qemu-img >/dev/null 2>&1 || missing+=(qemu-utils)
+    if ! command -v virt-viewer >/dev/null 2>&1 && ! command -v remote-viewer >/dev/null 2>&1; then
+        missing+=(virt-viewer)
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        if zenity --question --title="虚拟机" --width=460 \
+            --text="还缺一些组件，装上才能打开虚拟机窗口。\n\n将执行：\nsudo apt install ${missing[*]}"; then
+            sudo apt install "${missing[@]}" || gui_err "安装没有完成。请把上面的命令交给管理员。"
+        fi
+    fi
+    if ! command -v virsh >/dev/null 2>&1; then
+        gui_err "还不能管理虚拟机。请管理员装好 libvirt-clients 后再打开本窗口。"
+        exit 1
+    fi
+    if ! systemctl is-active --quiet libvirtd 2>/dev/null; then
+        if zenity --question --title="虚拟机" --width=420 \
+            --text="虚拟机服务还没开。现在打开吗？"; then
+            sudo systemctl enable --now libvirtd || gui_err "服务没有打开。请管理员执行：sudo systemctl enable --now libvirtd"
+        fi
+    fi
+}
+
+gui_prepare_net() {
+    "$SCRIPT_DIR/1-kvm_net.sh" start default >/dev/null 2>&1 || true
+}
+
+gui_open() {
+    local name
+    name=$(gui_pick) || return 0
+    [ -n "$name" ] || return 0
+    gui_prepare_net
+    if "$SCRIPT_DIR/3-kvm_vm.sh" start --view "$name"; then
+        gui_info "「${name}」的窗口已打开。用完后点「关闭」，不要直接拔掉。"
+    else
+        gui_err "没能打开「${name}」。请管理员用 kvm.sh 查看。"
+    fi
+}
+
+gui_close() {
+    local name
+    name=$(gui_pick) || return 0
+    [ -n "$name" ] || return 0
+    if ! kvm_domain_state_is "$(kvm_domain_state "$name")" running; then
+        gui_info "「${name}」已经是关闭的。"
+        return 0
+    fi
+    zenity --question --title="关闭虚拟机" --width=420 \
+        --text="关闭「${name}」？\n请先在虚拟机里面保存文件。" || return 0
+    if "$SCRIPT_DIR/3-kvm_vm.sh" shutdown "$name"; then
+        gui_info "已发送关机。「${name}」可能还要几十秒才会完全关掉。"
+    else
+        gui_err "没能关掉「${name}」。若画面已经卡住，请管理员用 kvm.sh 强制断电。"
+    fi
+}
+
+gui_create() {
+    local line vm_name mem cpu disk iso pool
+    local -a pools=() pool_args=()
+    local p path err
+
+    line=$(zenity --forms --title="新建虚拟机" --width=420 \
+        --text="名字用英文和数字，不要空格。\n内存、处理器、硬盘可以直接用默认值。" \
+        --add-entry="名字" \
+        --add-entry="内存（GB）" \
+        --add-entry="处理器数量" \
+        --add-entry="硬盘（GB）" \
+        --separator="|") || return 0
+    IFS='|' read -r vm_name mem cpu disk <<<"$line"
+    mem="${mem:-4}"
+    cpu="${cpu:-2}"
+    disk="${disk:-32}"
+    if ! [[ "$vm_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+        gui_err "名字要以英文字母或数字开头，只能含字母、数字、点、下划线和短横线。"
+        return 0
+    fi
+    if ! [[ "$mem" =~ ^[0-9]+$ && "$cpu" =~ ^[0-9]+$ && "$disk" =~ ^[0-9]+$ ]]; then
+        gui_err "内存、处理器数量、硬盘大小都要填正整数。"
+        return 0
+    fi
+
+    iso=$(zenity --file-selection --title="选择安装光盘" \
+        --file-filter="光盘镜像 (ISO) | *.iso *.ISO" \
+        --file-filter="所有文件 | *") || return 0
+    if [ ! -f "$iso" ]; then
+        gui_err "没有选到光盘文件。"
+        return 0
+    fi
+
+    mapfile -t pools < <(kvm_pool_names)
+    if [ "${#pools[@]}" -eq 0 ]; then
+        gui_err "还没有存放硬盘的位置。请管理员在 kvm.sh 的磁盘菜单里先准备好。"
+        return 0
+    fi
+    for p in "${pools[@]}"; do
+        path=$(kvm_pool_path "$p")
+        pool_args+=("$p" "${path:-?}")
+    done
+    pool=$(zenity --list --title="硬盘放在哪里" --width=560 --height=320 \
+        --text="选一个位置。不确定就选空间更大的那个。" \
+        --column="名称" --column="目录" \
+        "${pool_args[@]}") || return 0
+    [ -n "$pool" ] || return 0
+
+    zenity --question --title="确认新建" --width=460 \
+        --text="名字：${vm_name}\n内存：${mem} GB\n处理器：${cpu}\n硬盘：${disk} GB\n光盘：${iso}\n位置：${pool}\n\n建好后会跟着这台电脑上网。" || return 0
+
+    err=$(mktemp)
+    if (
+        kvm_materialize_vm "$vm_name" "$pool" "$disk" "$mem" "$cpu" "$iso" ""
+    ) >"$err" 2>&1; then
+        rm -f "$err"
+        gui_prepare_net
+        if zenity --question --title="已经建好" --width=420 \
+            --text="「${vm_name}」已经建好。\n现在打开窗口，用光盘安装系统吗？"; then
+            "$SCRIPT_DIR/3-kvm_vm.sh" start --view "$vm_name" || \
+                gui_err "虚拟机已建好，但窗口没有打开。可以回到主窗口点「打开」。"
+        fi
+    else
+        gui_err "$(sed 's/\x1b\[[0-9;]*m//g' "$err")"
+        rm -f "$err"
+    fi
+}
+
+gui_share() {
+    local name path tag out
+    name=$(gui_pick) || return 0
+    [ -n "$name" ] || return 0
+    if ! kvm_domain_state_is "$(kvm_domain_state "$name")" "shut off"; then
+        gui_err "「${name}」还开着。请先在主窗口里关闭它，再共享文件夹。"
+        return 0
+    fi
+    path=$(zenity --file-selection --directory --title="选择要共享的文件夹") || return 0
+    if [ ! -d "$path" ]; then
+        gui_err "没有选到文件夹。"
+        return 0
+    fi
+    tag=$(zenity --entry --title="虚拟机里的名字" --width=420 \
+        --text="虚拟机里用这个名字认出该文件夹。一般保持 Share。" \
+        --entry-text="Share") || return 0
+    tag="${tag:-Share}"
+    out=$(mktemp)
+    if "$SCRIPT_DIR/4-kvm_share.sh" add "$name" "$path" "$tag" >"$out" 2>&1; then
+        zenity --text-info --title="请到虚拟机里面执行这些命令" \
+            --width=680 --height=460 --filename="$out" || true
+    else
+        gui_err "$(sed 's/\x1b\[[0-9;]*m//g' "$out")"
+    fi
+    rm -f "$out"
+}
+
+gui_main() {
+    local action
+    while true; do
+        action=$(zenity --list --title="虚拟机" --width=560 --height=380 \
+            --text="日常使用选下面几项。\n快照、更换上网方式、加硬盘，请管理员打开 kvm.sh。" \
+            --column="操作" --column="说明" \
+            "打开" "启动虚拟机，并显示画面" \
+            "关闭" "正常关机。请先在虚拟机里保存文件" \
+            "新建" "用光盘安装一台新的虚拟机" \
+            "共享文件夹" "把本机的一个文件夹给已关闭的虚拟机使用") || exit 0
+        case "$action" in
+            打开) gui_open ;;
+            关闭) gui_close ;;
+            新建) gui_create ;;
+            共享文件夹) gui_share ;;
+            *) gui_err "不认识的操作: $action" ;;
+        esac
+    done
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help|help)
+            sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        "") ;;
+        *)
+            echo "办公窗口没有子命令。直接运行 ./kvm-guide.sh" >&2
+            echo "管理员功能菜单是 ./kvm.sh" >&2
+            exit 1
+            ;;
+    esac
+    if [ -z "${DISPLAY:-}" ]; then
+        echo "这个窗口要在桌面里打开。" >&2
+        echo "管理员请用 ./kvm.sh" >&2
+        exit 1
+    fi
+    if ! command -v zenity >/dev/null 2>&1; then
+        echo "需要 zenity 才能显示窗口：sudo apt install zenity" >&2
+        echo "管理员请用 ./kvm.sh" >&2
+        exit 1
+    fi
+    gui_check_desktop
+    gui_ensure_uri || exit 1
+    if ! kvm_virsh uri >/dev/null 2>&1; then
+        gui_err "还是连不上虚拟机服务。请管理员检查后再打开本窗口。"
+        exit 1
+    fi
+    gui_main
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

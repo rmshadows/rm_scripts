@@ -144,6 +144,45 @@ EOF
     return 0
 }
 
+# 按已填好的参数创建磁盘并注册。成功时打印虚拟机名。
+# $1 名称  $2 存储池  $3 磁盘GiB  $4 内存GiB  $5 CPU
+# $6 ISO（可空）  $7 要导入的 qcow2（可空；有则忽略磁盘大小，改为转换）
+kvm_materialize_vm() {
+    local vm_name="$1" pool="$2" disk_gb="$3" mem_gb="$4" vcpus="$5"
+    local iso_path="${6:-}" import_src="${7:-}"
+    local pool_dir disk_path mem_kib
+
+    kvm_require_libvirt_write
+    kvm_validate_vm_name "$vm_name"
+    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || kvm_die "内存须为正整数 GiB"
+    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || kvm_die "CPU 数量须为正整数"
+    kvm_pool_ensure_active "$pool"
+    pool_dir=$(kvm_pool_path "$pool")
+    [ -n "$pool_dir" ] || kvm_die "读不到存储池目录: $pool"
+    disk_path="${pool_dir}/${vm_name}.qcow2"
+    [ ! -e "$disk_path" ] || kvm_die "磁盘文件已存在: $disk_path"
+    command -v qemu-img >/dev/null 2>&1 || kvm_die "需要 qemu-img：sudo apt install qemu-utils"
+
+    if [ -n "$import_src" ]; then
+        [ -f "$import_src" ] || kvm_die "导入文件不存在: $import_src"
+        kvm_info "导入磁盘…"
+        qemu-img convert -O qcow2 "$import_src" "$disk_path"
+    else
+        [[ "$disk_gb" =~ ^[0-9]+$ ]] && [ "$disk_gb" -ge 1 ] || kvm_die "磁盘大小须为正整数 GiB"
+        kvm_info "创建磁盘: $disk_path (${disk_gb}G)"
+        qemu-img create -f qcow2 "$disk_path" "${disk_gb}G"
+    fi
+    kvm_disk_fix_permissions "$disk_path"
+
+    mem_kib=$((mem_gb * 1024 * 1024))
+    kvm_info "注册虚拟机…"
+    if ! kvm_create_define_xml "$vm_name" "$disk_path" "$mem_kib" "$vcpus" "$iso_path"; then
+        kvm_die "磁盘文件已创建，但没有注册成功: $disk_path"
+    fi
+    kvm_domain_exists "$vm_name" || kvm_die "注册后找不到虚拟机: $vm_name"
+    printf '%s\n' "$vm_name"
+}
+
 wizard_create() {
     [ -t 0 ] || kvm_die "请在本机终端交互运行: ${CREATE_SCRIPT_NAME}"
     kvm_require_libvirt_write
@@ -178,9 +217,9 @@ wizard_create() {
     # 2. 创建方式
     echo
     echo "创建方式:"
-    echo "  1) 从 ISO 安装（挂光盘 + 空硬盘）"
-    echo "  2) 仅空硬盘（稍后自行挂 ISO）"
-    echo "  3) 导入已有 qcow2 镜像（cloud 镜像等）"
+    echo "  1) 从光盘安装（选一个 ISO 文件，最常见）"
+    echo "  2) 先做一块空硬盘，光盘以后再挂"
+    echo "  3) 用已经下载好的硬盘文件（例如云镜像）"
     local mode="" iso_path="" import_src=""
     while true; do
         echo -n "请选择 [1/2/3]: "
@@ -282,30 +321,7 @@ wizard_create() {
     echo
     kvm_confirm "确认创建?" || { kvm_warn "已取消"; return; }
 
-    # 8. 创建磁盘
-    command -v qemu-img &>/dev/null || kvm_die "需要 qemu-img: sudo apt install qemu-utils"
-    if [ "$mode" = "3" ]; then
-        kvm_info "导入磁盘…"
-        qemu-img convert -O qcow2 "$import_src" "$disk_path"
-    else
-        kvm_info "创建磁盘: $disk_path (${disk_gb}G)"
-        qemu-img create -f qcow2 "$disk_path" "${disk_gb}G"
-    fi
-    kvm_disk_fix_permissions "$disk_path"
-
-    # 9. 定义 VM
-    kvm_info "注册虚拟机…"
-    if ! kvm_create_define_xml "$vm_name" "$disk_path" "$mem_kib" "$vcpus" "$iso_path"; then
-        echo
-        kvm_warn "磁盘文件已创建，但 virsh define 失败，列表里不会出现新 VM"
-        echo "  磁盘: $disk_path"
-        kvm_info "请用 sudo ./kvm.sh 重试，或手动 define XML"
-        return 1
-    fi
-    if ! kvm_domain_exists "$vm_name"; then
-        kvm_warn "define 未报错，但在 ${KVM_VIRSH_URI:-默认} 下找不到: $vm_name"
-        return 1
-    fi
+    kvm_materialize_vm "$vm_name" "$pool" "$disk_gb" "$mem_gb" "$vcpus" "$iso_path" "$import_src" >/dev/null
 
     echo
     kvm_heading "创建完成"
@@ -375,6 +391,11 @@ main() {
                 list) cmd_pool_list ;;
                 *) kvm_die "用法: ${CREATE_SCRIPT_NAME} pool list" ;;
             esac
+            ;;
+        wizard)
+            kvm_ensure_config
+            kvm_require_virsh
+            wizard_create
             ;;
         "")
             kvm_ensure_config

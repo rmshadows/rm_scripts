@@ -1,9 +1,10 @@
 #!/bin/bash
 # 按屏幕调亮度。GNOME、XFCE、Fluxbox 共用。默认自动选方法，也可以手动指定屏幕和方法。
 # 部署、卸载、重新配置：brightness-setup.sh --apply | --undo | --reconfigure
+# 改完抄进 fluxbox：仓库根目录 shared/sync-brightness.sh
 #
 #   brightness.sh [动作] [屏幕] [方法]
-# 动作：0|down 减    1|up 增    2|reset 回到最亮    3 清掉检测缓存
+# 动作：0|down 减    1|up 增    2|reset 回到原始亮度    3 清掉检测缓存
 #       不写动作则只打印将要用的方法
 # 屏幕：xrandr 的输出名，如 eDP-1、HDMI-A-0。不写则看设置文件
 # 方法：brightnessctl | ddcutil | xrandr。命令行优先于设置文件。
@@ -18,7 +19,7 @@
 # 自动规则：
 #   内屏 eDP/LVDS/DSI 且有背光设备 -> brightnessctl
 #   外接屏能对上 ddcutil 的 VCP 10（不使用 sudo）-> ddcutil
-#   其余 -> xrandr --brightness（只把画面乘暗，不改显示器背光）
+#   其余 -> xrandr --brightness（1.0 是原始画面，可再亮也可再暗，不改显示器背光）
 # 探测结果按「当前连着哪些屏幕」缓存。换屏幕或执行动作 3 会重测。
 set -u
 
@@ -90,23 +91,67 @@ have_backlight() {
   brightnessctl -c backlight -l 2>/dev/null | grep -q "class 'backlight'"
 }
 
-# 从 ddcutil detect 得到「输出名 总线号」，一行一个。失败则什么都不打印。
+# xrandr 输出名和它的 EDID（十六进制，小写，无空格）。
+xrandr_edids() {
+  xrandr --prop 2>/dev/null | awk '
+    /^[^ \t]/ {
+      if (name != "" && buf != "") print name, buf
+      name = ""
+      buf = ""
+      grab = 0
+      if ($2 == "connected") name = $1
+    }
+    name != "" && $1 == "EDID:" { grab = 1; next }
+    grab && /^[ \t]+[0-9a-fA-F]+$/ {
+      gsub(/[ \t]/, "")
+      buf = buf tolower($0)
+      next
+    }
+    grab { grab = 0 }
+    END { if (name != "" && buf != "") print name, buf }
+  '
+}
+
+# DRM 接口（如 card0-DP-1）对应哪个 xrandr 输出。名字相同就用名字，否则用 EDID。
+xrandr_output_for_drm() {
+  local conn="$1" stripped hex xr_name xr_hex
+  stripped=$(printf '%s\n' "$conn" | sed -E 's/^card[0-9]+-//')
+  if [[ -n "$stripped" ]] && xrandr --current 2>/dev/null | awk -v n="$stripped" '$1 == n && $2 == "connected" { found = 1 } END { exit !found }'; then
+    printf '%s\n' "$stripped"
+    return 0
+  fi
+  [[ -r "/sys/class/drm/$conn/edid" ]] || return 1
+  hex=$(od -An -tx1 "/sys/class/drm/$conn/edid" | tr -d ' \n')
+  [[ -n "$hex" ]] || return 1
+  while read -r xr_name xr_hex; do
+    if [[ "$xr_hex" == "$hex" ]]; then
+      printf '%s\n' "$xr_name"
+      return 0
+    fi
+  done < <(xrandr_edids)
+  return 1
+}
+
+# 从 ddcutil detect 得到「xrandr 输出名 总线号」，一行一个。失败则什么都不打印。
 ddc_buses() {
   have ddcutil || return 0
-  local out
+  local out conn bus name
   out=$(ddcutil detect --brief 2>/dev/null) || return 0
-  printf '%s\n' "$out" | awk '
+  while read -r conn bus; do
+    [[ -n "$conn" && -n "$bus" ]] || continue
+    name=$(xrandr_output_for_drm "$conn" || true)
+    [[ -n "$name" ]] && printf '%s %s\n' "$name" "$bus"
+  done < <(printf '%s\n' "$out" | awk '
     /I2C bus:/ {
       bus = $NF
       sub(/.*i2c-/, "", bus)
     }
     /DRM[_ ]connector:/ {
       conn = $NF
-      sub(/^card[0-9]+-/, "", conn)
       if (conn != "" && bus != "") print conn, bus
       bus = ""
     }
-  '
+  ')
 }
 
 # 这一路 ddcutil 能否读到亮度。结果写入调用者的 DDC_BUS。
@@ -238,7 +283,7 @@ resolve_route() {
 }
 
 apply_xrandr() {
-  local name="$1" action="$2" cur dst step min=0.10 max=1.00
+  local name="$1" action="$2" cur dst step min=0.10 max=2.00
   step=$(awk -v p="$PERCENT" 'BEGIN{printf "%.4f", p/100}')
   cur=$(xrandr --verbose --current 2>/dev/null | awk -v out="$name" '
     $1 == out { hit = 1 }
@@ -248,19 +293,46 @@ apply_xrandr() {
   case "$action" in
     down) dst=$(awk -v c="$cur" -v s="$step" -v m="$min" 'BEGIN{d=c-s; if(d<m)d=m; printf "%.4f", d}') ;;
     up)   dst=$(awk -v c="$cur" -v s="$step" -v m="$max" 'BEGIN{d=c+s; if(d>m)d=m; printf "%.4f", d}') ;;
-    reset) dst=$max ;;
+    reset) dst=1.0 ;;
   esac
   echo "$name  xrandr  $cur -> $dst"
   xrandr --output "$name" --brightness "$dst"
 }
 
+# 先读当前值再写成新的绝对亮度。setvcp 10 - 10 里的减号会被 ddcutil 当成选项，减亮度不会执行。
 apply_ddc() {
   local name="$1" bus="$2" action="$3"
+  local line cur max dst
+  line=$(ddcutil --bus="$bus" getvcp 10 2>/dev/null || true)
+  read -r cur max <<< "$(awk '
+    /current value/ {
+      line = $0
+      sub(/.*current value *= */, "", line)
+      split(line, a, /[^0-9]/)
+      cur = a[1]
+      line = $0
+      sub(/.*max value *= */, "", line)
+      split(line, b, /[^0-9]/)
+      max = b[1]
+      print cur, max
+      exit
+    }
+  ' <<<"$line")"
+  if [[ -z "${cur:-}" || -z "${max:-}" ]]; then
+    case "$action" in
+      down) echo "$name  ddcutil 总线 $bus  -$PERCENT"; ddcutil --bus="$bus" setvcp 10 -- - "$PERCENT" ;;
+      up)   echo "$name  ddcutil 总线 $bus  +$PERCENT"; ddcutil --bus="$bus" setvcp 10 -- + "$PERCENT" ;;
+      reset) echo "$name  ddcutil 总线 $bus  100"; ddcutil --bus="$bus" setvcp 10 100 ;;
+    esac
+    return
+  fi
   case "$action" in
-    down) echo "$name  ddcutil 总线 $bus  -$PERCENT"; ddcutil --bus="$bus" setvcp 10 - "$PERCENT" ;;
-    up)   echo "$name  ddcutil 总线 $bus  +$PERCENT"; ddcutil --bus="$bus" setvcp 10 + "$PERCENT" ;;
-    reset) echo "$name  ddcutil 总线 $bus  100"; ddcutil --bus="$bus" setvcp 10 100 ;;
+    down) dst=$((cur - PERCENT)); (( dst < 0 )) && dst=0 ;;
+    up)   dst=$((cur + PERCENT)); (( dst > max )) && dst=$max ;;
+    reset) dst=$max ;;
   esac
+  echo "$name  ddcutil 总线 $bus  $cur -> $dst（最大 $max）"
+  ddcutil --bus="$bus" setvcp 10 "$dst"
 }
 
 apply_backlight() {

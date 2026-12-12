@@ -11,6 +11,7 @@
 #   ./eth-ctrl.sh test [网卡]         连通性测试（网关/外网/DNS）
 #   -h, --help                       显示帮助
 # 注意：up/down/reconnect/reapply 需要 root（自动 sudo）；status/test 不需要。
+# 交互总入口是同目录的 ./net.sh。本脚本无参数时仍是有线控制菜单。
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -133,4 +134,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

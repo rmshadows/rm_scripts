@@ -21,6 +21,7 @@
 #   ./eth-cfg.sh add <网卡> <名称> [dhcp|static IP/前缀 [网关]] [--dns a,b] [-y]
 #   ./eth-cfg.sh delete <名称|UUID> [-y]               删除配置文件（忘记）
 #   -h, --help
+# 交互总入口是同目录的 ./net.sh。本脚本无参数时仍是有线配置菜单。
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -263,7 +264,7 @@ do_delete() {
 
 menu_static() {
 	local row dev uuid con
-	row=$(pick_active) || return 1
+	row=$(pick_active "${1:-}") || return 1
 	IFS=$'\t' read -r dev uuid con <<<"$row"
 	net_ask_static "$dev" "$uuid"
 	net_apply_ipv4 "$uuid" "$dev" manual "$NET_IP_CIDR" "$NET_IP_GW" "$NET_IP_DNS" "$NET_IP_IGNORE"
@@ -271,7 +272,7 @@ menu_static() {
 
 menu_dhcp() {
 	local row dev uuid con
-	row=$(pick_active) || return 1
+	row=$(pick_active "${1:-}") || return 1
 	IFS=$'\t' read -r dev uuid con <<<"$row"
 	if net_ask_yes "清除当前手动 DNS，完全使用 DHCP 下发？" "y"; then
 		net_apply_ipv4 "$uuid" "$dev" dhcp "" "" __CLEAR__ keep
@@ -282,7 +283,7 @@ menu_dhcp() {
 
 menu_dns() {
 	local row dev uuid con ans
-	row=$(pick_active) || return 1
+	row=$(pick_active "${1:-}") || return 1
 	IFS=$'\t' read -r dev uuid con <<<"$row"
 	net_ask "输入 DNS（逗号分隔）；输入 auto 恢复自动下发；直接回车取消" "$(net_con_val "$uuid" ipv4.dns)"
 	ans="$NET_ASK"
@@ -375,4 +376,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

@@ -1,7 +1,13 @@
 # KVM Manager
 
-用 Bash + `virsh` 管理 KVM/libvirt 虚拟机，**不依赖 virt-manager GUI**。  
-推荐 **菜单式交互**，只需记一个入口命令。
+用 Bash + `virsh` 管理 KVM/libvirt 虚拟机，**不依赖 virt-manager**。两个入口不要混用：
+
+| 谁在用 | 运行 | 是什么 |
+|--------|------|--------|
+| 管理员，已经知道要做哪一类 | `sudo ./kvm.sh` | 终端功能菜单：查看、电源、网络、磁盘、共享、快照、新建、改连接 |
+| 不写命令的办公人员 | `./kvm-guide.sh` | 桌面窗口：打开、关闭、从光盘新建、共享一个文件夹 |
+
+`0`～`6` 号脚本是管理员菜单背后的功能，也可以单独带参数调用。办公窗口不会进入这些菜单。
 
 路径：`Other/KVM_Manager/`
 
@@ -31,12 +37,10 @@ sudo usermod -aG libvirt "$USER"
 
 ```bash
 cd Other/KVM_Manager
-chmod +x kvm.sh [0-9]-kvm_*.sh
+chmod +x kvm.sh kvm-guide.sh [0-9]-kvm_*.sh
 
-sudo ./kvm.sh          # 推荐：总菜单
-# 或单独进子菜单
-sudo ./0-kvm_info.sh
-sudo ./3-kvm_vm.sh
+sudo ./kvm.sh          # 管理员：终端功能菜单
+./kvm-guide.sh         # 办公人员：桌面窗口（没权限时用 sudo -E ./kvm-guide.sh）
 ```
 
 ### 权限说明（重要）
@@ -59,7 +63,20 @@ sudo ./3-kvm_vm.sh
 
 ---
 
-## 总菜单 `kvm.sh`
+## 办公窗口 `kvm-guide.sh`
+
+桌面上的 zenity 窗口，不是终端菜单，也不进 `kvm.sh`。需要图形登录（有 `DISPLAY`）。缺组件时会询问后再安装。
+
+| 按钮 | 做什么 |
+|------|--------|
+| 打开 | 启动虚拟机并弹出画面。会先打开 `default` 网络，虚拟机跟着这台电脑上网 |
+| 关闭 | 正常关机。强制断电不在这里 |
+| 新建 | 填名字、内存、硬盘，选 ISO 和存放位置 |
+| 共享文件夹 | 虚拟机必须已关闭。完成后窗口里给出虚拟机内要执行的命令 |
+
+快照、网桥、加硬盘、磁盘迁移、改 libvirt 连接，只在管理员的 `kvm.sh` 里。
+
+## 管理员菜单 `kvm.sh`
 
 | 选项 | 脚本 | 功能 |
 |------|------|------|
@@ -79,7 +96,8 @@ sudo ./3-kvm_vm.sh
 
 | 文件 | 说明 |
 |------|------|
-| `kvm.sh` | **总菜单入口（推荐）** |
+| `kvm.sh` | **管理员的终端功能菜单** |
+| `kvm-guide.sh` | **办公人员的桌面窗口**（打开 / 关闭 / 从光盘新建 / 共享文件夹） |
 | `kvm_lib.sh` | 公共库（virsh 封装、中文兼容、菜单 helper） |
 | `0-kvm_info.sh` | 信息查看 |
 | `1-kvm_net.sh` | 网络管理 |

@@ -68,6 +68,24 @@ session_remove() {
 		pkill -x xcape 2>/dev/null || true
 		echo "已去掉旧的 xcape 自启动"
 	fi
+	local xcape_conf="${HOME}/.config/systweak/xcape.conf"
+	local xcape_tool="${HERE}/../../systweak/xcape.sh"
+	if [[ -f "$xcape_conf" ]] && grep -q '^installed_by=go-undercover$' "$xcape_conf"; then
+		if [[ -f "$xcape_tool" ]]; then
+			bash "$xcape_tool" off || true
+		fi
+		rm -f "$xcape_conf" \
+			"${HOME}/.config/autostart/systweak-xcape.desktop" \
+			"${HOME}/.local/bin/systweak-xcape" \
+			"${HOME}/.local/bin/go-undercover-xcape"
+		pkill -x xcape 2>/dev/null || true
+		echo "已去掉只为 XFCE 装的 xcape"
+	fi
+	local place="${HOME}/.local/bin/go-undercover-window"
+	if [[ -f "$place" ]] && grep -q "managed-by-go-undercover" "$place"; then
+		rm -f "$place"
+		echo "已去掉窗口位置命令"
+	fi
 	rm -f "${HOME}/.local/share/go-undercover/deploy.state"
 	local easy="${HOME}/${EASY_REL}" want cur
 	if [[ -f "$easy" && -S "/run/user/$(id -u)/bus" ]] && command -v xfconf-query >/dev/null 2>&1; then

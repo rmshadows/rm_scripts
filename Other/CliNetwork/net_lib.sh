@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CliNetwork 公共函数库：由 eth-ctrl.sh / eth-cfg.sh / wifi-ctrl.sh / wifi-cfg.sh source。
+# CliNetwork 公共函数库：由 net.sh / eth-ctrl.sh / eth-cfg.sh / wifi-ctrl.sh / wifi-cfg.sh source。
 # 仅支持 NetworkManager（nm），不直接运行。
 #
 # 约定：

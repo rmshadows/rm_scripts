@@ -276,12 +276,12 @@ class DesktopConfig(object):
         prev_desktop_properties = self.read_xfconf_properties(xfconf, 'xfce4-desktop')
 
         for pp in self.desktop_properties:
-            if re.match('^' + fallback_monitor + '[^/\s]+$', pp):
+            if re.match('^' + fallback_monitor + r'[^/\s]+$', pp):
                 fallback_monitor_properties[pp.replace(fallback_monitor, '')] = \
                         self.desktop_properties[pp]
 
         for pp in prev_desktop_properties:
-            w = re.search('^/backdrop/screen\d/monitor[^/]+/workspace\d/', pp)
+            w = re.search(r'^/backdrop/screen\d/monitor[^/]+/workspace\d/', pp)
             if w:
                 for fpp in fallback_monitor_properties:
                     new_pp = w.group(0) + fpp

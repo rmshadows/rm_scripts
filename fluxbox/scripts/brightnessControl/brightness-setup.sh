@@ -1,12 +1,14 @@
 #!/bin/bash
 # 亮度设置。写到 ~/.config/systweak/brightness.conf，brightness.sh 每次按键都会读。
 # 命令行若写了屏幕或方法，仍以命令行为准。
+# 改完要抄进 fluxbox：仓库根目录 shared/sync-brightness.sh
+# （fluxbox/setup/deploy.sh 在完整仓库里也会先跑它。只拷 fluxbox 文件夹时用已抄好的副本。）
 #
 #   brightness-setup.sh --apply         部署到 ~/.local，并写入 Ctrl+Super+左/右
-#   brightness-setup.sh --undo          卸掉快捷键和安装副本，恢复被覆盖的按键
+#   brightness-setup.sh --undo          只去掉本次加的亮度快捷键和安装副本
 #   brightness-setup.sh --reconfigure   重新走检测、选择、测试
 #   brightness-setup.sh --status
-# 不带参数时进入重新配置。向导结束也会部署一次。
+# 不带参数时进入重新配置。向导先问缺的程序要不要 apt 安装，再进入检测和选择。
 set -u
 
 HERE="$(dirname "$(readlink -f "$0")")"
@@ -160,7 +162,7 @@ method_plain() {
   case "$1" in
     brightnessctl) printf '%s\n' "内屏背光" ;;
     ddcutil) printf '%s\n' "显示器自己的亮度" ;;
-    xrandr) printf '%s\n' "画面乘暗" ;;
+    xrandr) printf '%s\n' "画面加减" ;;
     *) printf '%s\n' "还不知道" ;;
   esac
 }
@@ -176,7 +178,7 @@ method_note() {
   case "$1" in
     brightnessctl) printf '%s\n' "改这块屏背后的灯，只对笔记本内屏有效。" ;;
     ddcutil) printf '%s\n' "改显示器硬件上的亮度，要显示器肯回答。" ;;
-    xrandr) printf '%s\n' "不改灯，只把画面乘暗。改分辨率或重新插上后，会回到原来的亮度。" ;;
+    xrandr) printf '%s\n' "不改灯。1.0 是原来的画面，可以再亮，也可以再暗。改分辨率或重新插上后会回到 1.0。" ;;
   esac
 }
 
@@ -296,7 +298,7 @@ step_screen() {
   local choice name target now_pointer now_primary now_first count method w h
   local pre_choice kind pri mouse plain
   while true; do
-    step_title "步骤 1  按键调哪块屏"
+    step_title "步骤 2  按键调哪块屏"
     now_pointer=$(picked pointer)
     now_primary=$(picked primary)
     now_first=$(picked first)
@@ -358,7 +360,7 @@ step_screen() {
 step_percent() {
   local choice target method
   while true; do
-    step_title "步骤 2  每次按键调多少"
+    step_title "步骤 3  每次按键调多少"
     block "${C_BLUE}检测结果"
     echo "  ${PERCENT}%"
     block "${C_GREEN}预选"
@@ -401,12 +403,79 @@ confirm_save() {
   [[ -z "$ans" || "$ans" == y || "$ans" == Y ]]
 }
 
+# 列出缺的命令。用户决定装或不装之后，才进入后面的配置。
+offer_packages() {
+  local cmd pkg use ans state
+  local -a missing_pkg=()
+  step_title "步骤 1  缺的程序"
+  block "${C_BLUE}检测结果"
+  echo "  $(col 命令 16) $(col 软件包 22) $(col 状态 6) 用来"
+  while IFS='|' read -r cmd pkg use; do
+    [[ -n "$cmd" ]] || continue
+    if command -v "$cmd" >/dev/null 2>&1; then
+      state=$(col "已有" 6)
+      echo "  $(col "$cmd" 16) $(col "$pkg" 22) ${C_GREEN}${state}${C_RESET} $use"
+    else
+      state=$(col "没有" 6)
+      echo "  $(col "$cmd" 16) $(col "$pkg" 22) ${C_YELLOW}${state}${C_RESET} $use"
+      missing_pkg+=("$pkg")
+    fi
+  done << 'EOF'
+xrandr|x11-xserver-utils|列出屏幕，并用画面加减亮度
+brightnessctl|brightnessctl|笔记本内屏背光
+ddcutil|ddcutil|显示器自己的亮度
+xdotool|xdotool|判断鼠标在哪块屏
+EOF
+  if [[ "${#missing_pkg[@]}" -eq 0 ]]; then
+    echo
+    echo "  ${C_GREEN}这些程序都在。${C_RESET}"
+  else
+    block "${C_GREEN}预选"
+    echo "  apt 安装 ${missing_pkg[*]}"
+    block "${C_YELLOW}选择"
+    echo "  回车安装。n 不装。"
+    echo "  ${C_DIM}装或不装，都继续后面的配置。${C_RESET}"
+    read -r -p "${C_BOLD}回车安装，n 不装: ${C_RESET}" ans || ans=n
+    if [[ -z "$ans" || "$ans" == y || "$ans" == Y ]]; then
+      if ! command -v apt-get >/dev/null 2>&1 || ! command -v sudo >/dev/null 2>&1; then
+        echo "${C_YELLOW}没有 apt-get 或 sudo，没有安装。继续配置。${C_RESET}"
+      else
+        echo "正在安装：${missing_pkg[*]}"
+        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkg[@]}"; then
+          echo "${C_GREEN}安装结束。${C_RESET}"
+        else
+          echo "${C_YELLOW}安装没有完成。继续配置。${C_RESET}"
+        fi
+      fi
+    else
+      echo "不安装。继续配置。"
+    fi
+  fi
+  if command -v ddcutil >/dev/null 2>&1 && compgen -G /dev/i2c-* >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx i2c; then
+    echo
+    echo "  ${C_YELLOW}ddcutil 在，但当前用户不在 i2c 组，打不开 /dev/i2c-*。${C_RESET}"
+    echo "  这不是软件包。加入后要重新登录才读得到显示器亮度。"
+    read -r -p "${C_BOLD}回车加入 i2c 组，n 不加入: ${C_RESET}" ans || ans=n
+    if [[ -z "$ans" || "$ans" == y || "$ans" == Y ]]; then
+      if sudo usermod -aG i2c "$USER"; then
+        echo "${C_GREEN}已加入 i2c 组。这次登录仍然读不到，重新登录后再检测。${C_RESET}"
+      else
+        echo "${C_YELLOW}没有加入 i2c 组。继续配置。${C_RESET}"
+      fi
+    else
+      echo "不加入。继续配置。"
+    fi
+  fi
+}
+
 wizard() {
   local real="$CONF" work
   work=$(mktemp)
   CONF="$work"
-  trap 'rm -f "$work"' EXIT
+  # 退出时 work 已经离开函数，不能再写 "$work"。
+  trap "rm -f $(printf '%q' "$work")" EXIT
   save_conf
+  offer_packages
   eng 3 >/dev/null || true
   step_screen
   step_percent
@@ -451,27 +520,123 @@ cmd_apply() {
   fi
 }
 
+# 自定义快捷键只许追加亮度这两条。写启用列表时，原来的每一条都必须还在。
+# 少一条、读失败，都不写。卸载只拿掉亮度这两条。
+gnome_list_prefix="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+GNOME_LIST_READ_OK=0
+GNOME_DUMP_OK=0
+GNOME_DIR_OK=0
+
+gnome_is_ours() {
+  [[ "$1" == */systweak-brightness-down/ || "$1" == */systweak-brightness-up/ ]]
+}
+
+gnome_custom_paths() {
+  local prefix="$gnome_list_prefix"
+  local name section dump
+  local -a found=()
+  GNOME_LIST_READ_OK=0
+  GNOME_DUMP_OK=0
+  GNOME_DIR_OK=0
+  if dump=$(dconf dump "${prefix}/" 2>/dev/null); then
+    GNOME_LIST_READ_OK=1
+    GNOME_DUMP_OK=1
+    while IFS= read -r section; do
+      [[ -n "$section" ]] && found+=("${prefix}/${section}/")
+    done < <(printf '%s\n' "$dump" | sed -n 's/^\[\([^]]*\)\]$/\1/p')
+  fi
+  if dconf list "${prefix}/" >/dev/null 2>&1; then
+    GNOME_LIST_READ_OK=1
+    GNOME_DIR_OK=1
+    while IFS= read -r name; do
+      [[ -n "$name" ]] && found+=("${prefix}/${name}")
+    done < <(dconf list "${prefix}/" 2>/dev/null)
+  fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && found+=("$name")
+  done < <(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings 2>/dev/null \
+    | grep -oE "${prefix}/[^']+/" || true)
+  if [[ "${#found[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  printf '%s\n' "${found[@]}" | awk 'NF && !seen[$0]++'
+}
+
+# 必须在当前 shell 里调用。放进 $() 或进程替换会丢掉读取结果标记。
+gnome_load_paths() {
+  local tmp
+  tmp=$(mktemp)
+  gnome_custom_paths >"$tmp"
+  mapfile -t "$1" <"$tmp"
+  rm -f "$tmp"
+}
+
+gnome_set_custom_list() {
+  local p joined=""
+  local -a want=("$@") foreign=() current=()
+  gnome_load_paths current
+  if [[ "$GNOME_LIST_READ_OK" -ne 1 || "$GNOME_DUMP_OK" -ne 1 || "$GNOME_DIR_OK" -ne 1 ]]; then
+    echo "没有同时读到现有的自定义快捷键，没有改列表。" >&2
+    return 1
+  fi
+  if [[ "${#current[@]}" -gt 0 ]]; then
+    for p in "${current[@]}"; do
+      gnome_is_ours "$p" || foreign+=("$p")
+    done
+  fi
+  if [[ "${#foreign[@]}" -gt 0 ]]; then
+    local one found
+    for p in "${foreign[@]}"; do
+      found=0
+      if [[ "${#want[@]}" -gt 0 ]]; then
+        for one in "${want[@]}"; do
+          [[ "$one" == "$p" ]] && found=1
+        done
+      fi
+      if [[ "$found" -ne 1 ]]; then
+        echo "拒绝改快捷键列表：会清掉原来的 ${p}" >&2
+        return 1
+      fi
+    done
+  fi
+  if [[ "${#want[@]}" -eq 0 ]]; then
+    if [[ "${#foreign[@]}" -gt 0 ]]; then
+      echo "拒绝把自定义快捷键写成空的。" >&2
+      return 1
+    fi
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "@as []"
+    return
+  fi
+  for p in "${want[@]}"; do
+    joined+="'$p', "
+  done
+  gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[${joined%, }]"
+}
+
 install_gnome_keys() {
   local bin="$1"
   local schema="org.gnome.settings-daemon.plugins.media-keys"
   local item="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
-  local prefix="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+  local prefix="$gnome_list_prefix"
   local down="$prefix/systweak-brightness-down/"
   local up="$prefix/systweak-brightness-up/"
-  local existing add p joined
-  existing=$(gsettings get "$schema" custom-keybindings 2>/dev/null || echo "@as []")
-  add=""
-  for p in "$down" "$up"; do
-    [[ "$existing" == *"$p"* ]] || add+="'$p', "
-  done
-  if [[ -n "$add" ]]; then
-    if [[ "$existing" == "@as []" || "$existing" == "[]" ]]; then
-      joined="[${add%, }]"
-    else
-      joined="${existing%]}, ${add%, }]"
-    fi
-    gsettings set "$schema" custom-keybindings "$joined" || return 1
+  local p
+  local -a paths=()
+  gnome_load_paths paths
+  if [[ "$GNOME_LIST_READ_OK" -ne 1 ]]; then
+    echo "读不到现有的自定义快捷键，没有改。" >&2
+    return 1
   fi
+  for p in "$down" "$up"; do
+    local one seen=0
+    if [[ "${#paths[@]}" -gt 0 ]]; then
+      for one in "${paths[@]}"; do
+        [[ "$one" == "$p" ]] && seen=1
+      done
+    fi
+    [[ "$seen" -eq 1 ]] || paths+=("$p")
+  done
+  gnome_set_custom_list "${paths[@]}" || return 1
   gsettings set "${item}:${down}" name "亮度减少" || return 1
   gsettings set "${item}:${down}" command "$bin 0" || return 1
   gsettings set "${item}:${down}" binding "<Control><Super>Left" || return 1
@@ -482,14 +647,19 @@ install_gnome_keys() {
 }
 
 install_xfce_keys() {
-  local bin="$1" key cmd prop cur side file
+  local bin="$1" key cmd prop cur side file label
+  local set_left=0 set_right=0
   if ! timeout 2 xfconf-query -c xfce4-keyboard-shortcuts -l >/dev/null 2>&1; then
     echo "当前没有 XFCE 会话，跳过 XFCE 快捷键。"
     return 0
   fi
   mkdir -p "$BACKUP_DIR"
   for key in "<Control><Super>Left" "<Control><Super>Right"; do
-    if [[ "$key" == *Left ]]; then cmd="$bin 0"; side="left"; else cmd="$bin 1"; side="right"; fi
+    if [[ "$key" == *Left ]]; then
+      cmd="$bin 0"; side="left"; label="Ctrl+Super+左"
+    else
+      cmd="$bin 1"; side="right"; label="Ctrl+Super+右"
+    fi
     prop="/commands/custom/${key}"
     file="$BACKUP_DIR/xfce-${side}.txt"
     cur=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
@@ -498,16 +668,28 @@ install_xfce_keys() {
         echo "__absent__" >"$file"
       else
         printf '%s\n' "$cur" >"$file"
-        echo "XFCE 原来的 ${key} 是: $cur"
       fi
+    fi
+    if [[ -n "$cur" && "$cur" != "$cmd" && "$cur" != *systweak-brightness* ]]; then
+      echo "${C_YELLOW}${label} 已经绑定了：${C_RESET}"
+      echo "  $cur"
+      echo "没有改这条。要给亮度用，请自己改掉原来的快捷键，再运行一次 --apply。"
+      continue
     fi
     if [[ -z "$cur" ]]; then
       xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$cmd"
     else
       xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -t string -s "$cmd"
     fi
+    if [[ "$side" == left ]]; then set_left=1; else set_right=1; fi
   done
-  echo "XFCE：Ctrl+Super+左 减，Ctrl+Super+右 增"
+  if [[ "$set_left" -eq 1 && "$set_right" -eq 1 ]]; then
+    echo "XFCE：Ctrl+Super+左 减，Ctrl+Super+右 增"
+  elif [[ "$set_left" -eq 1 ]]; then
+    echo "XFCE：Ctrl+Super+左 减"
+  elif [[ "$set_right" -eq 1 ]]; then
+    echo "XFCE：Ctrl+Super+右 增"
+  fi
 }
 
 restore_xfce_key() {
@@ -606,26 +788,27 @@ PY
 }
 
 remove_gnome_slots() {
-  local schema="org.gnome.settings-daemon.plugins.media-keys"
   local item="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
-  local prefix="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+  local prefix="$gnome_list_prefix"
   local down="$prefix/systweak-brightness-down/"
   local up="$prefix/systweak-brightness-up/"
-  local existing p kept=() joined
-  existing=$(gsettings get "$schema" custom-keybindings 2>/dev/null || echo "@as []")
-  while IFS= read -r p; do
-    [[ -z "$p" ]] && continue
-    [[ "$p" == "$down" || "$p" == "$up" ]] && continue
-    kept+=("$p")
-  done < <(grep -oE "${prefix}/[^']+/" <<<"$existing" || true)
-  if [[ "${#kept[@]}" -eq 0 ]]; then
-    gsettings set "$schema" custom-keybindings "@as []"
-  else
-    joined=""
-    for p in "${kept[@]}"; do
-      joined+="'$p', "
+  local p
+  local -a current=() kept=()
+  gnome_load_paths current
+  if [[ "$GNOME_LIST_READ_OK" -ne 1 ]]; then
+    echo "读不到现有的自定义快捷键，没有改。" >&2
+    return 1
+  fi
+  if [[ "${#current[@]}" -gt 0 ]]; then
+    for p in "${current[@]}"; do
+      [[ "$p" == "$down" || "$p" == "$up" ]] && continue
+      kept+=("$p")
     done
-    gsettings set "$schema" custom-keybindings "[${joined%, }]"
+  fi
+  if [[ "${#kept[@]}" -eq 0 ]]; then
+    gnome_set_custom_list || return 1
+  else
+    gnome_set_custom_list "${kept[@]}" || return 1
   fi
   local slot
   for slot in "$down" "$up"; do
@@ -663,15 +846,64 @@ cmd_undo() {
   scrub_xfce_xml >/dev/null || true
   sleep 0.3
   scrub_xfce_xml >/dev/null || true
-  if [[ -f "$BACKUP_DIR/fluxbox-keys.bak" && -f "$HOME/.fluxbox/keys" ]]; then
-    cp -a "$BACKUP_DIR/fluxbox-keys.bak" "$HOME/.fluxbox/keys"
+  if [[ -f "$HOME/.fluxbox/keys" ]]; then
+    python3 - "$HOME/.fluxbox/keys" "$BACKUP_DIR/fluxbox-keys.bak" << 'PY'
+import pathlib, sys
+path, backup = sys.argv[1:]
+file = pathlib.Path(path)
+lines = file.read_text().splitlines(True)
+def brightness_key(line):
+    return (not line.lstrip().startswith("#")
+            and "brightness" in line
+            and ("Control Mod4 Left" in line or "Control Mod4 Right" in line))
+old = []
+bak = pathlib.Path(backup)
+if bak.exists():
+    old = [line for line in bak.read_text().splitlines(True) if brightness_key(line)]
+out, put = [], False
+changed = False
+for line in lines:
+    if brightness_key(line):
+        changed = True
+        if old and not put:
+            out.extend(old)
+            put = True
+        continue
+    out.append(line)
+if changed:
+    file.write_text("".join(out))
+PY
     rm -f "$BACKUP_DIR/fluxbox-keys.bak"
-    echo "已恢复 ~/.fluxbox/keys。"
+    echo "已去掉 Fluxbox 里本次加的亮度快捷键。"
   fi
-  if [[ -f "$BACKUP_DIR/fluxbox-menu.bak" && -f "$HOME/.fluxbox/menu" ]]; then
-    cp -a "$BACKUP_DIR/fluxbox-menu.bak" "$HOME/.fluxbox/menu"
+  if [[ -f "$HOME/.fluxbox/menu" ]]; then
+    python3 - "$HOME/.fluxbox/menu" "$BACKUP_DIR/fluxbox-menu.bak" << 'PY'
+import pathlib, sys
+path, backup = sys.argv[1:]
+file = pathlib.Path(path)
+lines = file.read_text().splitlines(True)
+def brightness_item(line):
+    return ("brightness.sh" in line or "xrandrBrightnessControl.sh" in line
+            or "brightness-setup.sh" in line)
+old = []
+bak = pathlib.Path(backup)
+if bak.exists():
+    old = [line for line in bak.read_text().splitlines(True) if brightness_item(line)]
+out, put = [], False
+changed = False
+for line in lines:
+    if brightness_item(line):
+        changed = True
+        if old and not put:
+            out.extend(old)
+            put = True
+        continue
+    out.append(line)
+if changed:
+    file.write_text("".join(out))
+PY
     rm -f "$BACKUP_DIR/fluxbox-menu.bak"
-    echo "已恢复 ~/.fluxbox/menu。"
+    echo "已去掉 Fluxbox 菜单里本次加的亮度项。"
   fi
   if [[ -f "$CONF" ]]; then
     mkdir -p "$BACKUP_DIR"
@@ -715,7 +947,7 @@ usage() {
 用法: brightness-setup.sh <命令>
 
   --apply         部署到 ~/.local，写入 Ctrl+Super+左/右
-  --undo          卸掉快捷键和安装副本，恢复被覆盖的按键
+  --undo          只去掉本次加的亮度快捷键和安装副本
   --reconfigure   重新走检测、选择、测试
   --status        看部署、快捷键和配置
   --help

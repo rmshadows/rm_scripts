@@ -14,6 +14,7 @@
 #   ./wifi-ctrl.sh test [网卡]          连通性测试
 #   -h, --help
 # 注意：radio/up/down/reconnect 需要 root（自动 sudo）；status/scan 的读取不需要。
+# 交互总入口是同目录的 ./net.sh。本脚本无参数时仍是无线控制菜单。
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -208,4 +209,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

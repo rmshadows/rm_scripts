@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# GNOME：Alt+Shift+M 把本机微信「接收文件」目录加成可写（自动发现账号）
+# 把本机微信「接收文件」目录加成可写（自动发现账号）。
+# GNOME：安装时绑定 Alt+Shift+M，只新增一条自定义快捷键，不改已有的。
+# 其他桌面：只安装命令，结束时提示你自己去键盘设置里填这条命令。
 # 用法: ./wechat-recv-writable.sh            # 开关：未装则装，已装则卸
 #       ./wechat-recv-writable.sh --apply    # 只安装
 #       ./wechat-recv-writable.sh --undo     # 只卸载
@@ -141,6 +143,31 @@ need_gsettings() {
   command -v gsettings >/dev/null 2>&1 || die "需要 gsettings（在目标用户的 GNOME 会话下运行）"
 }
 
+# 只有 GNOME / Unity 会读这组自定义快捷键。XFCE、KDE 写了也不生效。
+is_gnome_desktop() {
+  local desk="${XDG_CURRENT_DESKTOP:-} ${XDG_SESSION_DESKTOP:-}"
+  [[ "$desk" == *[Gg][Nn][Oo][Mm][Ee]* || "$desk" == *[Uu][Nn][Ii][Tt][Yy]* ]]
+}
+
+# <Shift><Alt>m 和 <Alt><Shift>m 视为同一组合。
+norm_bind() {
+  local s="$1" key mods
+  key=$(printf '%s' "$s" | grep -oE '[^<>]+$' || true)
+  mods=$(printf '%s' "$s" | grep -oE '<[^>]+>' | tr -d '<>' | tr '[:upper:]' '[:lower:]' | sort | tr '\n' ' ')
+  printf '%s|%s' "$mods" "$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+}
+
+print_manual_shortcut() {
+  cat <<EOF
+没有改系统里的快捷键。
+请到当前桌面的键盘设置里新增一条应用程序快捷键，命令填：
+
+  ${HELPER} --chmod
+
+按键可以自定，例如 Alt+Shift+M。按下后会把已发现的微信接收目录设为可写。
+EOF
+}
+
 kb_paths() {
   gsettings get "$KB_SCHEMA" custom-keybindings \
     | grep -oE "${KB_PREFIX}/custom[0-9]+/" || true
@@ -159,6 +186,25 @@ kb_find_ours() {
     cmd=$(kb_get "$p" command)
     if [[ "$name" == "$KB_NAME" || "$cmd" == *wechat-recv-writable* ]]; then
       printf '%s\n' "$p"
+      return 0
+    fi
+  done < <(kb_paths)
+  return 1
+}
+
+# 别的自定义快捷键已经占用这个按键时，返回那条的名称。
+kb_binding_owner() {
+  local want="$1" p name bind cmd
+  want=$(norm_bind "$want")
+  while IFS= read -r p; do
+    [[ -z "$p" ]] && continue
+    name=$(kb_get "$p" name)
+    cmd=$(kb_get "$p" command 2>/dev/null || true)
+    [[ "$name" == "$KB_NAME" || "$cmd" == *wechat-recv-writable* ]] && continue
+    bind=$(kb_get "$p" binding)
+    [[ -z "$bind" || "$bind" == "@as []" ]] && continue
+    if [[ "$(norm_bind "$bind")" == "$want" ]]; then
+      printf '%s\n' "${name:-$bind}"
       return 0
     fi
   done < <(kb_paths)
@@ -192,11 +238,16 @@ kb_list_set_from_paths() {
 }
 
 kb_list_add() {
-  local new="$1" p
+  local new="$1" p raw
   local paths=()
+  raw=$(gsettings get "$KB_SCHEMA" custom-keybindings 2>/dev/null || true)
   while IFS= read -r p; do
     [[ -n "$p" ]] && paths+=("$p")
   done < <(kb_paths)
+  # 列表不是空的，但一个槽位都没解析出来时，不要写回去，以免把原有快捷键清掉。
+  if [[ -n "$raw" && "$raw" != "@as []" && ${#paths[@]} -eq 0 ]]; then
+    die "读不到现有自定义快捷键，没有改动。"
+  fi
   for p in "${paths[@]}"; do
     [[ "$p" == "$new" ]] && return 0
   done
@@ -233,6 +284,9 @@ install_helper() {
 
 is_applied() {
   [[ -x "$HELPER" ]] || return 1
+  if ! is_gnome_desktop; then
+    return 0
+  fi
   local slot
   slot=$(kb_find_ours 2>/dev/null || true)
   [[ -n "$slot" ]] || return 1
@@ -245,7 +299,13 @@ cmd_status() {
   echo "备份: $BACKUP_DIR"
   echo "执行体: $HELPER$([ -x "$HELPER" ] && echo '（已安装）' || echo '（未安装）')"
   echo "快捷键: ${KB_BIND}  名称: ${KB_NAME}"
-  if command -v gsettings >/dev/null 2>&1; then
+  if ! is_gnome_desktop; then
+    echo "桌面: 不是 GNOME，本脚本不写快捷键"
+    if [[ -x "$HELPER" ]]; then
+      echo "请在当前桌面的键盘设置里新增快捷键，命令填："
+      echo "  ${HELPER} --chmod"
+    fi
+  elif command -v gsettings >/dev/null 2>&1; then
     local slot
     if slot=$(kb_find_ours); then
       echo "槽位: $slot"
@@ -264,9 +324,28 @@ cmd_status() {
 }
 
 cmd_apply() {
-  need_gsettings
   mkdir -p "$BACKUP_DIR"
   install_helper
+
+  if ! is_gnome_desktop; then
+    log "当前不是 GNOME（${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-未知}}），没有改快捷键。"
+    print_manual_shortcut
+    echo
+    echo "将处理的目录:"
+    cmd_list || true
+    return 0
+  fi
+
+  need_gsettings
+  local owner=""
+  if owner=$(kb_binding_owner "$KB_BIND"); then
+    log "Alt+Shift+M 已被「${owner}」占用，没有改那条，也没有新增快捷键。"
+    print_manual_shortcut
+    echo
+    echo "将处理的目录:"
+    cmd_list || true
+    return 0
+  fi
 
   local slot created=0
   if slot=$(kb_find_ours); then
@@ -302,6 +381,17 @@ cmd_apply() {
 }
 
 cmd_undo() {
+  if ! is_gnome_desktop; then
+    if [[ -f "$HELPER" ]]; then
+      rm -f "$HELPER"
+      log "已删除执行体: $HELPER"
+    else
+      log "执行体不存在，跳过"
+    fi
+    log "不是 GNOME，没有改过快捷键。"
+    return 0
+  fi
+
   need_gsettings
   local slot created=1
 
@@ -358,8 +448,11 @@ usage() {
   --list      只列出将处理的目录
   --help
 
-快捷键: Alt+Shift+M（${KB_BIND}）
-每次按快捷键都会重新扫描：
+GNOME 上安装时绑定 Alt+Shift+M（${KB_BIND}），只新增这一条。
+这个按键若已被别的自定义快捷键占用，则不改它。
+其他桌面只安装命令，并提示你自己添加快捷键。
+命令: ${HELPER} --chmod
+每次按下都会重新扫描：
   • <文档>/xwechat_files/<账号>/msg/file     （Linux 微信）
   • <文档>/WeChat Files/<账号>/FileStorage/File （Wine 微信）
 额外搜索根: WECHAT_WRITABLE_EXTRA_ROOTS="路径1 路径2"

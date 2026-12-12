@@ -42,11 +42,14 @@
 | `venv-prompt.sh` | 隐藏/恢复提示符前的 `(.PythonVenv)` 标记（venv 照常激活，仅不显示名字） | 好（删标记块/还原激活文件） |
 | `setup-zsh.sh` | 安装 zsh/插件，写入 **GNOME Init 同款 zshrc**（脚本内已嵌好，拷走即可跑；仓库里由 `shared/sync-zshrc.sh` 生成内嵌正文），root+当前用户切 zsh | 中（还原 shell 与 `.zshrc`；包不卸） |
 | `rime-chinese-mode.sh` | 当前会话切到 Rime 中文模式 | 弱（即时操作，无持久备份） |
+| `fcitx4-rime-ascii.sh` | 银河麒麟 fcitx4 + rime：左 Shift 不再切英文，窗口间共用中英状态。不挂 Lua | 好（按备份还原 yaml / fcitx config，并删掉本脚本装的 `zh`） |
 | `lightdm-gtk-greeter.sh` | LightDM 使用 **lightdm-gtk-greeter**（可设为默认 DM） | 中（还原 conf/默认 DM；包不卸） |
 | `lightdm-gtk-background.sh` | 设置 LightDM GTK greeter 背景图 | 好（还原 conf） |
-| `wechat-recv-writable.sh` | GNOME：Alt+Shift+M 把微信接收文件目录设为可写（自动发现账号） | 好（还原原快捷键） |
+| `wechat-recv-writable.sh` | 把微信接收目录设为可写。GNOME 上只新增 Alt+Shift+M；其他桌面只安装命令并提示自行设快捷键 | 好（GNOME 还原原快捷键；其他桌面只删命令） |
 | `udisks-automount.sh` | 交互控制分区/整盘自动挂载：读写、只读、不自动、忽略（udev + udisks2；可选 GNOME 全局开关） | 好（删规则/清策略） |
 | `autostart-apps.sh` | 交互管理三级自启动（用户桌面、用户 systemd、系统 systemd），可多选批量启用/禁用。桌面项只写用户目录覆盖 | 好（桌面覆盖可删；systemd 用 enable/disable 还原） |
+| `xcape.sh` | 控制 xcape：开关、查看、改映射和生效桌面。默认只在写出的桌面里启动 | 好（`off` 停进程并关掉自启动） |
+| `netswitch` | 每块网卡一个开关，无线可扫描连接，可指定主网卡。`--install` 装到 `~/.local/bin`，`--uninstall` 卸掉。GNOME 网络设置从窗口按钮打开 | 弱（`--undo` 只撤销最近一次开关或设主网卡；`--uninstall` 只删命令） |
 | `brightness/brightness-setup.sh` | 部署/卸载亮度调节。`--apply` 装到 `~/.local` 并写入 Ctrl+Super+左/右；`--undo` 卸快捷键和副本；`--reconfigure` 重走向导 | 好（卸快捷键、安装副本和配置；被覆盖的按键按备份恢复） |
 | `git-github-proxy.sh` | GitHub：平时直连；失败时按仓库地址走 SOCKS（HTTPS）或 SSH 代理（可在上层目录指定子文件夹） | 好（删 SSH 配置块） |
 | `_template.sh` | 新脚本模板 | — |

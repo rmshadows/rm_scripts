@@ -1,5 +1,6 @@
 #!/bin/bash
-# KVM Manager 总菜单（推荐入口：无需记命令）
+# 管理员功能菜单。已经知道要做查看、电源、网络、磁盘、共享、快照、新建或改连接时，直接用这个。
+# 给办公人员点的图形窗口是 ./kvm-guide.sh，本菜单不负责那种操作。
 
 set -euo pipefail
 
@@ -14,7 +15,7 @@ kvm_main_menu() {
 
     while true; do
         clear 2>/dev/null || true
-        kvm_heading "KVM Manager"
+        kvm_heading "KVM 管理"
         kvm_info "连接: ${KVM_VIRSH_URI:-默认}  |  写入操作请用 sudo ./kvm.sh"
         echo
         echo "  1) 查看虚拟机      (信息 / 详情 / 快照)"

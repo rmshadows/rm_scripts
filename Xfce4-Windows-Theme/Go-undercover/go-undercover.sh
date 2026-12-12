@@ -48,6 +48,7 @@ enable_undercover() {
 		find . -type f -exec sh -c \
 			'[ -f ~/.config/"$1" ] && mv ~/.config/"$1" ~/.config/"${1}.undercover"' _ {} \;)
 	cp -r $CONF_FILES/* ~/.config/
+	apply_windows_wallpaper
 	[ -f ~/.face ] && mv ~/.face ~/.face.undercover
 	printf ': undercover && export PS1='\''C:${PWD//\//\\\\\}> '\''\n' >> ~/.bashrc
 	printf ': undercover && export PS1='\''C:${PWD//\//\\\\}> '\''\n' >> ~/.zshrc
@@ -75,6 +76,7 @@ repair_session() {
 		echo "没有 xfconf-query，跳过面板检查"
 		return 0
 	fi
+	changed=0
 	panels=$(xfconf-query -c xfce4-panel -l 2>/dev/null \
 		| sed -n 's|^/panels/\(panel-[0-9][0-9]*\)/.*|\1|p' | sort -u)
 	for p in $panels; do
@@ -82,10 +84,13 @@ repair_session() {
 		if [ "$cur" != "0" ]; then
 			xfconf-query -c xfce4-panel -p "/panels/$p/autohide-behavior" -n -t uint -s 0
 			echo "已关闭面板 $p 的自动隐藏"
+			changed=1
 		fi
 	done
 	# 早上那版把目录菜单主目录写成了 /root。这里一律写成当前用户的家目录。
-	xfconf-query -c xfce4-panel -l -v 2>/dev/null | while read -r prop val; do
+	panel_list=$(xfconf-query -c xfce4-panel -l -v 2>/dev/null || true)
+	while read -r prop val; do
+		[ -n "$prop" ] || continue
 		case "$prop" in
 			/plugins/plugin-*) ;;
 			*) continue ;;
@@ -95,27 +100,115 @@ repair_session() {
 		base=$(xfconf-query -c xfce4-panel -p "/plugins/$plug/base-directory" 2>/dev/null || true)
 		if [ "$base" != "$HOME" ]; then
 			xfconf-query -c xfce4-panel -p "/plugins/$plug/base-directory" -n -t string -s "$HOME"
+			echo "目录菜单主目录：$HOME"
+			changed=1
 		fi
-		echo "目录菜单主目录：$HOME"
-	done
+	done <<EOF
+$panel_list
+EOF
 	# 插件名没列出来时，仍把值为 /root 的起始文件夹改掉。
-	xfconf-query -c xfce4-panel -l 2>/dev/null | grep '/base-directory$' | while read -r prop; do
+	base_list=$(xfconf-query -c xfce4-panel -l 2>/dev/null | grep '/base-directory$' || true)
+	while read -r prop; do
+		[ -n "$prop" ] || continue
 		base=$(xfconf-query -c xfce4-panel -p "$prop" 2>/dev/null || true)
 		if [ "$base" = "/root" ]; then
 			xfconf-query -c xfce4-panel -p "$prop" -n -t string -s "$HOME"
 			echo "目录菜单主目录：$HOME"
+			changed=1
 		fi
+	done <<EOF
+$base_list
+EOF
+	if [ "$changed" = 0 ]; then
+		echo "已正确  面板"
+	fi
+}
+
+# 当前接上的屏幕、每个工作区的壁纸已经是 Windows-10.jpg 时返回 0。
+wallpaper_matches() {
+	monitors=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1}')
+	ws=$(xfconf-query -c xfwm4 -p /general/workspace_count 2>/dev/null || echo 1)
+	case "$ws" in
+		''|*[!0-9]*) ws=1 ;;
+	esac
+	[ "$ws" -ge 1 ] || ws=1
+	names=$monitors
+	[ -n "$names" ] || names=0
+	n=0
+	for mon in $names; do
+		targets=$mon
+		if [ -n "$monitors" ]; then
+			targets="$mon $n"
+			n=$((n + 1))
+		fi
+		for name in $targets; do
+			i=0
+			while [ "$i" -lt "$ws" ]; do
+				cur=$(xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor${name}/workspace${i}/last-image" 2>/dev/null || true)
+				[ "$cur" = "$WALLPAPER" ] || return 1
+				i=$((i + 1))
+			done
+			cur=$(xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor${name}/last-image" 2>/dev/null || true)
+			[ "$cur" = "$WALLPAPER" ] || return 1
+		done
 	done
-	images=$(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep 'last-image$' || true)
-	for prop in $images; do
-		val=$(xfconf-query -c xfce4-desktop -p "$prop" 2>/dev/null || true)
-		case "$val" in
-			*kali-undercover*)
-				xfconf-query -c xfce4-desktop -p "$prop" -n -t string -s "$WALLPAPER"
-				echo "壁纸路径已改正"
-				;;
-		esac
+	return 0
+}
+
+# 把当前接上的每块屏幕、每个工作区都换成 Windows-10.jpg。
+# 屏幕名来自这台机器的 xrandr，不写死某一台的接口。
+# XFCE 4.20 用 monitorHDMI-1、monitorDisplayPort-0 这种名字。
+# 更老的 XFCE 用 monitor0、monitor1。两种都写。
+set_wallpaper_monitor() {
+	base="/backdrop/screen0/monitor$1"
+	i=0
+	while [ "$i" -lt "$ws" ]; do
+		xfconf-query -c xfce4-desktop -p "$base/workspace$i/last-image" -n -t string -s "$WALLPAPER"
+		xfconf-query -c xfce4-desktop -p "$base/workspace$i/image-style" -n -t int -s 5
+		i=$((i + 1))
 	done
+	xfconf-query -c xfce4-desktop -p "$base/last-image" -n -t string -s "$WALLPAPER"
+	xfconf-query -c xfce4-desktop -p "$base/last-single-image" -n -t string -s "$WALLPAPER"
+	xfconf-query -c xfce4-desktop -p "$base/image-path" -n -t string -s "$WALLPAPER"
+	xfconf-query -c xfce4-desktop -p "$base/image-style" -n -t int -s 5
+	xfconf-query -c xfce4-desktop -p "$base/image-show" -n -t bool -s true
+}
+
+apply_windows_wallpaper() {
+	monitors="" ws="" i="" mon="" n=""
+	if [ ! -f "$WALLPAPER" ]; then
+		echo "没有壁纸：$WALLPAPER"
+		return 0
+	fi
+	if ! command -v xfconf-query >/dev/null 2>&1; then
+		echo "没有 xfconf-query，跳过壁纸"
+		return 0
+	fi
+	if wallpaper_matches; then
+		echo "已正确  壁纸 ${WALLPAPER}"
+		return 0
+	fi
+	monitors=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1}')
+	ws=$(xfconf-query -c xfwm4 -p /general/workspace_count 2>/dev/null || echo 1)
+	case "$ws" in
+		''|*[!0-9]*) ws=1 ;;
+	esac
+	[ "$ws" -ge 1 ] || ws=1
+	if [ -z "$monitors" ]; then
+		set_wallpaper_monitor 0
+		echo "壁纸：没有查到屏幕，已写 monitor0 -> $WALLPAPER"
+	else
+		n=0
+		for mon in $monitors; do
+			set_wallpaper_monitor "$mon"
+			set_wallpaper_monitor "$n"
+			n=$((n + 1))
+		done
+		echo "壁纸：当前屏幕 ${monitors}，共 ${ws} 个工作区 -> $WALLPAPER"
+	fi
+	if command -v xfdesktop >/dev/null 2>&1; then
+		xfdesktop --reload >/dev/null 2>&1 || true
+	fi
 }
 
 usage() {
@@ -123,14 +216,19 @@ usage() {
 	echo "  不带参数    在 Windows 外观和原来的外观之间切换" >&2
 	echo "  --enable    打开 Windows 外观；已经打开时只检查面板" >&2
 	echo "  --disable   恢复打开前的外观" >&2
-	echo "  --repair    只检查自动隐藏、目录菜单和壁纸路径" >&2
+	echo "  --repair    只检查自动隐藏和目录菜单" >&2
+	echo "  --wallpaper 把壁纸换成 Windows-10.jpg" >&2
 }
 
 case "${1:-}" in
+	--wallpaper)
+		apply_windows_wallpaper
+		;;
 	--enable)
 		if [ -f "$DIR/lock" ]; then
-			echo "已经是 Windows 外观，只检查面板。"
+			echo "已经是 Windows 外观，检查面板和壁纸。"
 			repair_session
+			apply_windows_wallpaper
 		else
 			killall xfce4-notifyd 2>/dev/null || true
 			enable_undercover

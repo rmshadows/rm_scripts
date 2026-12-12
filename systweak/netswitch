@@ -1,243 +1,1281 @@
 #!/usr/bin/env bash
-# netswitch —— 网卡独立开关 / 自动连接控制（zenity 图形界面）
+# netswitch —— 每块网卡一个开关，并可指定主网卡。无线网卡可以扫描并连接。
 #
-# 每块网卡一个开关的现成界面只有这两处，都会拖进整套桌面，国产系统上常和现有桌面冲突：
-#   GNOME：sudo apt install gnome-control-center
-#          gnome-control-center network
-#   KDE：  sudo apt install systemsettings plasma-nm
-#          systemsettings kcm_networkmanagement
-# 不装这两个桌面时，发行版里没有同等的按网卡开关面板。
-# nm-connection-editor（包 nm-connection-editor，GTK3，不依赖 GNOME/KDE 会话）
-# 只能按「连接配置」激活、断开和绑定网卡，没有每块网卡一个开关。
-# 托盘里的 nm-applet、nm-tray 也没有这个开关。
-# 所以本脚本是备用控制器：只要 NetworkManager 和 zenity，XFCE / Fluxbox 都能用。
-# 以后把本脚本做成轻量控制器；上面的 GNOME 命令留作能装 GNOME 时的现成界面。
+# 直接打开自带窗口。窗口标题栏的「GNOME 设置」才去开 GNOME 网络页。
+# 命令行要只开 GNOME：netswitch --ui gnome
 #
-# 现在已经能做：
-#   * 每个网卡单独 连接 / 断开
-#   * 一键“只用这块网卡”（自动断开其它网卡）
-#   * 单独设置某网卡的配置是否开机自动连接
-#   * 直接跳到该网卡的 nm-connection-editor 编辑界面
+# 自带窗口只动有线和无线。关掉网卡时禁止它自动再连。
+# 主网卡：把它的路由优先级写成 100，其它有线/无线配置写成 900（数字越小越优先）。
+# 其它网卡保持连接。网段不同时，各自网段仍走各自的网卡；网段相同时，流量偏向主网卡。
+# VPN、隧道、回环不动。主网卡断开后，下一块有线/无线会顶上。
 #
-# 用法：netswitch            图形界面
-#       netswitch --dump     只打印网卡清单（调试用，不起界面）
+# 用法：
+#   netswitch                         打开自带窗口
+#   netswitch --ui gnome              只打开 GNOME 网络设置
+#   netswitch --status                看主路由、每块网卡
+#   netswitch --dump                  打印网卡表
+#   netswitch --switch 网卡 on|off    开或关一块网卡
+#   netswitch --primary 网卡          把这块设为主网卡
+#   netswitch --wifi-list 网卡        列出扫到的无线网络
+#   netswitch --wifi-rescan 网卡      重新扫描再列出
+#   netswitch --wifi-connect 网卡 SSID [--hidden]
+#                                     连接。密码放环境变量 NETSWITCH_WIFI_PASSWORD
+#   netswitch --undo                  撤销最近一次开关或设主网卡
+#   netswitch --install               装到 ~/.local/bin/netswitch，终端可直接运行
+#   netswitch --uninstall             卸掉这条命令
+#   netswitch --help
 #
+# 依赖：network-manager。自带窗口优先 python3-gi（GTK3），没有则用 zenity。
+# 一个文件拷走即可跑。
 set -uo pipefail
 
-APP="网卡控制"
+NAME="netswitch"
+BACKUP_DIR="${SYSTWEAK_BACKUP:-$HOME/.systweak-backup}/${NAME}"
+LAST="$BACKUP_DIR/last.tsv"
+SELF=$(readlink -f "$0")
+
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/$(id -u)/bus" ]]; then
+	export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+fi
+
+die() { echo "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-info() { zenity --info  --title="$APP" --width=460 --text="$1" 2>/dev/null; }
-fail() { zenity --error --title="$APP" --width=520 --text="$1" 2>/dev/null; }
+have_gnome() { have gnome-control-center; }
 
-need_deps() {
-    local miss=()
-    have nmcli  || miss+=("network-manager")
-    have zenity || miss+=("zenity")
-    if [ ${#miss[@]} -gt 0 ]; then
-        echo "缺少依赖: ${miss[*]}" >&2
-        have zenity && fail "缺少依赖：${miss[*]}\n请先安装后再运行。"
-        exit 1
-    fi
+python_bin() {
+	if [[ -x /usr/bin/python3 ]]; then
+		printf '%s\n' /usr/bin/python3
+	else
+		command -v python3 2>/dev/null || true
+	fi
+}
+
+have_gtk() {
+	local py
+	py=$(python_bin)
+	[[ -n "$py" ]] || return 1
+	"$py" -c 'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk' >/dev/null 2>&1
+}
+
+usage() {
+	cat <<EOF
+用法：netswitch [选项]
+
+  netswitch                         打开自带窗口
+  netswitch --ui gnome              只打开 GNOME 网络设置
+  netswitch --status                看主路由、每块网卡
+  netswitch --dump                  打印网卡表
+  netswitch --switch 网卡 on|off    打开或关掉一块网卡
+  netswitch --primary 网卡          把这块网卡设为上网用的主网卡
+  netswitch --wifi-list 网卡        列出扫到的无线网络
+  netswitch --wifi-rescan 网卡      重新扫描再列出
+  netswitch --wifi-connect 网卡 SSID [--hidden]
+                                    连接。密码用环境变量 NETSWITCH_WIFI_PASSWORD
+  netswitch --undo                  撤销最近一次开关或设主网卡
+  netswitch --install               装到 ~/.local/bin，之后终端执行 netswitch
+  netswitch --uninstall             卸掉这条命令
+  netswitch --help
+
+直接打开自带窗口。GNOME 网络设置从窗口标题栏的按钮打开。
+无线网卡可以扫描并连接。关掉的网卡不会自动再连。
+主网卡只决定默认路由（上网走哪块）。其它网卡保持连接。
+窗口大小记在 ~/.config/systweak/netswitch.geom
+撤销记录：${LAST}
+EOF
+}
+
+install_path() {
+	printf '%s\n' "${HOME}/.local/bin/netswitch"
+}
+
+cmd_install() {
+	local dest
+	[[ "$(id -u)" -eq 0 ]] && die "请用桌面用户执行：./netswitch --install"
+	dest=$(install_path)
+	mkdir -p "$(dirname "$dest")"
+	if [[ "$SELF" == "$dest" ]] || { [[ -f "$dest" ]] && cmp -s "$SELF" "$dest"; }; then
+		echo "已安装  $dest"
+	else
+		local updated=0
+		[[ -f "$dest" ]] && updated=1
+		cp -f "$SELF" "$dest"
+		chmod 755 "$dest"
+		if [[ "$updated" -eq 1 ]]; then
+			echo "已更新  $dest"
+		else
+			echo "已安装  $dest"
+		fi
+	fi
+	echo "终端里执行：netswitch"
+	echo "卸掉：netswitch --uninstall"
+}
+
+cmd_uninstall() {
+	local dest
+	[[ "$(id -u)" -eq 0 ]] && die "请用桌面用户执行：netswitch --uninstall"
+	dest=$(install_path)
+	if [[ ! -e "$dest" ]]; then
+		echo "没有安装：$dest"
+		return 0
+	fi
+	if ! grep -q 'netswitch ——' "$dest" 2>/dev/null; then
+		die "$dest 不是 netswitch，没有删除"
+	fi
+	rm -f "$dest"
+	echo "已卸载  $dest"
+}
+
+# 最低优先级（数字最小）的 IPv4 默认路由。输出「metric<TAB>dev」，没有则为空。
+default_route() {
+	have ip || return 0
+	LC_ALL=C ip -4 route show default 2>/dev/null | awk '
+		{
+			dev = ""; met = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dev" && i < NF) dev = $(i + 1)
+				if ($i == "metric" && i < NF) met = $(i + 1)
+			}
+			if (dev == "") next
+			if (met == "") met = 0
+			print met "\t" dev
+		}
+	' | sort -n | awk 'NR == 1 { print; exit }'
+}
+
+dev_field() {
+	local dev=$1 field=$2 val
+	val=$(LC_ALL=C nmcli -g "$field" device show "$dev" 2>/dev/null || true)
+	[[ "$val" == "--" ]] && val=
+	printf '%s\n' "$val"
+}
+
+# 有线/无线，一行一个：device type state autoconnect name uuid gateway primary metric
+collect_tsv() {
+	local dev type state ac name uuid gw route met pdev primary metric
+	route=$(default_route)
+	met=${route%%$'\t'*}
+	pdev=${route#*$'\t'}
+	[[ "$route" == "$pdev" ]] && pdev=
+	while IFS=: read -r dev type state; do
+		[[ -z "${dev:-}" ]] && continue
+		case "$type" in
+			ethernet|wifi) ;;
+			*) continue ;;
+		esac
+		ac=$(dev_field "$dev" GENERAL.AUTOCONNECT)
+		name=$(dev_field "$dev" GENERAL.CONNECTION)
+		uuid=$(dev_field "$dev" GENERAL.CON-UUID)
+		gw=$(dev_field "$dev" IP4.GATEWAY)
+		[[ -z "$ac" ]] && ac=no
+		[[ -z "$name" ]] && name=-
+		[[ -z "$uuid" ]] && uuid=-
+		[[ -z "$gw" ]] && gw=-
+		name=${name//$'\t'/ }
+		if [[ -n "$pdev" && "$dev" == "$pdev" ]]; then
+			primary=yes
+			metric=$met
+		else
+			primary=no
+			metric=-
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+			"$dev" "$type" "$state" "$ac" "$name" "$uuid" "$gw" "$primary" "$metric"
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null)
+}
+
+require_device() {
+	local dev=$1
+	collect_tsv | awk -F '\t' -v d="$dev" '$1 == d { found = 1 } END { exit !found }' \
+		|| die "没有这块有线/无线网卡：$dev"
+}
+
+require_wifi() {
+	local dev=$1 type
+	require_device "$dev"
+	type=$(collect_tsv | awk -F '\t' -v d="$dev" '$1 == d { print $2; exit }')
+	[[ "$type" == wifi ]] || die "$dev 不是无线网卡"
+}
+
+wifi_known_ssids() {
+	local uuid type ssid
+	while IFS=: read -r uuid type; do
+		[[ "$type" == "802-11-wireless" ]] || continue
+		ssid=$(LC_ALL=C nmcli -g 802-11-wireless.ssid connection show "$uuid" 2>/dev/null || true)
+		[[ -n "$ssid" ]] && printf '%s\n' "$ssid"
+	done < <(LC_ALL=C nmcli -t -f UUID,TYPE connection show 2>/dev/null)
+}
+
+# 输出：in_use<TAB>ssid<TAB>signal<TAB>security<TAB>known
+# 同名网络只留信号最强的一条。空 SSID（隐藏网络）不列出。
+wifi_list_tsv() {
+	local dev=$1 ssid inuse signal security known
+	local -A seen=()
+	require_wifi "$dev"
+	while IFS= read -r ssid; do
+		[[ -n "$ssid" ]] && seen["$ssid"]=1
+	done < <(wifi_known_ssids)
+	while IFS=$'\t' read -r inuse ssid signal security; do
+		[[ -z "$ssid" ]] && continue
+		known=no
+		[[ -n "${seen[$ssid]:-}" ]] && known=yes
+		printf '%s\t%s\t%s\t%s\t%s\n' "$inuse" "$ssid" "$signal" "$security" "$known"
+	done < <(LC_ALL=C nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list ifname "$dev" 2>/dev/null | awk '
+		function take(line, a,    i, c, field, n) {
+			n = 0
+			field = ""
+			for (i = 1; i <= length(line); i++) {
+				c = substr(line, i, 1)
+				if (c == "\\" && i < length(line)) {
+					i++
+					field = field substr(line, i, 1)
+				} else if (c == ":") {
+					n++
+					a[n] = field
+					field = ""
+				} else {
+					field = field c
+				}
+			}
+			n++
+			a[n] = field
+			return n
+		}
+		{
+			n = take($0, a)
+			if (n < 2) next
+			ssid = a[2]
+			if (ssid == "") next
+			gsub(/\t/, " ", ssid)
+			sig = a[3] + 0
+			sec = (n >= 4) ? a[4] : ""
+			inuse = (a[1] ~ /\*/) ? 1 : 0
+			if (!(ssid in best) || sig > sigs[ssid]) {
+				best[ssid] = 1
+				sigs[ssid] = sig
+				secs[ssid] = sec
+			}
+			if (inuse) uses[ssid] = 1
+		}
+		END {
+			for (ssid in best) {
+				printf "%s\t%s\t%d\t%s\n", (uses[ssid] ? "yes" : "no"), ssid, sigs[ssid], secs[ssid]
+			}
+		}
+	')
+}
+
+wifi_connect() {
+	local dev=$1 ssid=$2 hidden=${3:-no} pass err
+	local -a args=()
+	require_wifi "$dev"
+	[[ -n "$ssid" ]] || die "缺少无线网络名称"
+	pass="${NETSWITCH_WIFI_PASSWORD-}"
+	unset NETSWITCH_WIFI_PASSWORD
+	LC_ALL=C nmcli device set "$dev" autoconnect yes >/dev/null 2>&1 || true
+	args=(device wifi connect "$ssid" ifname "$dev")
+	[[ -n "$pass" ]] && args+=(password "$pass")
+	[[ "$hidden" == yes ]] && args+=(hidden yes)
+	if ! err=$(LC_ALL=C nmcli "${args[@]}" 2>&1); then
+		echo "$err" >&2
+		die "没能连上 $ssid"
+	fi
+	echo "已连接 $ssid"
+}
+
+dev_uuid() {
+	local uuid
+	uuid=$(dev_field "$1" GENERAL.CON-UUID)
+	printf '%s\n' "$uuid"
+}
+
+dev_state() {
+	local dev=$1 state
+	state=$(LC_ALL=C nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$dev" '$1 == d { print substr($0, length(d) + 2); exit }')
+	printf '%s\n' "$state"
+}
+
+list_lan_uuids() {
+	local uuid type
+	while IFS=: read -r uuid type; do
+		case "$type" in
+			802-3-ethernet|802-11-wireless) printf '%s\n' "$uuid" ;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f UUID,TYPE connection show 2>/dev/null)
+}
+
+backup_begin() {
+	mkdir -p "$BACKUP_DIR"
+	printf 'kind\t%s\n' "$1" >"$LAST"
+}
+
+backup_device() {
+	local dev=$1 ac state
+	ac=$(dev_field "$dev" GENERAL.AUTOCONNECT)
+	[[ -z "$ac" ]] && ac=no
+	state=$(dev_state "$dev")
+	printf 'device\t%s\t%s\t%s\n' "$dev" "$ac" "$state" >>"$LAST"
+}
+
+backup_conn() {
+	local uuid=$1 m4 m6 d4 d6 n4 n6 ac
+	mapfile -t vals < <(LC_ALL=C nmcli -g ipv4.route-metric,ipv6.route-metric,ipv4.dns-priority,ipv6.dns-priority,ipv4.never-default,ipv6.never-default,connection.autoconnect connection show "$uuid" 2>/dev/null || true)
+	m4=${vals[0]:--1}
+	m6=${vals[1]:--1}
+	d4=${vals[2]:-0}
+	d6=${vals[3]:-0}
+	n4=${vals[4]:-no}
+	n6=${vals[5]:-no}
+	ac=${vals[6]:-yes}
+	printf 'conn\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"$uuid" "$m4" "$m6" "$d4" "$d6" "$n4" "$n6" "$ac" >>"$LAST"
+}
+
+set_prop() {
+	local uuid=$1 key=$2 val=$3
+	if [[ "$val" == "-1" || -z "$val" ]]; then
+		LC_ALL=C nmcli connection modify "$uuid" "$key" ""
+	else
+		LC_ALL=C nmcli connection modify "$uuid" "$key" "$val"
+	fi
+}
+
+modify_metrics() {
+	local uuid=$1 metric=$2 dns=$3 err
+	if err=$(LC_ALL=C nmcli connection modify "$uuid" \
+		ipv4.route-metric "$metric" \
+		ipv6.route-metric "$metric" \
+		ipv4.never-default no \
+		ipv6.never-default no \
+		ipv4.dns-priority "$dns" \
+		ipv6.dns-priority "$dns" 2>&1); then
+		return 0
+	fi
+	echo "$err" >&2
+	LC_ALL=C nmcli connection modify "$uuid" \
+		ipv4.route-metric "$metric" \
+		ipv4.never-default no \
+		ipv4.dns-priority "$dns"
+}
+
+switch_device() {
+	local dev=$1 mode=$2 uuid state err
+	require_device "$dev"
+	state=$(dev_state "$dev")
+	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，没有开关。"
+	uuid=$(dev_uuid "$dev")
+	backup_begin switch
+	backup_device "$dev"
+	[[ -n "$uuid" ]] && backup_conn "$uuid"
+	if [[ "$mode" == off ]]; then
+		if ! err=$(LC_ALL=C nmcli device set "$dev" autoconnect no 2>&1); then
+			echo "$err" >&2
+			die "没能关掉 $dev 的自动连接"
+		fi
+		if [[ -n "$uuid" ]]; then
+			LC_ALL=C nmcli connection modify "$uuid" connection.autoconnect no \
+				|| die "没能关掉 $dev 上配置的自动连接"
+		fi
+		if [[ "$state" == connected* || "$state" == connecting* ]]; then
+			if ! err=$(LC_ALL=C nmcli device disconnect "$dev" 2>&1); then
+				echo "$err" >&2
+				die "没能断开 $dev"
+			fi
+		fi
+		return 0
+	fi
+	if ! err=$(LC_ALL=C nmcli device set "$dev" autoconnect yes 2>&1); then
+		echo "$err" >&2
+		die "没能打开 $dev 的自动连接"
+	fi
+	if [[ -n "$uuid" ]]; then
+		LC_ALL=C nmcli connection modify "$uuid" connection.autoconnect yes \
+			|| die "没能打开 $dev 上配置的自动连接"
+	fi
+	if [[ "$state" == connected* ]]; then
+		return 0
+	fi
+	if ! err=$(LC_ALL=C nmcli device connect "$dev" 2>&1); then
+		# 允许自动连接，但线没插上或这会儿没有无线网时，开关仍然算打开。
+		if [[ "$state" == unavailable* ]]; then
+			echo "$dev 已设为自动连接。现在没有链路（没插网线或无线不可用）。" >&2
+			return 0
+		fi
+		echo "$err" >&2
+		die "已允许 $dev 自动连接，但现在没连上"
+	fi
+}
+
+reapply_lan() {
+	local dev type state
+	while IFS=: read -r dev type state; do
+		case "$type" in
+			ethernet|wifi) ;;
+			*) continue ;;
+		esac
+		[[ "$state" == connected* ]] || continue
+		LC_ALL=C nmcli device reapply "$dev" >/dev/null 2>&1 || true
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null)
+}
+
+primary_device() {
+	local dev=$1 uuid u state route now err
+	require_device "$dev"
+	state=$(dev_state "$dev")
+	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，不能设为主网卡。"
+	uuid=$(dev_uuid "$dev")
+	[[ -n "$uuid" ]] || die "$dev 还没有连接配置。先连上一次，或在连接设置里新建。"
+	backup_begin primary
+	while read -r u; do
+		[[ -n "$u" ]] && backup_conn "$u"
+	done < <(list_lan_uuids)
+	while IFS=: read -r u state; do
+		case "$state" in
+			ethernet|wifi) backup_device "$u" ;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	while read -r u; do
+		[[ -n "$u" ]] || continue
+		if [[ "$u" == "$uuid" ]]; then
+			modify_metrics "$u" 100 0 || die "没能写下 $dev 的路由优先级"
+		else
+			modify_metrics "$u" 900 100 || die "没能写下其它网卡的路由优先级"
+		fi
+	done < <(list_lan_uuids)
+	LC_ALL=C nmcli device set "$dev" autoconnect yes || die "没能打开 $dev 的自动连接"
+	LC_ALL=C nmcli connection modify "$uuid" connection.autoconnect yes || true
+	state=$(dev_state "$dev")
+	if [[ "$state" != connected* ]]; then
+		if ! err=$(LC_ALL=C nmcli device connect "$dev" 2>&1); then
+			echo "$err" >&2
+			die "优先级已写上，但 $dev 现在没连上，还不能当主路由。"
+		fi
+	fi
+	reapply_lan
+	route=$(default_route)
+	now=${route#*$'\t'}
+	[[ "$route" == "$now" ]] && now=
+	if [[ "$now" != "$dev" ]]; then
+		echo "正在重新连接 $dev，让主路由生效。" >&2
+		if ! err=$(LC_ALL=C nmcli connection up "$uuid" 2>&1); then
+			echo "$err" >&2
+			die "优先级已写上，但重新连接 $dev 失败。"
+		fi
+		reapply_lan
+		route=$(default_route)
+		now=${route#*$'\t'}
+		[[ "$route" == "$now" ]] && now=
+	fi
+	if [[ "$now" != "$dev" ]]; then
+		die "优先级已写上，但默认路由现在仍是 ${now:-没有}。可能有 VPN 的优先级更高。"
+	fi
+	echo "已把 $dev 设为主网卡。其它有线/无线保持连接，上网走这块。"
+}
+
+cmd_undo() {
+	local kind uuid m4 m6 d4 d6 n4 n6 ac dev state line
+	[[ -f "$LAST" ]] || die "没有可撤销的操作。"
+	kind=$(awk -F '\t' '$1 == "kind" { print $2; exit }' "$LAST")
+	while IFS=$'\t' read -r line uuid m4 m6 d4 d6 n4 n6 ac; do
+		[[ "$line" == conn ]] || continue
+		set_prop "$uuid" ipv4.route-metric "$m4" || true
+		set_prop "$uuid" ipv6.route-metric "$m6" || true
+		set_prop "$uuid" ipv4.dns-priority "$d4" || true
+		set_prop "$uuid" ipv6.dns-priority "$d6" || true
+		set_prop "$uuid" ipv4.never-default "$n4" || true
+		set_prop "$uuid" ipv6.never-default "$n6" || true
+		set_prop "$uuid" connection.autoconnect "$ac" || true
+	done <"$LAST"
+	reapply_lan
+	while IFS=$'\t' read -r line dev ac state; do
+		[[ "$line" == device ]] || continue
+		LC_ALL=C nmcli device set "$dev" autoconnect "$ac" >/dev/null 2>&1 || true
+		if [[ "$state" == connected* || "$state" == connecting* ]]; then
+			LC_ALL=C nmcli device connect "$dev" >/dev/null 2>&1 || true
+		else
+			LC_ALL=C nmcli device disconnect "$dev" >/dev/null 2>&1 || true
+		fi
+	done <"$LAST"
+	rm -f "$LAST"
+	echo "已撤销最近一次${kind:-操作}。"
+}
+
+cmd_status() {
+	local route met dev line d type state ac name uuid gw primary metric
+	route=$(default_route)
+	if [[ -n "$route" ]]; then
+		met=${route%%$'\t'*}
+		dev=${route#*$'\t'}
+		echo "主路由：$dev  优先级 $met（数字越小越优先）"
+	else
+		echo "主路由：没有 IPv4 默认路由"
+	fi
+	echo
+	while IFS=$'\t' read -r d type state ac name uuid gw primary metric; do
+		[[ "$type" == ethernet ]] && type=有线 || type=无线
+		case "$state" in
+			connected) state=已连接 ;;
+			disconnected) state=未连接 ;;
+			unavailable) state=未就绪 ;;
+			unmanaged) state=未托管 ;;
+			connecting) state=连接中 ;;
+		esac
+		[[ "$ac" == yes ]] && ac=自动连接 || ac=不自动连接
+		[[ "$name" == - ]] && name=无配置
+		if [[ "$primary" == yes ]]; then
+			echo "$d  $type  $state  $ac  主路由  $name"
+		else
+			echo "$d  $type  $state  $ac  $name"
+		fi
+	done < <(collect_tsv)
+}
+
+cmd_dump() {
+	local d type state ac name uuid gw primary metric
+	while IFS=$'\t' read -r d type state ac name uuid gw primary metric; do
+		printf '%s  %s  %s  autoconnect=%s  primary=%s  %s\n' \
+			"$d" "$type" "$state" "$ac" "$primary" "$name"
+	done < <(collect_tsv)
+}
+
+# 内核里的进程名只有 15 个字符，pgrep -x gnome-control-center 对不上。
+# 用完整命令行认。setsid 自己的命令行以 setsid 开头，不会被算进去。
+gnome_cc_pids() {
+	local dir pid cmd
+	for dir in /proc/[0-9]*; do
+		pid=${dir#/proc/}
+		[[ -r "$dir/cmdline" ]] || continue
+		cmd=$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null || true)
+		case "$cmd" in
+			gnome-control-center*|*/gnome-control-center*) printf '%s\n' "$pid" ;;
+		esac
+	done
+}
+
+open_gnome() {
+	local log before after i
+	have_gnome || return 1
+	log=$(mktemp)
+	before=$(gnome_cc_pids | sort | tr '\n' ' ')
+	XDG_CURRENT_DESKTOP=GNOME setsid -f gnome-control-center network >"$log" 2>&1 || true
+	for i in 1 2 3 4 5 6 7 8; do
+		sleep 0.25
+		after=$(gnome_cc_pids | sort | tr '\n' ' ')
+		if [[ -n "${after// /}" && "$after" != "$before" ]]; then
+			rm -f "$log"
+			echo "已打开 GNOME 网络设置。"
+			return 0
+		fi
+	done
+	# 设置中心是单实例。已经开着时，这次调用只会把它调到网络页，新进程马上退出。
+	if [[ -n "${before// /}" ]]; then
+		rm -f "$log"
+		echo "已打开 GNOME 网络设置。"
+		return 0
+	fi
+	echo "GNOME 网络设置没有留住。" >&2
+	[[ -s "$log" ]] && cat "$log" >&2
+	rm -f "$log"
+	return 1
 }
 
 state_cn() {
-    case "$1" in
-        connected)     echo "已连接" ;;
-        disconnected)  echo "未连接" ;;
-        unavailable)   echo "不可用(未插网线/未上电)" ;;
-        unmanaged)     echo "未托管(NM 不管)" ;;
-        connecting)    echo "连接中" ;;
-        deactivating)  echo "断开中" ;;
-        *)             echo "${1:-未知}" ;;
-    esac
+	case "$1" in
+		connected) echo "已连接" ;;
+		disconnected) echo "未连接" ;;
+		unavailable) echo "未就绪" ;;
+		unmanaged) echo "未托管" ;;
+		connecting) echo "连接中" ;;
+		deactivating) echo "断开中" ;;
+		*) echo "$1" ;;
+	esac
 }
 
-type_cn() {
-    case "$1" in
-        ethernet) echo "有线" ;;
-        wifi)     echo "无线" ;;
-        *)        echo "$1" ;;
-    esac
+zenity_wifi() {
+	local dev=$1 rows=() inuse ssid signal security known sel pass= hidden=no
+	rows=()
+	while IFS=$'\t' read -r inuse ssid signal security known; do
+		[[ -z "$ssid" ]] && continue
+		[[ "$inuse" == yes ]] && inuse=已连接 || inuse=
+		[[ "$known" == yes ]] && known=已保存 || known=
+		rows+=("$ssid" "$signal" "$security" "$known" "$inuse")
+	done < <(wifi_list_tsv "$dev")
+	if [[ ${#rows[@]} -eq 0 ]]; then
+		zenity --error --title="无线网络" --width=420 --text="没有扫到无线网络。" 2>/dev/null || true
+		return 1
+	fi
+	rows+=("（隐藏网络）" "" "" "" "")
+	sel=$(zenity --list --title="无线网络 - $dev" \
+		--text="选择要连接的网络。" \
+		--column="名称" --column="信号" --column="加密" --column="已保存" --column="状态" \
+		--width=640 --height=420 --print-column=1 \
+		"${rows[@]}" 2>/dev/null) || return 0
+	[[ -z "${sel:-}" ]] && return 0
+	if [[ "$sel" == "（隐藏网络）" ]]; then
+		ssid=$(zenity --entry --title="隐藏网络" --text="网络名称：" 2>/dev/null) || return 0
+		[[ -z "${ssid:-}" ]] && return 0
+		hidden=yes
+		sel=$ssid
+	fi
+	security=$(wifi_list_tsv "$dev" | awk -F '\t' -v s="$sel" '$2 == s { print $4; exit }')
+	known=$(wifi_list_tsv "$dev" | awk -F '\t' -v s="$sel" '$2 == s { print $5; exit }')
+	if [[ "$hidden" == yes || ( "$known" != yes && "$security" != "" && "$security" != "--" && "$security" != none && "$security" != open ) ]]; then
+		pass=$(zenity --entry --title="连接到 $sel" --text="密码：" --hide-text 2>/dev/null) || return 0
+		NETSWITCH_WIFI_PASSWORD=$pass
+	fi
+	wifi_connect "$dev" "$sel" "$hidden"
+	unset NETSWITCH_WIFI_PASSWORD
 }
 
-# 列出 NM 管理的有线/无线设备：DEVICE:TYPE:STATE:CONNECTION
-devices() {
-    nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null \
-        | awk -F: '$2=="ethernet"||$2=="wifi"{print}'
+zenity_loop() {
+	local rows=() dev type state ac name uuid gw primary metric sel choice
+	while true; do
+		rows=()
+		while IFS=$'\t' read -r dev type state ac name uuid gw primary metric; do
+			[[ "$type" == ethernet ]] && type=有线 || type=无线
+			[[ "$primary" == yes ]] && primary=主 || primary=
+			[[ "$name" == - ]] && name=
+			rows+=("$([[ ${#rows[@]} -eq 0 ]] && echo TRUE || echo FALSE)" \
+				"$dev" "$type" "$(state_cn "$state")" "$primary" "$name")
+		done < <(collect_tsv)
+		if [[ ${#rows[@]} -eq 0 ]]; then
+			zenity --error --title="网卡" --width=420 --text="没有找到有线或无线网卡。" 2>/dev/null || true
+			return 1
+		fi
+		sel=$(zenity --list --radiolist --title="网卡" \
+			--text="选择网卡。主路由那块负责上网。" \
+			--column="" --column="网卡" --column="类型" --column="状态" --column="主" --column="配置" \
+			--width=720 --height=320 --print-column=2 \
+			"${rows[@]}" 2>/dev/null) || return 0
+		[[ -z "${sel:-}" ]] && return 0
+		choice=$(zenity --list --title="网卡 - $sel" --text="对 <b>$sel</b>：" \
+			--column="操作" --width=420 --height=280 \
+			"打开（允许自动连接）" \
+			"关掉（不再自动连接）" \
+			"设为主网卡" \
+			"扫描并连接无线网络" \
+			"连接设置" \
+			2>/dev/null) || return 0
+		case "$choice" in
+			"打开（允许自动连接）") switch_device "$sel" on || true ;;
+			"关掉（不再自动连接）") switch_device "$sel" off || true ;;
+			"设为主网卡") primary_device "$sel" || true ;;
+			"扫描并连接无线网络") zenity_wifi "$sel" || true ;;
+			"连接设置")
+				uuid=$(dev_uuid "$sel")
+				if have nm-connection-editor && [[ -n "$uuid" ]]; then
+					nm-connection-editor "--edit=$uuid" >/dev/null 2>&1 &
+				elif have nm-connection-editor; then
+					nm-connection-editor >/dev/null 2>&1 &
+				else
+					zenity --error --title="网卡" --text="没有 nm-connection-editor。" 2>/dev/null || true
+				fi
+				;;
+			*) return 0 ;;
+		esac
+	done
 }
 
-# 该网卡上可用的连接配置（按 interface-name 绑定；未绑定接口的通用配置也列出）
-# 输出：UUID<TAB>名称<TAB>自动连接<TAB>是否通用
-bound_profiles() {
-    local dev="$1" uuid name type ifn ac
-    nmcli -t -f UUID,NAME,TYPE connection show 2>/dev/null |
-    while IFS=: read -r uuid name type; do
-        case "$type" in
-            802-3-ethernet|802-11-wireless) ;;
-            *) continue ;;
-        esac
-        ifn=$(nmcli -g connection.interface-name connection show "$uuid" 2>/dev/null)
-        ac=$(nmcli -g connection.autoconnect      connection show "$uuid" 2>/dev/null)
-        if [ "$ifn" = "$dev" ]; then
-            printf '%s\t%s\t%s\t%s\n' "$uuid" "$name" "${ac:-?}" "精确"
-        elif [ -z "$ifn" ] && [ "$type" = "802-3-ethernet" ]; then
-            printf '%s\t%s\t%s\t%s\n' "$uuid" "$name" "${ac:-?}" "通用"
-        fi
-    done
-}
+run_own() {
+	local py
+	if have_gtk; then
+		py=$(python_bin)
+		export NETSWITCH_SELF="$SELF"
+		exec "$py" - <<'PY'
+import os
+import shutil
+import subprocess
+import sys
 
-dump_rows() {
-    local first=TRUE dev type st conn
-    while IFS=: read -r dev type st conn; do
-        [ -z "${dev:-}" ] && continue
-        printf '%s|%s|%s|%s|%s\n' "$first" "$dev" "$(type_cn "$type")" "$(state_cn "$st")" "${conn:--}"
-        first=FALSE
-    done < <(devices)
-}
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
 
-pick_device() {
-    local -a rows=() names=()
-    local first=TRUE dev type st conn sel d
+SELF = os.environ["NETSWITCH_SELF"]
+GEOM = os.path.join(os.path.expanduser("~"), ".config", "systweak", "netswitch.geom")
 
-    while IFS=: read -r dev type st conn; do
-        [ -z "${dev:-}" ] && continue
-        rows+=("$first" "$dev" "$(type_cn "$type")" "$(state_cn "$st")" "${conn:--}")
-        names+=("$dev")
-        first=FALSE
-    done < <(devices)
 
-    if [ ${#rows[@]} -eq 0 ]; then
-        fail "没有找到可管理的网卡。\n\n可能是 NetworkManager 未运行，或网卡处于 unmanaged 状态。"
-        return 1
-    fi
+def load_window_size(default_w, default_h):
+    try:
+        text = open(GEOM, encoding="utf-8").read().split()
+        width, height = int(text[0]), int(text[1])
+    except (OSError, ValueError, IndexError):
+        return default_w, default_h
+    if width < 360 or height < 280:
+        return default_w, default_h
+    return width, height
 
-    sel=$(zenity --list --radiolist --title="$APP" \
-            --text="选择要操作的网卡：" \
-            --column="" --column="网卡" --column="类型" --column="状态" --column="当前配置" \
-            --width=660 --height=300 --print-column=2 \
-            "${rows[@]}" 2>/dev/null) || return 1
-    [ -z "${sel:-}" ] && return 1
 
-    DEV=""
-    for d in "${names[@]}"; do
-        case "|$sel|" in
-            *"|$d|"*) DEV="$d"; break ;;
-        esac
-    done
-    [ -z "$DEV" ] && DEV="$sel"
-    return 0
-}
-
-nm_run() {   # 执行 nmcli，成功静默、失败弹窗
-    local out
-    if out=$("$@" 2>&1); then
-        return 0
-    else
-        fail "命令失败：$*\n\n$out"
-        return 1
-    fi
-}
-
-action_connect() {
-    nm_run nmcli device connect "$DEV" || return
-    info "已启用 $DEV"
-}
-
-action_disconnect() {
-    nm_run nmcli device disconnect "$DEV" || return
-    info "已断开 $DEV"
-}
-
-action_only_this() {
-    local d line
-    while IFS=: read -r d _; do
-        [ "$d" = "$DEV" ] && continue
-        nmcli device disconnect "$d" >/dev/null 2>&1
-    done < <(devices)
-    nm_run nmcli device connect "$DEV" || return
-    info "已切到 $DEV，其它网卡已断开"
-}
-
-action_autoconnect() {   # $1 = yes|no
-    local val="$1" list uuid name
-    list=$(bound_profiles "$DEV")
-    if [ -z "$list" ]; then
-        fail "$DEV 上还没有连接配置，\n请先用“打开完整连接编辑器”新建一个。"
+def save_window_size(width, height):
+    if width < 360 or height < 280:
         return
-    fi
+    os.makedirs(os.path.dirname(GEOM), exist_ok=True)
+    tmp = GEOM + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write("%d %d\n" % (width, height))
+    os.replace(tmp, GEOM)
 
-    # 只有一个配置就直接用；多个让用户挑
-    if [ "$(printf '%s\n' "$list" | wc -l)" -gt 1 ]; then
-        uuid=$(printf '%s\n' "$list" |
-                awk -F'\t' '{printf "%s|%s|%s|%s\n",$1,$2,($3=="yes"?"是":"否"),$4}' |
-                zenity --list --title="$APP" \
-                       --text="要修改哪个配置的“开机自动连接”？" \
-                       --column="UUID" --column="配置名" --column="当前自动连接" --column="作用范围" \
-                       --print-column=1 --width=640 --height=280 2>/dev/null) || return
-        [ -z "${uuid:-}" ] && return
-    else
-        uuid=$(printf '%s\n' "$list" | awk -F'\t' '{print $1; exit}')
-    fi
 
-    name=$(printf '%s\n' "$list" | awk -F'\t' -v u="$uuid" '$1==u{print $2}')
-    nm_run nmcli connection modify "$uuid" connection.autoconnect "$val" || return
-    if [ "$val" = yes ]; then
-        info "已开启开机自动连接：\n${name:-$uuid}"
-    else
-        info "已关闭开机自动连接：\n${name:-$uuid}"
-    fi
+def call_self(*args):
+    return subprocess.run([SELF, *args], text=True, capture_output=True)
+
+
+def load_devices():
+    proc = call_self("--devices")
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "读网卡失败").strip())
+    rows = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 9:
+            continue
+        rows.append({
+            "device": parts[0],
+            "type": parts[1],
+            "state": parts[2],
+            "autoconnect": parts[3] == "yes",
+            "name": "" if parts[4] in ("", "-") else parts[4],
+            "uuid": "" if parts[5] in ("", "-") else parts[5],
+            "gateway": "" if parts[6] in ("", "-") else parts[6],
+            "primary": parts[7] == "yes",
+            "metric": parts[8],
+        })
+    return rows
+
+
+def status_line(dev):
+    labels = {
+        "connected": "已连接",
+        "connecting": "连接中",
+        "disconnected": "未连接",
+        "unavailable": "未插网线或未就绪",
+        "unmanaged": "未托管",
+        "deactivating": "断开中",
+        "failed": "失败",
+    }
+    state = dev["state"]
+    text = labels.get(state)
+    if text is None:
+        text = "已连接" if state.startswith("connected") else state
+    name = dev["name"] or "无配置"
+    bits = [text, name]
+    if dev["gateway"]:
+        bits.append("网关 " + dev["gateway"])
+    if dev["primary"]:
+        metric = dev["metric"]
+        if metric and metric != "-":
+            bits.append("主路由，优先级 " + metric)
+        else:
+            bits.append("主路由")
+    return " · ".join(bits)
+
+
+def needs_password(net):
+    if net["known"] or net["in_use"]:
+        return False
+    sec = (net["security"] or "").strip().lower()
+    return sec not in ("", "--", "none", "open", "owe")
+
+
+def ask_secret(parent, title, fields):
+    dialog = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    dialog.add_button("取消", Gtk.ResponseType.CANCEL)
+    dialog.add_button("连接", Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    box = dialog.get_content_area()
+    box.set_spacing(8)
+    box.set_margin_top(8)
+    box.set_margin_bottom(8)
+    box.set_margin_start(8)
+    box.set_margin_end(8)
+    entries = []
+    for label, hidden in fields:
+        box.add(Gtk.Label(label=label, xalign=0))
+        entry = Gtk.Entry()
+        entry.set_visibility(not hidden)
+        if hidden:
+            entry.set_invisible_char("•")
+        entry.set_activates_default(True)
+        box.add(entry)
+        entries.append(entry)
+    dialog.show_all()
+    if entries:
+        entries[0].grab_focus()
+    response = dialog.run()
+    values = [entry.get_text() for entry in entries]
+    dialog.destroy()
+    if response != Gtk.ResponseType.OK:
+        return None
+    return values
+
+
+class WifiDialog(Gtk.Dialog):
+    def __init__(self, app, device):
+        super().__init__(title="无线网络", transient_for=app, modal=True)
+        self.app = app
+        self.device = device
+        self.set_default_size(460, 480)
+        self.add_button("关闭", Gtk.ResponseType.CLOSE)
+        rescan = Gtk.Button.new_with_label("重新扫描")
+        rescan.connect("clicked", lambda *_: self.load(True))
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(False)
+        header.set_title(device)
+        header.set_subtitle("选择要连接的网络")
+        header.pack_end(rescan)
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(8)
+        root.set_margin_bottom(8)
+        root.set_margin_start(8)
+        root.set_margin_end(8)
+        self.note = Gtk.Label(xalign=0)
+        self.note.set_line_wrap(True)
+        self.note.get_style_context().add_class("dim-label")
+        root.pack_start(self.note, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(280)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.connect("row-activated", self.on_activate)
+        scroll.add(self.listbox)
+        root.pack_start(scroll, True, True, 0)
+
+        hidden = Gtk.Button.new_with_label("连接隐藏网络…")
+        hidden.set_halign(Gtk.Align.START)
+        hidden.connect("clicked", self.on_hidden)
+        root.pack_start(hidden, False, False, 0)
+        self.get_content_area().add(root)
+        self.load(False)
+        self.show_all()
+
+    def load(self, rescan):
+        for row in self.listbox.get_children():
+            self.listbox.remove(row)
+        args = ["--wifi-rescan" if rescan else "--wifi-list", self.device]
+        proc = call_self(*args)
+        if proc.returncode != 0:
+            self.note.set_text((proc.stderr or proc.stdout or "扫描失败").strip())
+            return
+        nets = []
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 5 or not parts[1]:
+                continue
+            nets.append({
+                "in_use": parts[0] == "yes",
+                "ssid": parts[1],
+                "signal": parts[2],
+                "security": parts[3],
+                "known": parts[4] == "yes",
+            })
+        nets.sort(key=lambda net: (not net["in_use"], -int(net["signal"] or 0)))
+        if not nets:
+            self.note.set_text("没有扫到网络。点右上角重新扫描。")
+            return
+        self.note.set_text("点一个网络即可连接。已保存的网络不用再输密码。")
+        for net in nets:
+            row = Gtk.ListBoxRow()
+            row.net = net
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.set_margin_start(8)
+            box.set_margin_end(8)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_hexpand(True)
+            title = net["ssid"]
+            if net["in_use"]:
+                title += "  ·  已连接"
+            name = Gtk.Label(label=title, xalign=0)
+            sec = net["security"] if net["security"] not in ("", "--") else "无密码"
+            extra = "信号 " + net["signal"] + "%  ·  " + sec
+            if net["known"]:
+                extra += "  ·  已保存"
+            sub = Gtk.Label(label=extra, xalign=0)
+            sub.get_style_context().add_class("dim-label")
+            text.pack_start(name, False, False, 0)
+            text.pack_start(sub, False, False, 0)
+            box.pack_start(text, True, True, 0)
+            row.add(box)
+            self.listbox.add(row)
+        self.listbox.show_all()
+
+    def connect_net(self, ssid, password, hidden):
+        env = os.environ.copy()
+        env.pop("NETSWITCH_WIFI_PASSWORD", None)
+        args = ["--wifi-connect", self.device, ssid]
+        if hidden:
+            args.append("--hidden")
+        if password:
+            env["NETSWITCH_WIFI_PASSWORD"] = password
+        self.app.busy = True
+        proc = subprocess.run([SELF, *args], text=True, capture_output=True, env=env)
+        self.app.busy = False
+        if proc.returncode != 0:
+            self.app.alert((proc.stderr or proc.stdout or "没能连上").strip())
+            return False
+        self.load(False)
+        return True
+
+    def on_activate(self, _box, row):
+        net = row.net
+        if net["in_use"]:
+            return
+        password = None
+        if needs_password(net):
+            got = ask_secret(self, "连接到 " + net["ssid"], [("密码", True)])
+            if got is None:
+                return
+            password = got[0]
+        self.connect_net(net["ssid"], password, False)
+
+    def on_hidden(self, *_args):
+        got = ask_secret(self, "隐藏网络", [("网络名称", False), ("密码，开放网络留空", True)])
+        if got is None or not got[0].strip():
+            return
+        self.connect_net(got[0].strip(), got[1], True)
+
+
+class DeviceRow(Gtk.ListBoxRow):
+    def __init__(self, app, dev):
+        super().__init__()
+        self.app = app
+        self.dev = dev
+        self.updating = False
+        kind = "有线" if dev["type"] == "ethernet" else "无线"
+        icon_name = "network-wired-symbolic" if dev["type"] == "ethernet" else "network-wireless-symbolic"
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_margin_top(8)
+        outer.set_margin_bottom(8)
+        outer.set_margin_start(10)
+        outer.set_margin_end(10)
+
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        image = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+        image.set_pixel_size(24)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        titles.set_hexpand(True)
+        self.title = Gtk.Label(label=kind + "  " + dev["device"], xalign=0)
+        self.title.get_style_context().add_class("heading")
+        self.sub = Gtk.Label(label="", xalign=0)
+        self.sub.set_line_wrap(True)
+        self.sub.set_max_width_chars(42)
+        self.sub.get_style_context().add_class("dim-label")
+        titles.pack_start(self.title, False, False, 0)
+        titles.pack_start(self.sub, False, False, 0)
+
+        self.settings_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON)
+        self.settings_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.settings_btn.set_tooltip_text("连接设置")
+        self.settings_btn.set_no_show_all(True)
+        self.settings_btn.connect("clicked", self.on_settings)
+
+        self.switch = Gtk.Switch()
+        self.switch.set_valign(Gtk.Align.CENTER)
+        self.switch.set_tooltip_text("打开才会自动连接。关掉后不会自己再连。")
+        self.switch.connect("notify::active", self.on_switch)
+
+        line.pack_start(image, False, False, 0)
+        line.pack_start(titles, True, True, 0)
+        line.pack_end(self.switch, False, False, 0)
+        line.pack_end(self.settings_btn, False, False, 0)
+
+        self.primary_btn = Gtk.Button.new_with_label("设为主网卡")
+        self.primary_btn.set_halign(Gtk.Align.START)
+        self.primary_btn.set_no_show_all(True)
+        self.primary_btn.set_tooltip_text("上网改走这块网卡。其它网卡保持连接。")
+        self.primary_btn.connect("clicked", self.on_primary)
+
+        self.wifi_btn = Gtk.Button.new_with_label("无线网络")
+        self.wifi_btn.set_halign(Gtk.Align.START)
+        self.wifi_btn.set_no_show_all(True)
+        self.wifi_btn.set_tooltip_text("扫描并连接无线网络")
+        self.wifi_btn.connect("clicked", self.on_wifi)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        actions.pack_start(self.primary_btn, False, False, 0)
+        actions.pack_start(self.wifi_btn, False, False, 0)
+
+        outer.pack_start(line, False, False, 0)
+        outer.pack_start(actions, False, False, 0)
+        self.add(outer)
+        self.apply(dev)
+
+    def apply(self, dev):
+        self.dev = dev
+        self.sub.set_text(status_line(dev))
+        self.updating = True
+        self.switch.set_active(dev["autoconnect"])
+        self.switch.set_sensitive(dev["state"] != "unmanaged")
+        self.updating = False
+        show_settings = self.app.have_editor and bool(dev["uuid"])
+        self.settings_btn.set_visible(show_settings)
+        show_primary = (not dev["primary"]) and dev["state"] != "unmanaged"
+        self.primary_btn.set_visible(show_primary)
+        self.wifi_btn.set_visible(dev["type"] == "wifi" and dev["state"] != "unmanaged")
+
+    def on_switch(self, widget, _param):
+        if self.updating:
+            return
+        mode = "on" if widget.get_active() else "off"
+        self.app.run_action(["--switch", self.dev["device"], mode])
+
+    def on_primary(self, *_args):
+        self.app.run_action(["--primary", self.dev["device"]])
+
+    def on_settings(self, *_args):
+        cmd = ["nm-connection-editor"]
+        if self.dev["uuid"]:
+            cmd.append("--edit=" + self.dev["uuid"])
+        subprocess.Popen(cmd, start_new_session=True)
+
+    def on_wifi(self, *_args):
+        dialog = WifiDialog(self.app, self.dev["device"])
+        dialog.run()
+        dialog.destroy()
+        self.app.reload()
+
+
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="网络")
+        self.busy = False
+        self.rows = {}
+        self.have_editor = shutil.which("nm-connection-editor") is not None
+        self.have_gnome = shutil.which("gnome-control-center") is not None
+        self._geom_timer = None
+        width, height = load_window_size(460, 420)
+        self.set_default_size(width, height)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.connect("configure-event", self.on_configure)
+        self.connect("destroy", self.on_destroy)
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title("网络")
+        header.set_subtitle("每块网卡一个开关，无线可扫描连接")
+        if self.have_gnome:
+            gnome_btn = Gtk.Button.new_with_label("GNOME 设置")
+            gnome_btn.connect("clicked", self.on_gnome)
+            header.pack_start(gnome_btn)
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(8)
+        root.set_margin_bottom(8)
+        root.set_margin_start(8)
+        root.set_margin_end(8)
+
+        hint = Gtk.Label(xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_text("关掉的网卡不会自己再连。无线网卡点「无线网络」扫描并连接。主网卡负责上网，其它开着的网卡保持连接。")
+        hint.get_style_context().add_class("dim-label")
+        root.pack_start(hint, False, False, 0)
+
+        self.err = Gtk.Label(xalign=0)
+        self.err.set_line_wrap(True)
+        self.err.set_no_show_all(True)
+        self.err.set_visible(False)
+        root.pack_start(self.err, False, False, 0)
+
+        frame = Gtk.Frame()
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        frame.add(self.listbox)
+        root.pack_start(frame, True, True, 0)
+
+        self.add(root)
+        self.reload()
+        GLib.timeout_add_seconds(3, self.on_tick)
+
+    def set_notice(self, text):
+        self.err.set_text(text or "")
+        self.err.set_visible(bool(text))
+
+    def on_configure(self, _widget, _event):
+        if self._geom_timer:
+            GLib.source_remove(self._geom_timer)
+        self._geom_timer = GLib.timeout_add(400, self.store_size)
+        return False
+
+    def store_size(self):
+        self._geom_timer = None
+        width, height = self.get_size()
+        save_window_size(width, height)
+        return False
+
+    def on_destroy(self, *_args):
+        if self._geom_timer:
+            GLib.source_remove(self._geom_timer)
+            self._geom_timer = None
+        width, height = self.get_size()
+        save_window_size(width, height)
+        Gtk.main_quit()
+
+    def on_tick(self):
+        if not self.busy:
+            self.reload()
+        return True
+
+    def reload(self):
+        try:
+            devices = load_devices()
+        except RuntimeError as exc:
+            self.set_notice(str(exc))
+            return
+        self.set_notice("")
+        seen = set()
+        for dev in devices:
+            name = dev["device"]
+            seen.add(name)
+            row = self.rows.get(name)
+            if row is None:
+                row = DeviceRow(self, dev)
+                self.rows[name] = row
+                self.listbox.add(row)
+                row.show_all()
+                row.apply(dev)
+            else:
+                row.apply(dev)
+        for name in list(self.rows):
+            if name not in seen:
+                self.listbox.remove(self.rows.pop(name))
+        if not devices:
+            self.set_notice("没有找到有线或无线网卡。")
+
+    def run_action(self, args):
+        self.busy = True
+        proc = call_self(*args)
+        self.busy = False
+        self.reload()
+        if proc.returncode != 0:
+            text = (proc.stderr or proc.stdout or "操作失败").strip()
+            self.alert(text)
+
+    def alert(self, text):
+        dialog = Gtk.MessageDialog(
+            parent=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK,
+            text="没有完成",
+        )
+        dialog.format_secondary_text(text)
+        dialog.run()
+        dialog.destroy()
+
+    def on_gnome(self, *_args):
+        proc = call_self("--ui", "gnome")
+        if proc.returncode != 0:
+            self.alert((proc.stderr or "GNOME 设置没有打开").strip())
+
+
+win = App()
+win.show_all()
+for row in win.rows.values():
+    row.apply(row.dev)
+Gtk.main()
+PY
+	fi
+	if have zenity; then
+		echo "没有 GTK（python3-gi），改用简易窗口。" >&2
+		zenity_loop
+		return
+	fi
+	die "没有图形界面可用。安装 python3-gi，或安装 zenity。"
 }
 
-action_edit() {
-    local uuid
-    uuid=$(nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null |
-           awk -F: -v d="$DEV" '$2==d{print $1; exit}')
-    if [ -z "$uuid" ]; then
-        uuid=$(bound_profiles "$DEV" | awk -F'\t' '$4=="精确"{print $1; exit}')
-    fi
-    if [ -z "$uuid" ]; then
-        have nm-connection-editor || { fail "未安装 nm-connection-editor"; return; }
-        nm-connection-editor &
-        return
-    fi
-    have nm-connection-editor || { fail "未安装 nm-connection-editor\n(apt install network-manager-gnome)"; return; }
-    nm-connection-editor --edit="$uuid" &
+dispatch_ui() {
+	local mode=$1
+	case "$mode" in
+		gnome)
+			open_gnome || die "打不开 GNOME 网络设置。"
+			;;
+		own|auto|"")
+			run_own
+			;;
+		*) die "ui 只能是 gnome 或 own" ;;
+	esac
 }
 
-menu_loop() {
-    local choice
-    while true; do
-        pick_device || return 0
-        choice=$(zenity --list --title="$APP - $DEV" --text="对 <b>$DEV</b> 执行：" \
-                    --column="操作" --width=520 --height=330 \
-                    "启用 / 连接" \
-                    "断开 / 禁用" \
-                    "只启用这块网卡（断开其它网卡）" \
-                    "开机自动连接 → 开启" \
-                    "开机自动连接 → 关闭" \
-                    "编辑这块网卡的连接设置…" \
-                    "打开完整连接编辑器" \
-                    2>/dev/null) || return 0
-
-        case "$choice" in
-            "启用 / 连接")                       action_connect ;;
-            "断开 / 禁用")                       action_disconnect ;;
-            "只启用这块网卡（断开其它网卡）")    action_only_this ;;
-            "开机自动连接 → 开启")               action_autoconnect yes ;;
-            "开机自动连接 → 关闭")               action_autoconnect no ;;
-            "编辑这块网卡的连接设置…")           action_edit ;;
-            "打开完整连接编辑器")                have nm-connection-editor && nm-connection-editor & ;;
-            *)                                    return 0 ;;
-        esac
-    done
+main() {
+	local arg=${1:-}
+	case "$arg" in
+		-h|--help|help)
+			usage
+			exit 0
+			;;
+		--install)
+			cmd_install
+			exit 0
+			;;
+		--uninstall)
+			cmd_uninstall
+			exit 0
+			;;
+	esac
+	have nmcli || die "没有 nmcli。请先安装 network-manager。"
+	case "$arg" in
+		--status)
+			cmd_status
+			;;
+		--dump)
+			cmd_dump
+			;;
+		--devices)
+			collect_tsv
+			;;
+		--switch)
+			[[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：netswitch --switch 网卡 on|off"
+			case "$3" in
+				on|off) ;;
+				*) die "只能是 on 或 off" ;;
+			esac
+			switch_device "$2" "$3"
+			;;
+		--primary)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --primary 网卡"
+			primary_device "$2"
+			;;
+		--wifi-list)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --wifi-list 网卡"
+			wifi_list_tsv "$2"
+			;;
+		--wifi-rescan)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --wifi-rescan 网卡"
+			require_wifi "$2"
+			LC_ALL=C nmcli device wifi rescan ifname "$2" >/dev/null 2>&1 || true
+			sleep 1
+			wifi_list_tsv "$2"
+			;;
+		--wifi-connect)
+			[[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：netswitch --wifi-connect 网卡 SSID [--hidden]"
+			if [[ "${4:-}" == "--hidden" ]]; then
+				wifi_connect "$2" "$3" yes
+			else
+				wifi_connect "$2" "$3" no
+			fi
+			;;
+		--undo)
+			cmd_undo
+			;;
+		--ui)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --ui gnome"
+			dispatch_ui "$2"
+			;;
+		"")
+			run_own
+			;;
+		*)
+			die "不认识的参数：$arg    看 netswitch --help"
+			;;
+	esac
 }
 
-need_deps
-if [ "${1:-}" = "--dump" ]; then
-    printf '%-6s %-22s %-6s %-10s %s\n' "选中" "网卡" "类型" "状态" "当前配置"
-    dump_rows
-    exit 0
-fi
-menu_loop
+main "$@"

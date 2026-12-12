@@ -26,6 +26,7 @@
 #   ./wifi-cfg.sh priority <名称|UUID> <N>             自动连接优先级（越大越优先）
 #   ./wifi-cfg.sh delete <名称|UUID> [-y]               忘记网络
 #   -h, --help
+# 交互总入口是同目录的 ./net.sh。本脚本无参数时仍是无线配置菜单。
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -202,9 +203,46 @@ do_connect() {
 	wifi_connect "$dev" "$ssid" "$pw" "$auth" "$hidden" "$cidr" "$gw" "$dns" "$ignore"
 }
 
+# 已选定 SSID 和加密方式之后：问密码、可选手动 IP，然后保存并连接
+# $1 网卡  $2 SSID  $3 加密 wpa|open|wep  $4 隐藏 yes|no
+wifi_finish_connect() {
+	local dev="$1" ssid="$2" auth="$3" hidden="$4"
+	local pw="" cidr="" gw="" dns="" ignore="keep"
+	if [ "$auth" != open ]; then
+		net_ask_secret "「$ssid」的 WiFi 密码" "再次输入密码"
+		pw="$NET_ASK"
+	fi
+	if net_ask_yes "是否同时为该网络配置手动 IP（默认 DHCP）？" "n"; then
+		net_ask_static "$dev"
+		cidr="$NET_IP_CIDR"; gw="$NET_IP_GW"; dns="$NET_IP_DNS"; ignore="$NET_IP_IGNORE"
+	fi
+	wifi_connect "$dev" "$ssid" "$pw" "$auth" "$hidden" "$cidr" "$gw" "$dns" "$ignore"
+}
+
+# 手输 SSID（用于隐藏网络，或扫描列表里没有的名字）
+connect_hidden() {
+	local dev="$1" ssid="" auth="" hidden="no" k=""
+	net_ask "请输入 SSID"
+	ssid="$NET_ASK"
+	[ -z "$ssid" ] && return 1
+	if net_ask_yes "这是隐藏网络（不广播 SSID）吗？" "y"; then hidden=yes; fi
+	net_info "加密类型：1) WPA/WPA2/WPA3  2) 开放（无密码）  3) WEP"
+	read -r -p "选择 [1]: " k </dev/tty || true
+	case "${k:-1}" in
+		2) auth=open ;;
+		3) auth=wep ;;
+		*) auth=wpa ;;
+	esac
+	if wifi_saved "$ssid"; then
+		net_err "「$ssid」已保存，无需重新添加。请改用「连接已保存的 WiFi」，或先忘记再添加"
+		return 1
+	fi
+	wifi_finish_connect "$dev" "$ssid" "$auth" "$hidden"
+}
+
 # 交互式：扫描选网或手输隐藏 SSID
 connect_wizard() {
-	local dev="$1" ssid="" pw="" auth="" hidden="no" security=""
+	local dev="$1" ssid="" auth="" hidden="no" security=""
 	# 无线电关着则先开
 	if [ "$(nmcli -t -f WIFI general 2>/dev/null)" != "enabled" ]; then
 		if net_ask_yes "WiFi 无线电当前关闭，是否立即开启？" "y"; then
@@ -218,20 +256,7 @@ connect_wizard() {
 	local sel
 	read -r -p "输入序号选择网络，或输入 0 手动填写 SSID（隐藏网络）: " sel </dev/tty || true
 	case "${sel:-x}" in
-		0)
-			net_ask "请输入 SSID"
-			ssid="$NET_ASK"
-			[ -z "$ssid" ] && return 1
-			if net_ask_yes "这是隐藏网络（不广播 SSID）吗？" "y"; then hidden=yes; fi
-			net_info "加密类型：1) WPA/WPA2/WPA3  2) 开放（无密码）  3) WEP"
-			local k
-			read -r -p "选择 [1]: " k </dev/tty || true
-			case "${k:-1}" in
-				2) auth=open ;;
-				3) auth=wep ;;
-				*) auth=wpa ;;
-			esac
-			;;
+		0) connect_hidden "$dev"; return $? ;;
 		''|*[!0-9]*) net_err "无效输入"; return 1 ;;
 		*)
 			if [ "$sel" -lt 1 ] || [ "$sel" -gt "${#_NET_SCAN[@]}" ]; then
@@ -256,17 +281,7 @@ connect_wizard() {
 			;;
 	esac
 
-	if [ "$auth" != open ]; then
-		net_ask_secret "「$ssid」的 WiFi 密码" "再次输入密码"
-		pw="$NET_ASK"
-	fi
-
-	local cidr="" gw="" dns="" ignore="keep"
-	if net_ask_yes "是否同时为该网络配置手动 IP（默认 DHCP）？" "n"; then
-		net_ask_static "$dev"
-		cidr="$NET_IP_CIDR"; gw="$NET_IP_GW"; dns="$NET_IP_DNS"; ignore="$NET_IP_IGNORE"
-	fi
-	wifi_connect "$dev" "$ssid" "$pw" "$auth" "$hidden" "$cidr" "$gw" "$dns" "$ignore"
+	wifi_finish_connect "$dev" "$ssid" "$auth" "$hidden"
 }
 
 ##################################### 修改 / 删除 ##################################
@@ -558,4 +573,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi
