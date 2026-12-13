@@ -15,6 +15,25 @@
 #   - 非文件 / 扩展名不符 → 列入「已忽略」
 #   - 一个合格的都没有 → 报错退出
 #   - 有忽略项 → zenity 询问是否用剩余项继续
+#   报错可以勾选「下次不再弹窗」，之后改为气泡。询问是否继续的窗口保持不动。
+
+if ! command -v office_notice >/dev/null 2>&1; then
+  _nf_notice="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/notice.sh"
+  if [[ -f "$_nf_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_nf_notice"
+  fi
+  unset _nf_notice
+fi
+
+office_filter_tell() {
+  local text="$1"
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "选择有误" "$text"
+  else
+    zenity --error --title="选择有误" --width=420 --text="$text" 2>/dev/null || true
+  fi
+}
 
 office_filter_by_ext() {
   local min="$1" max="$2"
@@ -25,7 +44,7 @@ office_filter_by_ext() {
     shift
   done
   if [[ "${1:-}" != "--" ]]; then
-    zenity --error --text="内部错误：office_filter_by_ext 缺少 --" 2>/dev/null || true
+    office_filter_tell "内部错误：office_filter_by_ext 缺少 --"
     return 2
   fi
   shift
@@ -35,7 +54,7 @@ office_filter_by_ext() {
   local f e ok w base
 
   if [[ $# -eq 0 ]]; then
-    zenity --error --title="选择有误" --text="没有选中任何文件。" 2>/dev/null || true
+    office_filter_tell "没有选中任何文件。"
     return 1
   fi
 
@@ -66,9 +85,7 @@ office_filter_by_ext() {
   want="${want%、}"
 
   if [[ ${#OFFICE_FILES[@]} -eq 0 ]]; then
-    zenity --error --title="选择有误" --width=420 \
-      --text="没有可用的文件。\n\n需要类型：${want}\n选中 ${#} 项均不符合（点错了？）" \
-      2>/dev/null || true
+    office_filter_tell "没有可用的文件。\n\n需要类型：${want}\n选中 ${#} 项均不符合（点错了？）"
     return 1
   fi
 
@@ -83,16 +100,12 @@ office_filter_by_ext() {
   fi
 
   if [[ "$min" -gt 0 && ${#OFFICE_FILES[@]} -lt "$min" ]]; then
-    zenity --error --title="选择有误" --width=400 \
-      --text="至少需要 ${min} 个合格文件，当前只有 ${#OFFICE_FILES[@]} 个。\n需要类型：${want}" \
-      2>/dev/null || true
+    office_filter_tell "至少需要 ${min} 个合格文件，当前只有 ${#OFFICE_FILES[@]} 个。\n需要类型：${want}"
     return 1
   fi
 
   if [[ "$max" -gt 0 && ${#OFFICE_FILES[@]} -gt "$max" ]]; then
-    zenity --error --title="选择有误" --width=400 \
-      --text="最多选择 ${max} 个文件，当前选了 ${#OFFICE_FILES[@]} 个。" \
-      2>/dev/null || true
+    office_filter_tell "最多选择 ${max} 个文件，当前选了 ${#OFFICE_FILES[@]} 个。"
     return 1
   fi
 

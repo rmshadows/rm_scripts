@@ -109,5 +109,22 @@ if [ -n "$TEXT" ]; then
     exit 0
 fi
 
-zenity --error --text="剪贴板里没有可用的图片或文本。\n\n请安装：xsel / xclip / wl-clipboard"
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+if command -v office_notice >/dev/null 2>&1; then
+  office_notice error "保存剪贴板到文件" "剪贴板里没有可用的图片或文本。\n\n请安装：xsel / xclip / wl-clipboard"
+else
+  zenity --error --text="剪贴板里没有可用的图片或文本。\n\n请安装：xsel / xclip / wl-clipboard"
+fi
 exit 1

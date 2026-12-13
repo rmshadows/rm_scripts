@@ -19,6 +19,19 @@ do
   fi
 done
 unset _office_clip
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
 if command -v office_clip_paste >/dev/null 2>&1; then
   files=$(office_clip_paste 2>/dev/null || true)
 else
@@ -27,7 +40,11 @@ fi
 
 # 确保获取到文件路径
 if [ -z "$files" ]; then
-    zenity --error --text="剪贴板中没有文件或文件夹！"
+    if command -v office_notice >/dev/null 2>&1; then
+        office_notice error "从路径粘贴" "剪贴板中没有文件或文件夹！"
+    else
+        zenity --error --text="剪贴板中没有文件或文件夹！"
+    fi
     exit 1
 fi
 
@@ -38,7 +55,11 @@ target_dir=$(pwd)
 for file in $files; do
     # 确保文件存在
     if [ ! -e "$file" ]; then
-        zenity --error --text="文件不存在: $file"
+        if command -v office_notice >/dev/null 2>&1; then
+            office_notice error "从路径粘贴" "文件不存在: $file"
+        else
+            zenity --error --text="文件不存在: $file"
+        fi
         continue
     fi
 

@@ -1,9 +1,23 @@
 #!/bin/bash
 # 依赖：clamav、zenity、nautilus
 
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+
 for cmd in zenity; do
     if ! command -v "$cmd" &>/dev/null; then
-        zenity --error --text="请先安装 $cmd。\nsudo apt install zenity" 2>/dev/null || echo "缺少 $cmd"
+        office_notice error "ClamAV" "请先安装 $cmd。\nsudo apt install zenity"
         exit 1
     fi
 done
@@ -16,7 +30,7 @@ elif command -v clamscan &>/dev/null; then
     SCANNER="clamscan"
     SCAN_OPTS=(--no-summary --infected)
 else
-    zenity --error --text="请先安装 ClamAV。\nsudo apt install clamav clamav-daemon"
+    office_notice error "ClamAV" "请先安装 ClamAV。\nsudo apt install clamav clamav-daemon"
     exit 1
 fi
 
@@ -46,7 +60,7 @@ done
 TOTAL=$(wc -l < "$FILE_LIST" | tr -d ' ')
 if [[ "$TOTAL" -eq 0 ]]; then
     rm -f "$LOG_FILE"
-    zenity --info --text="没有可扫描的文件。"
+    office_notice info "ClamAV" "没有可扫描的文件。"
     exit 0
 fi
 

@@ -1,8 +1,7 @@
 #!/bin/bash
 # 把当前选中的文件或文件夹路径复制到剪贴板。
-# CLOSE_AFTER：忘记点关闭时，多少秒后自己关掉。改成 0 就一直等到手动关闭。
+# 第一次用弹窗，勾选「下次不再弹窗」之后改为气泡。
 # 剪贴板工具按会话自动选：Wayland 用 wl-copy，X11 用 xsel/xclip。
-CLOSE_AFTER=8
 FILE_PATH="$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
 zVerbose=1
 
@@ -19,13 +18,30 @@ do
 done
 unset _office_clip
 
-tell() {
-  local kind="$1" text="$2"
-  local -a args=(--no-markup --width=520 "--${kind}" --text="$text")
-  if [[ "${CLOSE_AFTER:-0}" -gt 0 ]]; then
-    args+=(--timeout="$CLOSE_AFTER")
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
   fi
-  zenity "${args[@]}" || true
+done
+unset _office_notice _here
+
+tell() {
+  local kind="$1" text="$2" title="复制路径"
+  if [[ "$kind" == "info" ]]; then
+    title="路径已复制"
+  fi
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice "$kind" "$title" "$text"
+  else
+    zenity --no-markup --width=520 "--${kind}" --text="$text" || true
+  fi
 }
 
 if [[ -n "$FILE_PATH" ]]; then

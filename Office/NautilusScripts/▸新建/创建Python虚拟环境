@@ -8,6 +8,20 @@ fi
 
 cd "$CUR_DIR" || exit 1
 
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+
 # 输入虚拟环境名称
 VENV_NAME=$(zenity --entry \
     --title="新建 Python 虚拟环境" \
@@ -18,13 +32,13 @@ VENV_NAME=$(zenity --entry \
 
 # 检查目录是否已存在
 if [ -d "$VENV_NAME" ]; then
-    zenity --error --text="目录 '$VENV_NAME' 已存在！"
+    office_notice error "新建 Python 虚拟环境" "目录 '$VENV_NAME' 已存在！"
     exit 1
 fi
 
 # 创建虚拟环境
 python3 -m venv "$VENV_NAME" || {
-    zenity --error --text="创建虚拟环境失败，请检查 Python3 和 venv 模块。"
+    office_notice error "新建 Python 虚拟环境" "创建虚拟环境失败，请检查 Python3 和 venv 模块。"
     exit 1
 }
 
@@ -68,5 +82,5 @@ fi
 
 chmod +x "$ACTIVATE_SCRIPT"
 
-zenity --info --text="虚拟环境已创建：$CUR_DIR/$VENV_NAME\n激活脚本：$ACTIVATE_SCRIPT\nShell：$SHELL_CHOICE"
+office_notice info "新建 Python 虚拟环境" "虚拟环境已创建：$CUR_DIR/$VENV_NAME\n激活脚本：$ACTIVATE_SCRIPT\nShell：$SHELL_CHOICE"
 

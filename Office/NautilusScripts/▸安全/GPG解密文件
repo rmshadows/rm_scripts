@@ -1,14 +1,28 @@
 #!/bin/bash
 
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+
 # 确保选中了文件
 if [[ $# -eq 0 ]]; then
-    zenity --error --text="请先选择一个或多个 GPG 加密文件！"
+    office_notice error "GPG 解密" "请先选择一个或多个 GPG 加密文件！"
     exit 1
 fi
 
 for file in "$@"; do
     if [[ ! -f "$file" ]]; then
-        zenity --error --text="错误: $file 不是有效文件！"
+        office_notice error "GPG 解密" "错误: $file 不是有效文件！"
         continue
     fi
 
@@ -19,7 +33,7 @@ for file in "$@"; do
     password=$(zenity --password --title="解密 $file")
 
     if [[ -z "$password" ]]; then
-        zenity --error --text="解密取消: $file"
+        office_notice error "GPG 解密" "解密取消: $file"
         continue
     fi
 
@@ -28,10 +42,10 @@ for file in "$@"; do
 
     if [[ $? -eq 0 ]]; then
         mv "$temp_file" "$output_file"
-        zenity --info --text="✅ 解密成功: $output_file"
+        office_notice info "GPG 解密" "解密成功: $output_file"
     else
         rm -f "$temp_file"  # 失败时删除临时文件
-        zenity --error --text="❌ 解密失败: $file"
+        office_notice error "GPG 解密" "解密失败: $file"
     fi
 done
 

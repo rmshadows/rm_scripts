@@ -17,6 +17,32 @@ mkdir -p $DIR
 
 WALLPAPER=/usr/share/go-undercover/backgrounds/Windows-10.jpg
 
+# Windows 外观只在 XFCE 上套。其他桌面把被写进 GNOME 的图标和字体改回去。
+desktop_is_xfce() {
+	desk="${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}:${DESKTOP_SESSION:-}"
+	case "$desk" in
+		*XFCE*|*xfce*) return 0 ;;
+	esac
+	return 1
+}
+
+other_desktop_script() {
+	here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+	if [ -x /usr/bin/go-undercover-restore ]; then
+		echo /usr/bin/go-undercover-restore
+	elif [ -x "$HOME/.local/bin/go-undercover-restore" ]; then
+		echo "$HOME/.local/bin/go-undercover-restore"
+	elif [ -f "$here/restore-other-desktop.sh" ]; then
+		echo "$here/restore-other-desktop.sh"
+	fi
+}
+
+remember_other_desktop() {
+	script=$(other_desktop_script)
+	[ -n "$script" ] || return 0
+	bash "$script" --remember
+}
+
 set_xconf_settings() {
 	xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "$GTK_THEME"
 	xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$WM_THEME"
@@ -41,6 +67,7 @@ enable_undercover() {
 	ICON_THEME='Windows-10-Icons'
 	CURSOR_THEME='Windows-10-Icons'
 	FONT='Liberation Sans 11'
+	remember_other_desktop
 	set_xconf_settings
 	$XFCE4_PANEL_PROFILES save $USER_PANEL_PROFILE
 	$XFCE4_PANEL_PROFILES load $GO_UNDERCOVER_PANEL_PROFILE
@@ -50,9 +77,7 @@ enable_undercover() {
 	cp -r $CONF_FILES/* ~/.config/
 	apply_windows_wallpaper
 	[ -f ~/.face ] && mv ~/.face ~/.face.undercover
-	printf ': undercover && export PS1='\''C:${PWD//\//\\\\\}> '\''\n' >> ~/.bashrc
-	printf ': undercover && export PS1='\''C:${PWD//\//\\\\}> '\''\n' >> ~/.zshrc
-	printf ': undercover && new_line_before_prompt=no\n' >> ~/.zshrc
+	# 不改 bashrc/zshrc 的提示符。假的 C:\ 提示符会盖掉 conda 写上的环境名。
 	repair_session
 }
 
@@ -67,6 +92,9 @@ disable_undercover() {
 	[ -f ~/.face.undercover ] && mv ~/.face.undercover ~/.face
 	rm $DIR/lock
 	sed -i -e '/: undercover/d' ~/.bashrc ~/.zshrc
+	# xfsettingsd 会把刚写回的 XFCE 外观再送进 gsettings。留下标记，下次登录 GNOME 时按备份写回。
+	mkdir -p "$DIR"
+	: > "$DIR/gnome-appearance.pending"
 }
 
 # 不切换主题。关掉自动隐藏，把目录菜单主目录写成当前用户的家目录，
@@ -219,6 +247,15 @@ usage() {
 	echo "  --repair    只检查自动隐藏和目录菜单" >&2
 	echo "  --wallpaper 把壁纸换成 Windows-10.jpg" >&2
 }
+
+if ! desktop_is_xfce; then
+	echo "当前不是 XFCE。Windows 外观只在 XFCE 上使用。"
+	script=$(other_desktop_script)
+	if [ -n "$script" ]; then
+		bash "$script"
+	fi
+	exit 0
+fi
 
 case "${1:-}" in
 	--wallpaper)

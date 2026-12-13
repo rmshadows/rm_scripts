@@ -106,6 +106,7 @@ files_need_copy() {
 		reasons+=("尚未安装完整")
 	fi
 	if installed_differs "$HERE/go-undercover.sh" "$script" \
+		|| installed_differs "$HERE/restore-other-desktop.sh" /usr/bin/go-undercover-restore \
 		|| installed_differs "$HERE/go-undercover.svg" /usr/share/icons/go-undercover.svg \
 		|| installed_differs "$HERE/go-undercover.desktop" /usr/share/applications/go-undercover.desktop \
 		|| installed_differs "$HERE/Windows-10" /usr/share/themes/Windows-10 \
@@ -172,6 +173,7 @@ copy_files() {
 	rsync -a --delete "$HERE/Windows-10-Icons/" /usr/share/icons/Windows-10-Icons/
 	rsync -a --delete "$HERE/go-undercover/" /usr/share/go-undercover/
 	install -m 755 "$HERE/go-undercover.sh" /usr/bin/go-undercover
+	install -m 755 "$HERE/restore-other-desktop.sh" /usr/bin/go-undercover-restore
 	install -m 644 "$HERE/go-undercover.svg" /usr/share/icons/go-undercover.svg
 	install -m 644 "$HERE/go-undercover.desktop" /usr/share/applications/go-undercover.desktop
 	find /usr/share/themes/Windows-10 /usr/share/icons/Windows-10-Icons /usr/share/go-undercover -type d -exec chmod 755 {} +
@@ -241,6 +243,13 @@ session_apply() {
 	if [[ -z "${DISPLAY:-}" ]]; then
 		export DISPLAY=:0
 	fi
+	bash "$HERE/restore-other-desktop.sh" --install
+	if ! bash "$HERE/restore-other-desktop.sh" --xfce; then
+		echo "当前不是 XFCE，不套用 Windows 主题、壁纸和快捷键。"
+		bash "$HERE/restore-other-desktop.sh"
+		return 0
+	fi
+	bash "$HERE/restore-other-desktop.sh" --remember
 	if [[ "${FIX_PANEL}" == "1" && -x /usr/bin/go-undercover ]]; then
 		/usr/bin/go-undercover --repair
 	fi
@@ -294,6 +303,27 @@ fi
 
 ask_windows_desktop "$target_home"
 
+# sudo 不会带上桌面环境变量。从当前图形进程读，避免在 GNOME 里误套 XFCE 主题。
+SESSION_DESKTOP_CURRENT=""
+SESSION_DESKTOP_SESSION=""
+SESSION_DESKTOP_NAME=""
+session_pid=$(pgrep -u "$target_uid" -x gnome-shell 2>/dev/null | head -1 || true)
+if [[ -z "$session_pid" ]]; then
+	session_pid=$(pgrep -u "$target_uid" -x xfce4-session 2>/dev/null | head -1 || true)
+fi
+if [[ -z "$session_pid" ]]; then
+	session_pid=$(pgrep -u "$target_uid" -x plasmashell 2>/dev/null | head -1 || true)
+fi
+if [[ -n "$session_pid" && -r "/proc/${session_pid}/environ" ]]; then
+	while IFS= read -r -d '' ent || [[ -n "$ent" ]]; do
+		case "$ent" in
+			XDG_CURRENT_DESKTOP=*) SESSION_DESKTOP_CURRENT="${ent#*=}" ;;
+			XDG_SESSION_DESKTOP=*) SESSION_DESKTOP_SESSION="${ent#*=}" ;;
+			DESKTOP_SESSION=*) SESSION_DESKTOP_NAME="${ent#*=}" ;;
+		esac
+	done <"/proc/${session_pid}/environ"
+fi
+
 sudo -u "$target" env \
 	HOME="$target_home" \
 	USER="$target" \
@@ -302,6 +332,9 @@ sudo -u "$target" env \
 	XAUTHORITY="${target_home}/.Xauthority" \
 	XDG_RUNTIME_DIR="/run/user/${target_uid}" \
 	DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
+	XDG_CURRENT_DESKTOP="$SESSION_DESKTOP_CURRENT" \
+	XDG_SESSION_DESKTOP="$SESSION_DESKTOP_SESSION" \
+	DESKTOP_SESSION="$SESSION_DESKTOP_NAME" \
 	APPLY_WINDOWS_DESKTOP="$APPLY_WINDOWS_DESKTOP" \
 	WINDOWS_DESKTOP_ASKED="$WINDOWS_DESKTOP_ASKED" \
 	bash "$HERE/deploy.sh" --session

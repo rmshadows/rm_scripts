@@ -17,8 +17,26 @@ do
 done
 unset _office_clip
 
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+
 [[ $# -ge 1 && -f "$1" ]] || {
-  zenity --error --text="请选择一个普通文件。" 2>/dev/null || true
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "复制文件内容" "请选择一个普通文件。"
+  else
+    zenity --error --text="请选择一个普通文件。" 2>/dev/null || true
+  fi
   exit 1
 }
 
@@ -26,14 +44,23 @@ FILE="$1"
 NAME="$(basename "$FILE")"
 
 if ! command -v office_clip_copy_file >/dev/null 2>&1; then
-  zenity --error --text="缺少 clipboard.sh。请重新运行 Office/0-Off-init.sh。" 2>/dev/null || true
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "复制文件内容" "缺少 clipboard.sh。请重新运行 Office/0-Off-init.sh。"
+  else
+    zenity --error --text="缺少 clipboard.sh。请重新运行 Office/0-Off-init.sh。" 2>/dev/null || true
+  fi
   exit 1
 fi
 
 if office_clip_copy_file "$FILE"; then
   notify-send "已复制文件内容" "$NAME" 2>/dev/null || true
 else
-  zenity --error --text="复制失败：$NAME
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "复制文件内容" "复制失败：$NAME
+请安装 xsel、xclip 或 wl-clipboard。"
+  else
+    zenity --error --text="复制失败：$NAME
 请安装 xsel、xclip 或 wl-clipboard。" 2>/dev/null || true
+  fi
   exit 1
 fi

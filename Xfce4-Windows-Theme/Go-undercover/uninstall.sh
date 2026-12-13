@@ -87,6 +87,11 @@ session_remove() {
 		echo "已去掉窗口位置命令"
 	fi
 	rm -f "${HOME}/.local/share/go-undercover/deploy.state"
+	# 卸掉 Windows 外观后，gsettings 里会留下 XFCE 的主题。
+	# 不删 GNOME 的备份和自动恢复。下次登录 GNOME 时按备份写回。
+	mkdir -p "${HOME}/.local/share/go-undercover"
+	: > "${HOME}/.local/share/go-undercover/gnome-appearance.pending"
+	echo "已标记：下次登录 GNOME 时恢复记下的外观。"
 	local easy="${HOME}/${EASY_REL}" want cur
 	if [[ -f "$easy" && -S "/run/user/$(id -u)/bus" ]] && command -v xfconf-query >/dev/null 2>&1; then
 		want=$(head -n 1 "$easy")

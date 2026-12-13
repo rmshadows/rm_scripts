@@ -4,13 +4,34 @@
 # - 文件须在 NGINX_ROOT 下才生成正确相对路径
 set -euo pipefail
 
+_here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+for _office_notice in \
+  "${HOME}/.local/share/nautilus/lib/Office/notice.sh" \
+  "$_here/../notice.sh" \
+  "$_here/../../notice.sh"
+do
+  if [[ -f "$_office_notice" ]]; then
+    # shellcheck disable=SC1090
+    . "$_office_notice"
+    break
+  fi
+done
+unset _office_notice _here
+
 # ========== 可改 ==========
 NGINX_ROOT="${NGINX_ROOT:-/home/HTML}"
 NGINX_SCHEME="${NGINX_SCHEME:-http}"
 NGINX_PORT="${NGINX_PORT:-}"          # 空=默认端口（http 80 / https 443 不写进 URL）
 # ==========================
 
-die() { zenity --error --text="$1" 2>/dev/null || echo "[x] $1" >&2; exit 1; }
+die() {
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "Nginx 链接" "$1"
+  else
+    zenity --error --text="$1" 2>/dev/null || echo "[x] $1" >&2
+  fi
+  exit 1
+}
 
 [[ $# -gt 0 ]] || die "未选中任何文件/文件夹"
 
@@ -110,8 +131,14 @@ command -v office_clip_copy >/dev/null 2>&1 || die "缺少 clipboard.sh。请重
 printf '%s\n' "$CLIP_TEXT" | office_clip_copy || die "复制失败。请安装 xsel、xclip 或 wl-clipboard。"
 
 MSG="已复制 ${#ALL_URLS[@]} 条链接（$BASE_URL）：\n\n$CLIP_TEXT"
-if [[ "$OUTSIDE" -eq 1 ]]; then
-    zenity --warning --title="Nginx 链接" --text="部分项不在根目录内，仅用了文件名：\n\n$MSG" --width=640 --height=280
+if ! command -v office_notice >/dev/null 2>&1; then
+    if [[ "$OUTSIDE" -eq 1 ]]; then
+        zenity --warning --title="Nginx 链接" --text="部分项不在根目录内，仅用了文件名：\n\n$MSG" --width=640 --height=280
+    else
+        zenity --info --title="Nginx 链接" --text="$MSG" --width=640 --height=280
+    fi
+elif [[ "$OUTSIDE" -eq 1 ]]; then
+    office_notice warning "Nginx 链接" "部分项不在根目录内，仅用了文件名：\n\n$MSG"
 else
-    zenity --info --title="Nginx 链接" --text="$MSG" --width=640 --height=280
+    office_notice info "Nginx 链接" "$MSG"
 fi

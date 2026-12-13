@@ -37,6 +37,10 @@ if [[ -z "$bus" || ! -S "$bus" ]]; then
 	echo "没有 XFCE 会话，跳过快捷键。登录图形界面后再运行一次。" >&2
 	exit 0
 fi
+if ! bash "$HERE/restore-other-desktop.sh" --xfce; then
+	echo "当前不是 XFCE，不写快捷键和窗口管理。"
+	exit 0
+fi
 
 mkdir -p "$(dirname "$STAMP")" "${HOME}/.config/autostart"
 
