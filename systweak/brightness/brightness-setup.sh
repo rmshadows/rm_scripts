@@ -93,15 +93,21 @@ if [[ "$ACTION" == wizard && ! -t 0 ]]; then
   open_terminal ${FIRST:+--first}
 fi
 if [[ "$ACTION" == wizard || "$ACTION" == apply ]]; then
-  [[ -x "$ENGINE" ]] || die "找不到 $ENGINE"
+  if [[ ! -e "$ENGINE" ]]; then
+    die "找不到 $ENGINE"
+  elif [[ ! -x "$ENGINE" ]]; then
+    die "$ENGINE 没有执行权限。先执行 chmod +x $ENGINE"
+  fi
 fi
 
 declare -A METHOD=()
+declare -A DDCBUS=()
 SCREEN="pointer"
 PERCENT="10"
 
 load_conf() {
   METHOD=()
+  DDCBUS=()
   SCREEN="pointer"
   PERCENT="10"
   [[ -f "$CONF" ]] || return 0
@@ -116,6 +122,7 @@ load_conf() {
       screen) SCREEN="$val" ;;
       percent) [[ "$val" =~ ^[0-9]+$ ]] && PERCENT="$val" ;;
       method.*) METHOD["${key#method.}"]="$val" ;;
+      ddcbus.*) [[ "$val" =~ ^[0-9]+$ ]] && DDCBUS["${key#ddcbus.}"]="$val" ;;
     esac
   done <"$CONF"
 }
@@ -131,6 +138,11 @@ save_conf() {
     for name in $(printf '%s\n' "${!METHOD[@]}" | LC_ALL=C sort); do
       [[ -n "${METHOD[$name]:-}" && "${METHOD[$name]}" != auto ]] || continue
       echo "method.$name=${METHOD[$name]}"
+    done
+    # 手工指定的 i2c 总线号要能穿过向导被保留下来。
+    for name in $(printf '%s\n' "${!DDCBUS[@]}" | LC_ALL=C sort); do
+      [[ -n "${DDCBUS[$name]:-}" ]] || continue
+      echo "ddcbus.$name=${DDCBUS[$name]}"
     done
   } >"$CONF"
 }
@@ -451,16 +463,20 @@ EOF
       echo "不安装。继续配置。"
     fi
   fi
-  if command -v ddcutil >/dev/null 2>&1 && compgen -G /dev/i2c-* >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx i2c; then
+  local i2c_grp=""
+  if compgen -G /dev/i2c-* >/dev/null; then
+    i2c_grp=$(ls -l /dev/i2c-* 2>/dev/null | awk 'NR==1 { print $4 }')
+  fi
+  if command -v ddcutil >/dev/null 2>&1 && [[ -n "$i2c_grp" ]] && ! id -nG | tr ' ' '\n' | grep -qx "$i2c_grp"; then
     echo
-    echo "  ${C_YELLOW}ddcutil 在，但当前用户不在 i2c 组，打不开 /dev/i2c-*。${C_RESET}"
-    echo "  这不是软件包。加入后要重新登录才读得到显示器亮度。"
-    read -r -p "${C_BOLD}回车加入 i2c 组，n 不加入: ${C_RESET}" ans || ans=n
+    echo "  ${C_YELLOW}ddcutil 在，但当前用户不在 $i2c_grp 组，打不开 /dev/i2c-*。${C_RESET}"
+    echo "  这不是软件包。组名以 ls -l /dev/i2c-* 为准，加入后要重新登录才读得到显示器亮度。"
+    read -r -p "${C_BOLD}回车加入 $i2c_grp 组，n 不加入: ${C_RESET}" ans || ans=n
     if [[ -z "$ans" || "$ans" == y || "$ans" == Y ]]; then
-      if sudo usermod -aG i2c "$USER"; then
-        echo "${C_GREEN}已加入 i2c 组。这次登录仍然读不到，重新登录后再检测。${C_RESET}"
+      if sudo usermod -aG "$i2c_grp" "$USER"; then
+        echo "${C_GREEN}已加入 $i2c_grp 组。这次登录仍然读不到，重新登录后再检测。${C_RESET}"
       else
-        echo "${C_YELLOW}没有加入 i2c 组。继续配置。${C_RESET}"
+        echo "${C_YELLOW}没有加入 $i2c_grp 组。继续配置。${C_RESET}"
       fi
     else
       echo "不加入。继续配置。"

@@ -6,7 +6,7 @@
 sudo ./deploy.sh
 ```
 
-不要先切到 root 再跑。Windows 外观只在当前桌面是 XFCE 时套用。在 GNOME 或其他桌面里跑部署，不改主题、壁纸和快捷键，并把之前被写进 GNOME 的图标、字体、光标改回去。换到非 XFCE 登录时，`~/.config/autostart/go-undercover-restore.desktop` 会再做一次（`NotShowIn=XFCE`）。开关在 `Go-undercover/config.sh`。已经设成别的命令时保留，不覆盖。再跑一次时，和仓库一致的系统文件、已经开着的 Windows 桌面、已经是那张壁纸、已经写对的快捷键和 xcape，都跳过。仓库里的程序或主题和 `/usr` 里已安装的不一致时，先问要不要更新，回车才替换。
+不要先切到 root 再跑。Windows 外观只在当前桌面是 XFCE 时套用。在 GNOME 或其他桌面里跑部署，不改主题、壁纸和快捷键，并把之前被写进 GNOME 的图标、字体、光标改回去。认不出桌面类型时不还原，避免把没有备份的图标重置成 Adwaita。换到非 XFCE 登录时，`~/.config/autostart/go-undercover-restore.desktop` 会再做一次（`NotShowIn=XFCE`）。开关在 `Go-undercover/config.sh`。已经设成别的命令时保留，不覆盖。再跑一次时，和仓库一致的系统文件、已经是那张壁纸、已经写对的快捷键和 xcape，都跳过。外观锁还在就不再询问，但会把 gsettings 重新对齐到 Windows-10（旧部署认错桌面时会把图标改回 Adwaita，xfconf 却仍是 Windows-10）。仓库里的程序或主题和 `/usr` 里已安装的不一致时，先问要不要更新，回车才替换。`~/.xsession` 与 `~/.dmrc` 的会话不一致时会询问，回车才交给 `fix-xfce4-session.sh` 改成 `startxfce4`。
 
 `ASK_WINDOWS_DESKTOP=1`（默认）时，还没换成 Windows 桌面才会问。直接回车就是换，输入 `n` 保持现在的。外观锁已经在就不再问。设成 `0` 则不询问，改看 `APPLY_THEME`。确认更换后，壁纸写成 `/usr/share/go-undercover/backgrounds/Windows-10.jpg`（仓库里的原图是 `Go-undercover/go-undercover/backgrounds/Windows-10.jpg`）。部署时用 `xrandr` 查这台机器当前接上的屏幕，每块屏幕、每个工作区都写。新版 XFCE 用接口名（如 `DisplayPort-0`、`HDMI-1`、`eDP-1`），旧版用 `monitor0`。两种都写。已经是这张图就不再写。
 

@@ -29,6 +29,7 @@ CACHE_FILE="$CACHE_DIR/routes"
 CONF_FILE="${BRIGHTNESS_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/systweak/brightness.conf}"
 CONF_SCREEN="pointer"
 declare -gA CONF_METHOD=()
+declare -gA CONF_DDCBUS=()
 
 load_conf() {
   [[ -f "$CONF_FILE" ]] || return 0
@@ -49,6 +50,7 @@ load_conf() {
         [[ "$val" =~ ^[0-9]+$ ]] && CONF_PERCENT="$val"
         ;;
       method.*) CONF_METHOD["${key#method.}"]="$val" ;;
+      ddcbus.*) CONF_DDCBUS["${key#ddcbus.}"]="$val" ;;
     esac
   done <"$CONF_FILE"
   if [[ -z "$PERCENT" && -n "${CONF_PERCENT:-}" ]]; then
@@ -57,6 +59,8 @@ load_conf() {
 }
 
 die() { echo "$*" >&2; exit 1; }
+# 探测路径的说明，默认不刷屏；BRIGHTNESS_DEBUG=1 才显示。
+dbg() { [[ "${BRIGHTNESS_DEBUG:-}" == 1 ]] && echo "$*" >&2; return 0; }
 
 is_internal() {
   case "$1" in
@@ -132,16 +136,27 @@ xrandr_output_for_drm() {
   return 1
 }
 
-# 从 ddcutil detect 得到「xrandr 输出名 总线号」，一行一个。失败则什么都不打印。
-ddc_buses() {
-  have ddcutil || return 0
-  local out conn bus name
-  out=$(ddcutil detect --brief 2>/dev/null) || return 0
-  while read -r conn bus; do
-    [[ -n "$conn" && -n "$bus" ]] || continue
-    name=$(xrandr_output_for_drm "$conn" || true)
-    [[ -n "$name" ]] && printf '%s %s\n' "$name" "$bus"
-  done < <(printf '%s\n' "$out" | awk '
+# 在当前 shell 里跑。进程替换和 $() 都是子 shell，写出去的变量外面看不到。
+# DDC_DETECT_BUSES：detect 里出现过的总线号，与有没有 DRM connector 行无关。
+# DDC_NAME_MAP：能对上 xrandr 名字的「名字 总线」，一行一个。
+# ddcutil 1.x/2.x 的 --brief 有 DRM connector；0.9.x（银河麒麟常见）只有 I2C bus 和 Monitor。
+ddc_collect() {
+  DDC_DETECT_BUSES=""
+  DDC_NAME_MAP=""
+  have ddcutil || { echo "ddcutil 没装，跳过 ddc 探测。" >&2; return 0; }
+  local out conn bus name pairs
+  if ! out=$(ddcutil detect --brief 2>/dev/null); then
+    echo "ddcutil detect --brief 执行失败（可能是 /dev/i2c-* 权限不足）。" >&2
+    return 0
+  fi
+  DDC_DETECT_BUSES=$(printf '%s\n' "$out" | awk '
+    /I2C bus:/ {
+      bus = $NF
+      sub(/.*i2c-/, "", bus)
+      if (bus ~ /^[0-9]+$/) print bus
+    }
+  ')
+  pairs=$(printf '%s\n' "$out" | awk '
     /I2C bus:/ {
       bus = $NF
       sub(/.*i2c-/, "", bus)
@@ -152,19 +167,94 @@ ddc_buses() {
       bus = ""
     }
   ')
+  [[ -n "$pairs" ]] || dbg "detect 输出里没有 DRM connector 行，改用 detect 列出的 I2C 总线。"
+  while read -r conn bus; do
+    [[ -n "$conn" && -n "$bus" ]] || continue
+    name=$(xrandr_output_for_drm "$conn" || true)
+    [[ -n "$name" ]] && DDC_NAME_MAP+="$name $bus"$'\n'
+  done <<<"$pairs"
+}
+
+# 机器上所有 i2c 总线号。直接看 /dev，不依赖 ddcutil detect 的输出格式。
+ddc_bus_numbers() {
+  local f
+  for f in /dev/i2c-[0-9]*; do
+    [[ -e "$f" ]] || continue
+    printf '%s\n' "${f##*i2c-}"
+  done | LC_ALL=C sort -n -u
+}
+
+ddc_readable() {
+  # 不带 --terse：0.9.x 没有这个选项时会直接失败，新版本两种写法都能读。
+  # timeout 防止扫到无关 i2c（主板 SMBus 等）时卡住。
+  if have timeout; then
+    timeout 4 ddcutil --bus="$1" getvcp 10 >/dev/null 2>&1
+  else
+    ddcutil --bus="$1" getvcp 10 >/dev/null 2>&1
+  fi
 }
 
 # 这一路 ddcutil 能否读到亮度。结果写入调用者的 DDC_BUS。
+# 顺序：手工指定的总线 -> 按 xrandr 名字映射的总线 -> 唯一可读总线（单屏时）。
 ddc_bus_for() {
-  local want="$1" name bus
+  local want="$1" name bus forced candidate="" count=0 screens
   DDC_BUS=""
+  forced="${BRIGHTNESS_DDC_BUS:-${CONF_DDCBUS[$want]:-}}"
+  if [[ -n "$forced" ]]; then
+    if [[ "$forced" =~ ^[0-9]+$ ]] && ddc_readable "$forced"; then
+      DDC_BUS="$forced"
+      return 0
+    fi
+    echo "$want: 指定的总线 $forced 读不到 VCP 10，改走自动探测。" >&2
+  fi
+  ddc_collect
   while read -r name bus; do
     [[ "$name" == "$want" ]] || continue
-    if ddcutil --bus="$bus" getvcp 10 --terse >/dev/null 2>&1; then
+    if ddc_readable "$bus"; then
       DDC_BUS="$bus"
       return 0
     fi
-  done < <(ddc_buses)
+  done <<<"${DDC_NAME_MAP:-}"
+  # 名字映射依赖 detect --brief 里的 DRM connector 行。0.9.x 没有这行，
+  # 或 sysfs EDID 对不上时，这里会一条都没有。
+  # 单屏时：先只试 detect 已经认出的显示器总线；detect 没列出总线才去扫 /dev/i2c-*。
+  # 必须恰好一条能读 VCP 10，避免多屏时把同一条总线配给所有屏幕。
+  screens=$(output_names | wc -l)
+  screens=${screens// /}
+  if [[ "$screens" -eq 1 ]]; then
+    local src="detect"
+    local -a buses=()
+    if [[ -n "${DDC_DETECT_BUSES:-}" ]]; then
+      while read -r bus; do
+        [[ "$bus" =~ ^[0-9]+$ ]] && buses+=("$bus")
+      done <<<"$DDC_DETECT_BUSES"
+    fi
+    if [[ ${#buses[@]} -eq 0 ]]; then
+      src="/dev"
+      while read -r bus; do
+        [[ "$bus" =~ ^[0-9]+$ ]] && buses+=("$bus")
+      done < <(ddc_bus_numbers)
+    fi
+    if [[ ${#buses[@]} -gt 0 ]]; then
+      for bus in "${buses[@]}"; do
+        if ddc_readable "$bus"; then
+          candidate="$bus"
+          count=$((count + 1))
+        fi
+      done
+    fi
+    if [[ "$count" -eq 1 ]]; then
+      dbg "$want: 名字没对上，改用唯一可读 VCP 10 的总线 i2c-$candidate（来自 $src）。"
+      DDC_BUS="$candidate"
+      return 0
+    fi
+  fi
+  # 探测全失败时，把权限状态一起打出来，省得再查一遍。
+  local grp
+  grp=$(ls -l /dev/i2c-* 2>/dev/null | awk 'NR==1{print $4}')
+  if [[ -n "$grp" ]] && ! id -nG | tr ' ' '\n' | grep -qx "$grp"; then
+    echo "$want: /dev/i2c-* 属于 $grp 组，当前用户不在其中。先 sudo usermod -aG $grp \$USER 并重新登录。" >&2
+  fi
   return 1
 }
 
@@ -271,7 +361,12 @@ resolve_route() {
   if [[ -n "$forced" ]]; then
     method="$forced"
     if [[ "$method" == ddcutil ]]; then
-      ddc_bus_for "$name" || die "$name 没有可用的 ddcutil 亮度（VCP 10）。"
+      if ! ddc_bus_for "$name"; then
+        die "$name 没能对上可读 VCP 10 的 ddcutil 总线。依次排查：
+  1) ddcutil detect --brief   看有没有这块屏和 I2C bus
+  2) id -nG                  不在 i2c 组就执行 sudo usermod -aG i2c \$USER 并重新登录
+  3) 已知总线号可在 $CONF_FILE 写 ddcbus.$name=<数字>，或设 BRIGHTNESS_DDC_BUS=<数字>"
+      fi
       bus="$DDC_BUS"
     fi
     if [[ "$method" == brightnessctl ]] && ! is_internal "$name"; then

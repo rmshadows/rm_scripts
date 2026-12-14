@@ -188,6 +188,78 @@ copy_files() {
 	echo "系统文件已写入 /usr。"
 }
 
+# gsettings get 在新版带单引号（'Windows-10'），个别旧版不带。两边都认。
+gsettings_plain() {
+	local v="$1"
+	v="${v#\'}"
+	v="${v%\'}"
+	printf '%s' "$v"
+}
+
+# lock 只说明曾经 enable 过，不代表现在的图标还是 Windows。
+# 旧部署在认错桌面时会把 gsettings 重置成 Adwaita，xfconf 仍是 Windows-10。
+# 没有 _XSETTINGS_SETTINGS 的机器，GTK 只读 gsettings，图标就还是 Adwaita。
+appearance_matches_windows() {
+	local gtk icon
+	if ! command -v gsettings >/dev/null 2>&1; then
+		return 0
+	fi
+	gtk=$(gsettings_plain "$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null || true)")
+	icon=$(gsettings_plain "$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || true)")
+	[[ "$gtk" == "Windows-10" && "$icon" == "Windows-10-Icons" ]]
+}
+
+refresh_windows_appearance() {
+	if ! command -v gsettings >/dev/null 2>&1; then
+		return 0
+	fi
+	gsettings set org.gnome.desktop.interface gtk-theme 'Windows-10'
+	gsettings set org.gnome.desktop.interface icon-theme 'Windows-10-Icons'
+	gsettings set org.gnome.desktop.interface cursor-theme 'Windows-10-Icons'
+	gsettings set org.gnome.desktop.interface font-name 'Liberation Sans 11'
+	# 再写一遍 xfconf，让 xfsettingsd 按 Windows 主题重新同步，而不是把 gsettings 改回去。
+	if command -v xfconf-query >/dev/null 2>&1; then
+		xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s 'Windows-10' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s 'Windows-10-Icons' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s 'Windows-10-Icons' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Gtk/FontName -n -t string -s 'Liberation Sans 11' 2>/dev/null || true
+	fi
+	echo "已把 gsettings / xfconf 外观对齐到 Windows-10 / Windows-10-Icons。"
+}
+
+# 旧机器上 ~/.xsession=ukui-session、~/.dmrc=Session=xfce 会让 greeter 进错桌面。
+# 只在两边冲突时询问。回车才改，并先备份。没有终端时只提示，不改。
+offer_fix_xsession() {
+	local xs="${target_home}/.xsession" dmrc="${target_home}/.dmrc"
+	local cur="" sess="" answer=""
+	[[ -f "$xs" && -r "$dmrc" ]] || return 0
+	cur=$(tr -d '[:space:]' <"$xs" || true)
+	[[ -n "$cur" && "$cur" != "startxfce4" ]] || return 0
+	sess=$(sed -n 's/^Session=//p' "$dmrc" | head -1 || true)
+	case "$sess" in
+		xfce|xfce4|XFCE) ;;
+		*) return 0 ;;
+	esac
+	echo "旧的登录配置不一致：${xs} 是 ${cur}，${dmrc} 是 Session=${sess}。"
+	echo "greeter 走默认会话时会进 ${cur}，桌面会突变，下一次部署也可能认错桌面。"
+	if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
+		echo "没有终端可询问，这次不改登录配置。需要的话执行："
+		echo "  sudo -u ${target} bash ${HERE}/fix-xfce4-session.sh"
+		return 0
+	fi
+	printf '回车改成 startxfce4 并关掉 LaunchGNOME，n 保持: ' >/dev/tty
+	IFS= read -r answer </dev/tty || answer=""
+	case "$answer" in
+		n|N|no|NO)
+			echo "保持原来的登录配置。"
+			;;
+		*)
+			sudo -u "$target" env HOME="$target_home" USER="$target" LOGNAME="$target" \
+				bash "$HERE/fix-xfce4-session.sh"
+			;;
+	esac
+}
+
 # 问要不要换成 Windows 桌面。回车按配置默认：换。
 # 外观锁已经在时不再问。结果放在 APPLY_WINDOWS_DESKTOP，问过则 WINDOWS_DESKTOP_ASKED=1。
 ask_windows_desktop() {
@@ -246,7 +318,12 @@ session_apply() {
 	bash "$HERE/restore-other-desktop.sh" --install
 	if ! bash "$HERE/restore-other-desktop.sh" --xfce; then
 		echo "当前不是 XFCE，不套用 Windows 主题、壁纸和快捷键。"
-		bash "$HERE/restore-other-desktop.sh"
+		# 变量全空是识别失败，不是另一个桌面。这时还原会在没有备份时把图标重置成 Adwaita。
+		if [[ -n "${XDG_CURRENT_DESKTOP:-}${XDG_SESSION_DESKTOP:-}${DESKTOP_SESSION:-}" ]]; then
+			bash "$HERE/restore-other-desktop.sh"
+		else
+			echo "桌面类型未识别，跳过外观还原，避免误重置图标主题。"
+		fi
 		return 0
 	fi
 	bash "$HERE/restore-other-desktop.sh" --remember
@@ -257,6 +334,11 @@ session_apply() {
 		ask_windows_desktop
 	fi
 	if [[ "${APPLY_WINDOWS_DESKTOP}" == "1" && -x /usr/bin/go-undercover ]]; then
+		# 旧安装：lock 还在，但 gsettings 已被重置成 Adwaita。先对齐，再走原来的壁纸/面板路径。
+		if ! appearance_matches_windows; then
+			echo "外观没对齐（gsettings 不是 Windows 主题），重新套用一次。"
+			refresh_windows_appearance
+		fi
 		if [[ -f "${HOME}/.local/share/go-undercover/lock" ]]; then
 			touch "$state"
 			/usr/bin/go-undercover --wallpaper
@@ -302,26 +384,114 @@ if [[ ! -S "/run/user/${target_uid}/bus" ]]; then
 fi
 
 ask_windows_desktop "$target_home"
+offer_fix_xsession
 
-# sudo 不会带上桌面环境变量。从当前图形进程读，避免在 GNOME 里误套 XFCE 主题。
+# sudo 不会带上桌面环境变量。从当前图形会话进程读，避免在 GNOME 里误套 XFCE 主题。
+# xfce4-session 优先，避免残留的 gnome-shell 抢先命中。
+# 读不到 /proc/<pid>/environ（ptrace_scope、hidepid）时按进程名、xfconf、~/.dmrc 兜底。
 SESSION_DESKTOP_CURRENT=""
 SESSION_DESKTOP_SESSION=""
 SESSION_DESKTOP_NAME=""
-session_pid=$(pgrep -u "$target_uid" -x gnome-shell 2>/dev/null | head -1 || true)
-if [[ -z "$session_pid" ]]; then
-	session_pid=$(pgrep -u "$target_uid" -x xfce4-session 2>/dev/null | head -1 || true)
+SESSION_PID=""
+SESSION_PROC=""
+DESKTOP_EVIDENCE=""
+
+# environ 是 NUL 分隔的。重定向放进子 shell，打不开时只返回 1，不让 set -e 中断部署。
+read_proc_environ() {
+	local pid="$1" ent
+	[[ -n "$pid" && -r "/proc/${pid}/environ" ]] || return 1
+	(
+		while IFS= read -r -d '' ent || [[ -n "$ent" ]]; do
+			case "$ent" in
+				XDG_CURRENT_DESKTOP=*) printf 'CURRENT=%s\n' "${ent#*=}" ;;
+				XDG_SESSION_DESKTOP=*) printf 'SESSION=%s\n' "${ent#*=}" ;;
+				DESKTOP_SESSION=*) printf 'NAME=%s\n' "${ent#*=}" ;;
+			esac
+		done <"/proc/${pid}/environ"
+	) 2>/dev/null || return 1
+}
+
+SESSION_CANDIDATES=(xfce4-session gnome-shell plasmashell ukui-session fluxbox startfluxbox xfwm4)
+for proc in "${SESSION_CANDIDATES[@]}"; do
+	pid=$(pgrep -u "$target_uid" -x "$proc" 2>/dev/null | head -1 || true)
+	[[ -n "$pid" ]] || continue
+	SESSION_PID="$pid"
+	SESSION_PROC="$proc"
+	break
+done
+
+env_lines=()
+if [[ -n "$SESSION_PID" ]]; then
+	mapfile -t env_lines < <(read_proc_environ "$SESSION_PID" || true)
+	if [[ ${#env_lines[@]} -gt 0 ]]; then
+		for line in "${env_lines[@]}"; do
+			case "$line" in
+				CURRENT=*) SESSION_DESKTOP_CURRENT="${line#CURRENT=}" ;;
+				SESSION=*) SESSION_DESKTOP_SESSION="${line#SESSION=}" ;;
+				NAME=*) SESSION_DESKTOP_NAME="${line#NAME=}" ;;
+			esac
+		done
+	fi
+	DESKTOP_EVIDENCE="进程 ${SESSION_PROC}(pid ${SESSION_PID})"
 fi
-if [[ -z "$session_pid" ]]; then
-	session_pid=$(pgrep -u "$target_uid" -x plasmashell 2>/dev/null | head -1 || true)
+
+# environ 三个变量全空时按进程名兜底。新版能读到变量时不会走到这里。
+if [[ -z "$SESSION_DESKTOP_CURRENT$SESSION_DESKTOP_SESSION$SESSION_DESKTOP_NAME" ]]; then
+	case "$SESSION_PROC" in
+		xfce4-session|xfwm4|startxfce4)
+			SESSION_DESKTOP_CURRENT=XFCE
+			SESSION_DESKTOP_SESSION=xfce
+			SESSION_DESKTOP_NAME=xfce
+			DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE:-进程 ${SESSION_PROC}}（environ 不可读，按进程名兜底）"
+			;;
+		gnome-shell)
+			SESSION_DESKTOP_CURRENT=GNOME
+			DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE}（environ 不可读，按进程名兜底）"
+			;;
+		ukui-session)
+			SESSION_DESKTOP_CURRENT=UKUI
+			DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE}（environ 不可读，按进程名兜底）"
+			;;
+		fluxbox|startfluxbox)
+			SESSION_DESKTOP_NAME=fluxbox
+			DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE}（environ 不可读，按进程名兜底）"
+			;;
+	esac
 fi
-if [[ -n "$session_pid" && -r "/proc/${session_pid}/environ" ]]; then
-	while IFS= read -r -d '' ent || [[ -n "$ent" ]]; do
-		case "$ent" in
-			XDG_CURRENT_DESKTOP=*) SESSION_DESKTOP_CURRENT="${ent#*=}" ;;
-			XDG_SESSION_DESKTOP=*) SESSION_DESKTOP_SESSION="${ent#*=}" ;;
-			DESKTOP_SESSION=*) SESSION_DESKTOP_NAME="${ent#*=}" ;;
-		esac
-	done <"/proc/${session_pid}/environ"
+
+# 桌面用户能查到 xsettings，说明当前会话是 XFCE。只在上面都没认出桌面时用。
+if [[ -z "$SESSION_DESKTOP_CURRENT" ]] && command -v xfconf-query >/dev/null 2>&1; then
+	if sudo -u "$target" env \
+		DISPLAY="${DISPLAY:-:0}" \
+		XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
+		xfconf-query -c xsettings -p /Net/ThemeName >/dev/null 2>&1; then
+		SESSION_DESKTOP_CURRENT=XFCE
+		SESSION_DESKTOP_SESSION="${SESSION_DESKTOP_SESSION:-xfce}"
+		SESSION_DESKTOP_NAME="${SESSION_DESKTOP_NAME:-xfce}"
+		DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE:-无} + xfconf-query 可用"
+	fi
+fi
+
+# 最后看 ~/.dmrc。旧 greeter 有时不设这三个变量，但 Session=xfce 已经写上。
+if [[ -z "$SESSION_DESKTOP_CURRENT" && -r "${target_home}/.dmrc" ]]; then
+	dmrc_session=$(sed -n 's/^Session=//p' "${target_home}/.dmrc" 2>/dev/null | head -1 || true)
+	case "$dmrc_session" in
+		xfce|xfce4|XFCE)
+			SESSION_DESKTOP_CURRENT=XFCE
+			SESSION_DESKTOP_SESSION="${SESSION_DESKTOP_SESSION:-xfce}"
+			SESSION_DESKTOP_NAME="${SESSION_DESKTOP_NAME:-xfce}"
+			DESKTOP_EVIDENCE="${DESKTOP_EVIDENCE:-无} + ~/.dmrc Session=${dmrc_session}"
+			;;
+	esac
+fi
+
+echo "会话识别：${DESKTOP_EVIDENCE:-没有找到图形会话进程}；XDG_CURRENT_DESKTOP=${SESSION_DESKTOP_CURRENT:-<空>} XDG_SESSION_DESKTOP=${SESSION_DESKTOP_SESSION:-<空>} DESKTOP_SESSION=${SESSION_DESKTOP_NAME:-<空>}"
+
+# 三个变量仍全空时不要传空值。空值会让 --xfce 失败，并可能把图标重置掉。
+if [[ -z "$SESSION_DESKTOP_CURRENT$SESSION_DESKTOP_SESSION$SESSION_DESKTOP_NAME" ]]; then
+	echo "拿不到桌面类型，跳过会话内套用。系统文件已写好；登录 XFCE 后再执行一次 sudo ./deploy.sh。"
+	exit 0
 fi
 
 sudo -u "$target" env \

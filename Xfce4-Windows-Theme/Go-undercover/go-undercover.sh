@@ -18,12 +18,53 @@ mkdir -p $DIR
 WALLPAPER=/usr/share/go-undercover/backgrounds/Windows-10.jpg
 
 # Windows 外观只在 XFCE 上套。其他桌面把被写进 GNOME 的图标和字体改回去。
+# 新版环境变量是 XFCE。旧版可能只设 DESKTOP_SESSION=xfce，或写成 ubuntu:XFCE。
+# 三个变量都空时才看进程：sudo 旧逻辑没把变量传进来，或发行版根本不设。
 desktop_is_xfce() {
 	desk="${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}:${DESKTOP_SESSION:-}"
 	case "$desk" in
 		*XFCE*|*xfce*) return 0 ;;
 	esac
+	case "$desk" in
+		:::) ;;
+		*) return 1 ;;
+	esac
+	command -v pgrep >/dev/null 2>&1 || return 1
+	uid=$(id -u)
+	if pgrep -u "$uid" -x xfce4-session >/dev/null 2>&1; then
+		return 0
+	fi
+	if pgrep -u "$uid" -x xfwm4 >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x gnome-shell >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x plasmashell >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x ukui-session >/dev/null 2>&1; then
+		return 0
+	fi
 	return 1
+}
+
+# 旧安装的 lock 还在，但 gsettings 可能已被重置成 Adwaita。
+# xfconf 已是 Windows-10 时，xfsettingsd 不会因为原值没变而再同步一次。
+sync_windows_gsettings() {
+	command -v gsettings >/dev/null 2>&1 || return 0
+	gtk=$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null || true)
+	icon=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || true)
+	gtk=$(printf '%s' "$gtk" | sed "s/^'//;s/'\$//")
+	icon=$(printf '%s' "$icon" | sed "s/^'//;s/'\$//")
+	if [ "$gtk" = "Windows-10" ] && [ "$icon" = "Windows-10-Icons" ]; then
+		return 0
+	fi
+	echo "gsettings 还是 ${gtk:-空}/${icon:-空}，对齐到 Windows-10 / Windows-10-Icons。"
+	gsettings set org.gnome.desktop.interface gtk-theme 'Windows-10' || true
+	gsettings set org.gnome.desktop.interface icon-theme 'Windows-10-Icons' || true
+	gsettings set org.gnome.desktop.interface cursor-theme 'Windows-10-Icons' || true
+	gsettings set org.gnome.desktop.interface font-name 'Liberation Sans 11' || true
+	if command -v xfconf-query >/dev/null 2>&1; then
+		xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s 'Windows-10' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s 'Windows-10-Icons' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s 'Windows-10-Icons' 2>/dev/null || true
+		xfconf-query -c xsettings -p /Gtk/FontName -n -t string -s 'Liberation Sans 11' 2>/dev/null || true
+	fi
 }
 
 other_desktop_script() {
@@ -69,6 +110,7 @@ enable_undercover() {
 	FONT='Liberation Sans 11'
 	remember_other_desktop
 	set_xconf_settings
+	sync_windows_gsettings
 	$XFCE4_PANEL_PROFILES save $USER_PANEL_PROFILE
 	$XFCE4_PANEL_PROFILES load $GO_UNDERCOVER_PANEL_PROFILE
 	(cd $CONF_FILES && \
@@ -245,6 +287,7 @@ usage() {
 	echo "  --enable    打开 Windows 外观；已经打开时只检查面板" >&2
 	echo "  --disable   恢复打开前的外观" >&2
 	echo "  --repair    只检查自动隐藏和目录菜单" >&2
+	echo "  --refresh   只把 gsettings 对齐到 Windows 主题，不重载面板" >&2
 	echo "  --wallpaper 把壁纸换成 Windows-10.jpg" >&2
 }
 
@@ -261,10 +304,14 @@ case "${1:-}" in
 	--wallpaper)
 		apply_windows_wallpaper
 		;;
+	--refresh)
+		sync_windows_gsettings
+		;;
 	--enable)
 		if [ -f "$DIR/lock" ]; then
-			echo "已经是 Windows 外观，检查面板和壁纸。"
+			echo "已经是 Windows 外观，检查面板、壁纸和图标主题。"
 			repair_session
+			sync_windows_gsettings
 			apply_windows_wallpaper
 		else
 			killall xfce4-notifyd 2>/dev/null || true

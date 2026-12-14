@@ -26,9 +26,28 @@ desktop_string() {
 }
 
 desktop_is_xfce() {
-	case "$(desktop_string)" in
+	local desk uid
+	desk="$(desktop_string)"
+	# 新版通常是 XFCE；旧版可能只有 DESKTOP_SESSION=xfce，或写成 ubuntu:XFCE / X-XFCE。
+	case "$desk" in
 		*XFCE*|*xfce*) return 0 ;;
 	esac
+	# 三个变量都空才根据进程猜。已经写明是别的桌面时不再猜。
+	case "$desk" in
+		:::) ;;
+		*) return 1 ;;
+	esac
+	command -v pgrep >/dev/null 2>&1 || return 1
+	uid="$(id -u)"
+	if pgrep -u "$uid" -x xfce4-session >/dev/null 2>&1; then
+		return 0
+	fi
+	if pgrep -u "$uid" -x xfwm4 >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x gnome-shell >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x plasmashell >/dev/null 2>&1 \
+		&& ! pgrep -u "$uid" -x ukui-session >/dev/null 2>&1; then
+		return 0
+	fi
 	return 1
 }
 
@@ -195,6 +214,11 @@ mark_pending() {
 
 cmd_restore() {
 	if desktop_is_xfce; then
+		return 0
+	fi
+	# 认不出桌面时不要重置。旧部署在这里把没有备份的图标改回了 Adwaita。
+	if [[ -z "${XDG_CURRENT_DESKTOP:-}${XDG_SESSION_DESKTOP:-}${DESKTOP_SESSION:-}" ]]; then
+		echo "桌面类型未识别，跳过外观还原。"
 		return 0
 	fi
 	if ! command -v gsettings >/dev/null 2>&1; then
