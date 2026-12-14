@@ -30,7 +30,7 @@
 | 脚本 | 作用 | 还原能力 |
 |------|------|----------|
 | `sudo-nopasswd.sh` | 给用户加/撤 sudo 免密（`/etc/sudoers.d/`） | 好（删文件即可） |
-| `set-hostname.sh` | 修改系统主机名（同步 `/etc/hostname`、`hosts`） | 好 |
+| `set-hostname.sh` | 转给 `net/hostdns.sh`。原来的 `--apply`、直接写主机名、`--undo`、`--status` 还能用 | 好 |
 | `enable-sysrq.sh` | 启用 Magic SysRq（默认永久；`--temp` 仅临时） | 好 |
 | `setup-shorewall.sh` | 一键部署 Shorewall（需旁路 `shorewall/SW_CONF` 或 `.tar.gz`；默认不自动启动） | 中 |
 | `disable-sleep.sh` | 禁止休眠/挂起（systemd mask + GNOME/XFCE） | 中（还原 mask 与 gsettings） |
@@ -49,7 +49,12 @@
 | `udisks-automount.sh` | 交互控制分区/整盘自动挂载：读写、只读、不自动、忽略（udev + udisks2；可选 GNOME 全局开关） | 好（删规则/清策略） |
 | `autostart-apps.sh` | 交互管理三级自启动（用户桌面、用户 systemd、系统 systemd），可多选批量启用/禁用。桌面项只写用户目录覆盖 | 好（桌面覆盖可删；systemd 用 enable/disable 还原） |
 | `xcape.sh` | 控制 xcape：开关、查看、改映射和生效桌面。默认只在写出的桌面里启动 | 好（`off` 停进程并关掉自启动） |
-| `netswitch` | 每块网卡一个开关，无线可扫描连接，可指定主网卡。`--install` 装到 `~/.local/bin`，`--uninstall` 卸掉。GNOME 网络设置从窗口按钮打开 | 弱（`--undo` 只撤销最近一次开关或设主网卡；`--uninstall` 只删命令） |
+| `net/netswitch.sh` | 每块网卡一个开关，无线可扫描连接，可指定主网卡和优先级数字。`--install` 装到 `~/.local/bin`，`--uninstall` 卸掉。GNOME 网络设置从窗口按钮打开 | 弱（`--undo` 只撤销最近一次开关或设主网卡；`--uninstall` 只删命令） |
+| `net/routeedit.sh` | 编辑默认网卡、网段走哪块网卡，以及同一个网关 IP 发给哪块。主优先级和其它网卡的数字可填。可把手机 USB 共享设成一类，插上就用主优先级。临时设置重启即失；持久设置写入 `~/.config/systweak/routeedit.tsv`，开机和热插拔再读 | 中（`--undo` 去掉本工具的策略路由，并恢复改过的优先级和内核参数。`--remove-hook` 去掉开机套用） |
+| `net/netaid.sh` | 断网急救箱。查上不了网卡在哪一步：网卡、地址、默认路由、网关、公网、域名。只查看 | 好（不改网络。窗口大小文件删掉即恢复默认） |
+| `net/hostdns.sh` | 改主机名、正在使用的连接的 DNS，以及 `/etc/hosts` 域名，并马上生效。有窗口和 `--tui` | 好（`--undo` 还原主机名；`--hosts-undo` 还原上一份 hosts；DNS 用 `--dns 网卡 --auto`） |
+| `net/cli/` | 命令行管理有线/无线（原 CliNetwork）。入口 `net.sh`，安装后是 `netcli`。菜单里也能进 hostdns / netswitch / routeedit / netaid | 中（写操作前确认。即时生效失败时不断开网卡） |
+| `net/deploy.sh` | 一起安装、更新或卸掉 `netswitch`、`routeedit`、`netaid`、`hostdns` 和命令行网卡工具。只复制命令 | 好（卸命令；不删配置，不改当前路由。开机套用还在时先不卸 routeedit） |
 | `brightness/brightness-setup.sh` | 部署/卸载亮度调节。`--apply` 装到 `~/.local` 并写入 Ctrl+Super+左/右；`--undo` 卸快捷键和副本；`--reconfigure` 重走向导 | 好（卸快捷键、安装副本和配置；被覆盖的按键按备份恢复） |
 | `git-github-proxy.sh` | GitHub：平时直连；失败时按仓库地址走 SOCKS（HTTPS）或 SSH 代理（可在上层目录指定子文件夹） | 好（删 SSH 配置块） |
 | `_template.sh` | 新脚本模板 | — |

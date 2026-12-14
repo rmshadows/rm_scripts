@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CliNetwork 公共函数库：由 net.sh / eth-ctrl.sh / eth-cfg.sh / wifi-ctrl.sh / wifi-cfg.sh source。
+# 命令行网卡工具的公共函数：由 net.sh / eth-ctrl.sh / eth-cfg.sh / wifi-ctrl.sh / wifi-cfg.sh source。
 # 仅支持 NetworkManager（nm），不直接运行。
 #
 # 约定：
@@ -487,8 +487,8 @@ net_reapply() {
 	fi
 	net_warn "即时生效失败：$(tr '\n' ' ' <"$errf")"
 	rm -f "$errf"
-	net_info "尝试断开后重新激活连接…"
-	net_run_root nmcli con up uuid "$uuid" ifname "$dev"
+	net_info "配置已经写入。网卡没有断开。可以等下一次连接，或自己选「重新连接」。"
+	return 1
 }
 
 # 修改 IPv4 配置并应用

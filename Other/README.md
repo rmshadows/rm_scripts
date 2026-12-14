@@ -48,7 +48,7 @@
 
 22. KVM_Manager/ —— 用 Bash + virsh 管理 KVM。`kvm.sh` 是管理员的终端功能菜单；`kvm-guide.sh` 是给办公人员的桌面窗口（打开、关闭、从光盘新建、共享文件夹）。见目录内 README
 
-23. CliNetwork/ —— 命令行管理有线/无线网络（nmcli）。日常运行 `./net.sh`，先选网卡再操作（开关、扫描并连接、手动 IP、DNS、自动连接、忘记网络）。断开时可选择「只断这一次」或「保持关闭」。写操作前显示「当前→目标」并确认，SSH 操作对应网卡有防断网强制确认。eth-ctrl / wifi-ctrl / eth-cfg / wifi-cfg 仍可单独带参数调用
+23. 命令行网络工具已移到 `systweak/net/cli/`。日常运行那里的 `./net.sh`（安装后是 `netcli`）。主机名和马上生效的 DNS 用 `systweak/net/hostdns.sh`。
 
 24. rgsearch.sh —— 基于 ripgrep 的搜索：正文 / 文件名（高亮匹配段），可选 Word/Excel 正文（-w/-x/-W）。见 `./rgsearch.sh -h`
 

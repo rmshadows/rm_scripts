@@ -322,11 +322,59 @@ menu() {
 			done
 		fi
 		printf '  r) WiFi 无线电 开 / 关（当前 %s）\n' "$(nmcli -t -f WIFI general 2>/dev/null)"
+		printf '  h) 主机名 / DNS / hosts（hostdns）\n'
+		printf '  s) 网卡开关 / 主网卡（netswitch）\n'
+		printf '  e) 路由编辑（routeedit）\n'
+		printf '  a) 断网急救箱（netaid）\n'
 		printf '  q) 退出\n'
 		read -r -p "请选择网卡（空回车退出）: " choice </dev/tty || true
 		case "$choice" in
 			''|q|Q) exit 0 ;;
 			r|R) menu_radio; net_pause; continue ;;
+			h|H)
+				if command -v hostdns >/dev/null 2>&1; then
+					hostdns --tui
+				elif [ -x "$SCRIPT_DIR/../hostdns.sh" ]; then
+					"$SCRIPT_DIR/../hostdns.sh" --tui
+				else
+					net_err "没有 hostdns。先运行 systweak/net/deploy.sh upgrade"
+				fi
+				net_pause
+				continue
+				;;
+			s|S)
+				if command -v netswitch >/dev/null 2>&1; then
+					netswitch --tui
+				elif [ -x "$SCRIPT_DIR/../netswitch.sh" ]; then
+					"$SCRIPT_DIR/../netswitch.sh" --tui
+				else
+					net_err "没有 netswitch。先运行 systweak/net/deploy.sh upgrade"
+				fi
+				net_pause
+				continue
+				;;
+			e|E)
+				if command -v routeedit >/dev/null 2>&1; then
+					routeedit --tui
+				elif [ -x "$SCRIPT_DIR/../routeedit.sh" ]; then
+					"$SCRIPT_DIR/../routeedit.sh" --tui
+				else
+					net_err "没有 routeedit。先运行 systweak/net/deploy.sh upgrade"
+				fi
+				net_pause
+				continue
+				;;
+			a|A)
+				if command -v netaid >/dev/null 2>&1; then
+					netaid --tui
+				elif [ -x "$SCRIPT_DIR/../netaid.sh" ]; then
+					"$SCRIPT_DIR/../netaid.sh" --tui
+				else
+					net_err "没有 netaid。先运行 systweak/net/deploy.sh upgrade"
+				fi
+				net_pause
+				continue
+				;;
 			*[!0-9]*) net_warn "无效选择: $choice"; net_pause; continue ;;
 		esac
 		if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#_NET_ALL[@]}" ]; then

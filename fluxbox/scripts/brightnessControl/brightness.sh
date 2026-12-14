@@ -364,7 +364,7 @@ resolve_route() {
       if ! ddc_bus_for "$name"; then
         die "$name 没能对上可读 VCP 10 的 ddcutil 总线。依次排查：
   1) ddcutil detect --brief   看有没有这块屏和 I2C bus
-  2) id -nG                  不在 i2c 组就执行 sudo usermod -aG i2c \$USER 并重新登录
+  2) ls -l /dev/i2c-* 看组名，id -nG 里没有就 sudo usermod -aG 那个组 \$USER 并重新登录
   3) 已知总线号可在 $CONF_FILE 写 ddcbus.$name=<数字>，或设 BRIGHTNESS_DDC_BUS=<数字>"
       fi
       bus="$DDC_BUS"
