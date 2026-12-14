@@ -22,8 +22,10 @@ WALLPAPER=/usr/share/go-undercover/backgrounds/Windows-10.jpg
 # 三个变量都空时才看进程：sudo 旧逻辑没把变量传进来，或发行版根本不设。
 desktop_is_xfce() {
 	desk="${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}:${DESKTOP_SESSION:-}"
+	# 有的发行版写成 XFCE，有的写成 Xfce。先折成小写再认。
+	desk=$(printf '%s' "$desk" | tr '[:upper:]' '[:lower:]')
 	case "$desk" in
-		*XFCE*|*xfce*) return 0 ;;
+		*xfce*) return 0 ;;
 	esac
 	case "$desk" in
 		:::) ;;

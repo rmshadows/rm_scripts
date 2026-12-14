@@ -28,9 +28,10 @@ desktop_string() {
 desktop_is_xfce() {
 	local desk uid
 	desk="$(desktop_string)"
-	# 新版通常是 XFCE；旧版可能只有 DESKTOP_SESSION=xfce，或写成 ubuntu:XFCE / X-XFCE。
+	# 新版通常是 XFCE；旧版可能只有 DESKTOP_SESSION=xfce，或写成 ubuntu:XFCE / Xfce / X-XFCE。
+	desk="$(printf '%s' "$desk" | tr '[:upper:]' '[:lower:]')"
 	case "$desk" in
-		*XFCE*|*xfce*) return 0 ;;
+		*xfce*) return 0 ;;
 	esac
 	# 三个变量都空才根据进程猜。已经写明是别的桌面时不再猜。
 	case "$desk" in

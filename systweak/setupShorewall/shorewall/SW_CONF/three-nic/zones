@@ -1,0 +1,7 @@
+# 三张网卡三个区。本机是 fw，不在网卡之间转发。
+#ZONE	TYPE		OPTIONS		IN			OUT
+# 					OPTIONS			OPTIONS
+fw	firewall
+net	ip
+lan1	ip
+lan2	ip

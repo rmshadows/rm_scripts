@@ -1,0 +1,8 @@
+# 本机可以主动访问三个区。三个区之间默认丢弃，流量不从这台机器串过去。
+# 选哪张网卡出去不由这里决定，见 policy-route.sh。
+#SOURCE	DEST	POLICY		LOGLEVEL
+$FW	all	ACCEPT
+lan1	all	DROP
+lan2	all	DROP
+net	all	DROP		info
+all	all	DROP		info

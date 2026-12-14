@@ -1,0 +1,21 @@
+# 防火墙规则。这里只挡穿透和从互联网打进来的包，不负责选路。
+?SECTION ALL
+?SECTION ESTABLISHED
+?SECTION RELATED
+?SECTION INVALID
+?SECTION UNTRACKED
+?SECTION NEW
+Invalid(DROP)	net		$FW		tcp
+Invalid(DROP)	lan1		$FW		tcp
+Invalid(DROP)	lan2		$FW		tcp
+
+?COMMENT 三个区之间不转发
+DROP	lan1	lan2
+DROP	lan2	lan1
+DROP	lan1	net
+DROP	lan2	net
+DROP	net	lan1
+DROP	net	lan2
+
+?COMMENT 互联网不能 ping 本机
+Ping(DROP)	net		$FW

@@ -1,0 +1,10 @@
+# 先改成目标机网卡名，并和 ifaces.conf 保持一致。
+# 名字没改之前不要把这份文件拷去当正式 /etc/shorewall/interfaces。
+# 互联网那张卡不写死名字：没被 lan1/lan2 点名的接口进 net，热插拔也能进来。
+# 内网卡不要开 routefilter，否则按设备绑定的回程会被丢掉。
+?FORMAT 2
+#ZONE	INTERFACE	OPTIONS
+-	lo		ignore
+lan1	REPLACE_LAN1	dhcp,optional,nosmurfs,arp_filter,arp_ignore
+lan2	REPLACE_LAN2	dhcp,optional,nosmurfs,arp_filter,arp_ignore
+net	all		dhcp,optional,nosmurfs,physical=+
