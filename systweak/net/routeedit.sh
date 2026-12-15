@@ -8,14 +8,16 @@
 # 持久设置写入配置文件，并在开机、网卡热插拔时再读这个文件套用。
 # 配置文件可以直接打开修改。脚本认 default / to / pin / prefer usb-phone，以 # 开头的行会忽略。
 #
-#   routeedit                         有图形就开窗口，没有就进终端菜单
-#   routeedit --tui                   强制终端菜单
-#   routeedit --plan 配置文件         只打印将要执行的命令
-#   sudo routeedit --apply 配置文件   临时改路由，不写开机套用
-#   sudo routeedit --persist 配置文件 安装热插拔/开机套用，并立刻按文件生效
-#   sudo routeedit --undo             去掉本工具加的策略路由，并恢复改过的优先级
-#   routeedit --install               装到 ~/.local/bin
+#   sudo routeedit                    打开窗口或终端菜单（要管理员）
+#   sudo routeedit --tui              强制终端菜单
+#   routeedit --plan 配置文件         只打印将要执行的命令（可不用 sudo）
+#   sudo routeedit --apply 配置文件   临时改路由
+#   sudo routeedit --persist 配置文件 持久设置
+#   sudo routeedit --undo             撤销
+#   routeedit --install               装到 ~/.local/bin（用桌面用户）
 #
+# 请用：sudo routeedit
+# 普通权限不能打开窗口。用 sudo 时配置仍写回原用户目录。
 # 策略路由只用优先级 18100–18179、路由表 201–240。不改防火墙，也不动其它优先级。
 set -euo pipefail
 
@@ -30,19 +32,68 @@ die() {
 	exit 1
 }
 
+have() { command -v "$1" >/dev/null 2>&1; }
+
 state_home() {
 	local home=""
 	if [[ -n "${ROUTEEDIT_HOME:-}" ]]; then
 		home=$ROUTEEDIT_HOME
 	elif [[ -n "${PKEXEC_UID:-}" ]]; then
 		home=$(getent passwd "$PKEXEC_UID" | cut -d: -f6)
-	elif [[ -n "${SUDO_USER:-}" ]]; then
+	elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
 		home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 	else
 		home=$HOME
 	fi
 	[[ -n "$home" && "$home" != / ]] || die "找不到用来保存路由选择的用户目录"
 	printf '%s\n' "$home"
+}
+
+# sudo routeedit 时，HOME/配置回到原用户，并接上他的桌面会话。
+if [[ "$(id -u)" -eq 0 ]]; then
+	ROUTEEDIT_HOME="$(state_home)"
+	export ROUTEEDIT_HOME
+	if [[ -n "$ROUTEEDIT_HOME" && "$ROUTEEDIT_HOME" != / && -d "$ROUTEEDIT_HOME" ]]; then
+		export HOME="$ROUTEEDIT_HOME"
+		if [[ -z "${XAUTHORITY:-}" && -f "$ROUTEEDIT_HOME/.Xauthority" ]]; then
+			export XAUTHORITY="$ROUTEEDIT_HOME/.Xauthority"
+		fi
+		_uid=""
+		if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+			_uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+		elif [[ -n "${PKEXEC_UID:-}" ]]; then
+			_uid="$PKEXEC_UID"
+		fi
+		if [[ -n "${_uid:-}" ]]; then
+			if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/${_uid}/bus" ]]; then
+				export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"
+			fi
+			if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/${_uid}" ]]; then
+				export XDG_RUNTIME_DIR="/run/user/${_uid}"
+			fi
+		fi
+	fi
+fi
+
+# 打开窗口/改路由必须是管理员。没有 root 就自动 sudo 再起一次。
+# 已是 root，或 sudo 免密/缓存期内 → 自动提权；否则直接要求 sudo routeedit，不弹密码框。
+ensure_root() {
+	[[ "$(id -u)" -eq 0 ]] && return 0
+	[[ "${ROUTEEDIT_REEXEC:-}" == 1 ]] && die "需要管理员权限。请执行：sudo routeedit $*"
+	local home
+	home="$(state_home)"
+	export ROUTEEDIT_REEXEC=1
+	export ROUTEEDIT_HOME="$home"
+	if have sudo && sudo -n true 2>/dev/null; then
+		exec sudo -n -E \
+			env ROUTEEDIT_HOME="$home" ROUTEEDIT_REEXEC=1 \
+			DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+			XAUTHORITY="${XAUTHORITY:-}" \
+			DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+			XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+			"$SELF" "$@"
+	fi
+	die "需要管理员权限。请执行：sudo routeedit $*"
 }
 
 saved_path() {
@@ -310,7 +361,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import zlib
 
 SELF = sys.argv[1]
 ARGS = sys.argv[2:]
@@ -333,8 +383,13 @@ def sh_quote(text):
     return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
-def table_of(name):
-    return TABLE_LO + (zlib.crc32(name.encode()) % (TABLE_HI - TABLE_LO + 1))
+def physical_nic(name):
+    # Docker 的 veth、网桥、lo 等都在 virtual/net 下。手机 USB / 普通有线不在这里。
+    try:
+        target = os.path.realpath(os.path.join("/sys/class/net", name))
+    except OSError:
+        return False
+    return "/devices/virtual/net/" not in target
 
 
 def parse_net(text):
@@ -456,6 +511,8 @@ def dump_live():
         name, _, kind = line.partition(":")
         if kind not in ("ethernet", "wifi") or not name:
             continue
+        if not physical_nic(name):
+            continue
         show = subprocess.run(
             ["nmcli", "-g", "IP4.GATEWAY,IP4.ADDRESS,GENERAL.CON-UUID", "device", "show", name],
             text=True, capture_output=True, check=False,
@@ -533,14 +590,12 @@ def need_dev(devices, name):
 def build(devices, default, nets, pins, prefer_phone=False, metric_primary=100, metric_other=900):
     comments = []
     actions = ["clear-rules"]
-    used_tables = {}
-    for dev in devices:
-        used_tables.setdefault(dev["name"], table_of(dev["name"]))
-    seen = {}
-    for name, table in used_tables.items():
-        if table in seen:
-            die("网卡 " + name + " 和 " + seen[table] + " 分到了同一张路由表，请改其中一块的名字后再试。")
-        seen[table] = name
+    # 只给配置里真正用到的网卡分表。不要按名字哈希，也不要把 Docker veth 算进来。
+    names = sorted({nic for _dest, nic in (nets + pins)})
+    limit = TABLE_HI - TABLE_LO + 1
+    if len(names) > limit:
+        die("用到的网卡超过 " + str(limit) + " 块，路由表不够分。")
+    used_tables = {name: TABLE_LO + i for i, name in enumerate(names)}
 
     chosen = None
     if default:
@@ -804,16 +859,115 @@ def write_config(path, default, nets, pins, prefer_phone=False, metric_primary=1
     os.replace(tmp, path)
 
 
+def shutil_which(name):
+    import shutil
+    return shutil.which(name)
+
+
+def make_askpass():
+    # 给 sudo -A 用的图形密码框。麒麟上 pkexec 常失败，这条路更稳。
+    import shutil
+    zenity = shutil.which("zenity")
+    kdialog = shutil.which("kdialog")
+    if zenity:
+        body = (
+            "#!/bin/sh\n"
+            "exec %s --password --title=%s --text=%s\n"
+            % (
+                sh_quote(zenity),
+                sh_quote("路由设置"),
+                sh_quote("改路由需要管理员密码"),
+            )
+        )
+    elif kdialog:
+        body = (
+            "#!/bin/sh\n"
+            "exec %s --title %s --password %s\n"
+            % (
+                sh_quote(kdialog),
+                sh_quote("路由设置"),
+                sh_quote("改路由需要管理员密码"),
+            )
+        )
+    else:
+        return None
+    fd, path = tempfile.mkstemp(prefix="routeedit-askpass-", suffix=".sh")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(path, 0o700)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None
+    return path
+
+
 def run_root(*args):
     if os.environ.get("ROUTEEDIT_FACTS"):
         die("测试模式不能改路由")
     home = os.environ.get("ROUTEEDIT_HOME") or os.path.expanduser("~")
-    cmd = ["pkexec", "/usr/bin/env", "ROUTEEDIT_HOME=" + home, SELF, *args]
-    proc = subprocess.run(cmd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        text = (proc.stderr or proc.stdout or "没有改成").strip()
-        die(text)
-    return (proc.stdout or "").strip()
+    env = os.environ.copy()
+    env["ROUTEEDIT_HOME"] = home
+    root_cmd = [SELF, *args]
+    if os.geteuid() == 0:
+        proc = subprocess.run(root_cmd, text=True, capture_output=True, env=env)
+        if proc.returncode != 0:
+            die((proc.stderr or proc.stdout or "没有改成").strip())
+        return (proc.stdout or "").strip()
+
+    if not shutil_which("sudo"):
+        die("没有 sudo，不能改路由。")
+
+    # 1) 已经免密：直接改，不弹窗
+    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+        proc = subprocess.run(
+            ["sudo", "-n", "env", "ROUTEEDIT_HOME=" + home, SELF, *args],
+            text=True, capture_output=True,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+        die((proc.stderr or proc.stdout or "没有改成").strip())
+
+    # 2) 图形密码框：sudo -A（窗口里点按钮时用这个）
+    askpass = make_askpass()
+    texts = []
+    if askpass:
+        try:
+            ask_env = env.copy()
+            ask_env["SUDO_ASKPASS"] = askpass
+            proc = subprocess.run(
+                ["sudo", "-A", "env", "ROUTEEDIT_HOME=" + home, SELF, *args],
+                text=True, capture_output=True, env=ask_env,
+            )
+            if proc.returncode == 0:
+                return (proc.stdout or "").strip()
+            texts.append((proc.stderr or proc.stdout or "").strip())
+        finally:
+            try:
+                os.unlink(askpass)
+            except OSError:
+                pass
+
+    # 3) 再试 pkexec（有的桌面能用，麒麟上经常不行）
+    if shutil_which("pkexec"):
+        proc = subprocess.run(
+            ["pkexec", "/usr/bin/env", "ROUTEEDIT_HOME=" + home, SELF, *args],
+            text=True, capture_output=True,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+        texts.append((proc.stderr or proc.stdout or "").strip())
+
+    detail = "\n".join(t for t in texts if t)
+    die(
+        "没能取得管理员权限，路由没有改。\n"
+        "请在终端执行（会要一次密码）：\n"
+        "  sudo routeedit " + " ".join(args) + "\n"
+        + (("\n" + detail) if detail else "")
+    )
 
 
 def run_apply(path):
@@ -869,7 +1023,7 @@ def gui():
             header = Gtk.HeaderBar()
             header.set_show_close_button(True)
             header.set_title("路由")
-            header.set_subtitle("网段走哪块网卡，默认走哪块")
+            header.set_subtitle("请用 sudo routeedit 打开。改完马上生效")
             self.set_titlebar(header)
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             root.set_margin_top(8)
@@ -1145,21 +1299,23 @@ def gui():
 
         def confirm(self, text):
             dialog = Gtk.MessageDialog(
-                parent=self, flags=Gtk.DialogFlags.MODAL,
+                parent=self,
+                modal=True,
                 message_type=Gtk.MessageType.QUESTION,
-                buttons=Gtk.ButtonsType.OK_CANCEL, text=text,
+                buttons=Gtk.ButtonsType.OK_CANCEL,
+                text=text,
             )
             response = dialog.run()
             dialog.destroy()
             return response == Gtk.ResponseType.OK
 
         def on_once(self, *_args):
-            if not self.confirm("只改这一次。重启后策略路由消失。已经持久的配置文件不会被改掉；下次开机或热插拔会回到那个文件。"):
+            if not self.confirm("只改这一次。重启后策略路由消失。已经持久的配置文件不会被改掉。"):
                 return
             self.apply_form(save=False)
 
         def on_persist(self, *_args):
-            if not self.confirm("写入配置文件，现在就套用，并在重启和网卡热插拔时再读这个文件。没插上的网卡会等它出现。"):
+            if not self.confirm("写入配置文件，现在就套用，并在重启和网卡热插拔时再读这个文件。"):
                 return
             self.apply_form(save=True, persist=True)
 
@@ -1394,11 +1550,12 @@ def gui():
 
 def main():
     if not ARGS or ARGS[0] in ("-h", "--help"):
-        print("用法：routeedit            打开窗口")
-        print("      routeedit --plan 文件    只预览")
+        print("用法：sudo routeedit              打开窗口（要管理员）")
+        print("      routeedit --plan 文件       只预览")
         print("      sudo routeedit --apply 文件     临时")
-        print("      sudo routeedit --persist 文件   重启和热插拔都读这个文件")
+        print("      sudo routeedit --persist 文件   持久")
         print("      sudo routeedit --undo")
+        print("请用：sudo routeedit")
         print("窗口大小记在 ~/.config/systweak/routeedit.geom ，删掉这个文件就恢复默认大小。")
         return
     cmd = ARGS[0]
@@ -1426,7 +1583,7 @@ PY
 
 choose_tui() {
 	local choice file conf text
-	conf="${HOME}/.config/systweak/routeedit.tsv"
+	conf="$(saved_path)"
 	while true; do
 		if command -v whiptail >/dev/null 2>&1; then
 			choice=$(whiptail --title "routeedit" --menu "配置：$conf
@@ -1514,15 +1671,19 @@ choose_tui() {
 
 case "${1:-}" in
 	--apply)
+		ensure_root "$@"
 		cmd_apply "${2:-}"
 		;;
 	--persist)
+		ensure_root "$@"
 		cmd_persist "${2:-}"
 		;;
 	--undo)
+		ensure_root "$@"
 		cmd_undo
 		;;
 	--reset)
+		ensure_root "$@"
 		cmd_reset
 		;;
 	--install)
@@ -1532,15 +1693,25 @@ case "${1:-}" in
 		cmd_uninstall
 		;;
 	--install-hook)
+		ensure_root "$@"
 		cmd_install_hook
 		;;
 	--remove-hook)
+		ensure_root "$@"
 		cmd_remove_hook
 		;;
 	--tui|tui)
+		ensure_root "$@"
 		choose_tui
 		;;
+	-h|--help|help)
+		py --help
+		;;
+	--plan|--dump|--actions)
+		py "$@"
+		;;
 	"")
+		ensure_root
 		if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
 			py --gui
 		else
@@ -1548,6 +1719,7 @@ case "${1:-}" in
 		fi
 		;;
 	*)
+		ensure_root "$@"
 		py "$@"
 		;;
 esac

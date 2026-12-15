@@ -6,13 +6,13 @@
 ## 安装
 
 ```bash
-sudo ./deploy.sh install
+sudo ./deploy.sh
 ```
 
-一条命令：装到当前用户的 `~/.local/bin`，并写好限速免密。装完后限速默认不再弹管理员密码。
-
-升级同样：`sudo ./deploy.sh upgrade`  
+默认就是安装；已装过的文件会自动更新。也可用 `install` / `upgrade`（效果相同）。  
 卸掉：`sudo ./deploy.sh uninstall`
+
+装到当前用户的 `~/.local/bin`，并写好限速免密。
 
 依赖：`network-manager`（`nmcli`）。限速还要 `iproute2`（`tc` / `ip`）。
 
@@ -72,12 +72,15 @@ netswitch --undo
 
 > 和 `--primary` 不同：`--only` 是**关掉其它网卡**；`--primary` 是其它仍可连着，只改默认路由优先级。
 
-### 4. 设主网卡（其它不断开）
+### 4. 设置优先级（其它不断开）
+
+每块网卡各自一个数字，**越小越优先**。`--primary` 只改这一块，不会把其它网卡批量改成 900。
 
 ```bash
-netswitch --status
-netswitch --primary eth0
-netswitch --primary wlan0 100 900   # 主优先级 100，其它 900（越小越优先）
+netswitch --status                  # 每块都显示当前优先级
+sudo netswitch --primary eth0       # 默认写成 100（或配置文件里记过的值）
+sudo netswitch --primary eth0 50    # 只把 eth0 设成 50，其它不动
+sudo netswitch --primary wlan0 200
 ```
 
 ---
@@ -116,8 +119,9 @@ NETSWITCH_WIFI_PASSWORD='密码' netswitch --wifi-connect wlan0 'SSID'
 | `eth-cfg` / `wifi-cfg` | 命令行改 IP / DNS / 配置文件 |
 
 ```bash
+sudo netswitch
+sudo routeedit
 netaid --check
-routeedit --tui
 netcli
 ```
 

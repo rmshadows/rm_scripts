@@ -377,6 +377,8 @@ cmd_status() {
 	local line dev kind state uuid dns
 	while IFS=: read -r dev kind state; do
 		[[ "$kind" == "ethernet" || "$kind" == "wifi" ]] || continue
+		target="$(readlink -f "/sys/class/net/$dev" 2>/dev/null || true)"
+		[[ "$target" != *"/devices/virtual/net/"* ]] || continue
 		uuid="$(active_uuid "$dev" 2>/dev/null || true)"
 		[[ -n "$uuid" ]] || continue
 		dns="$(nmcli -g IP4.DNS dev show "$dev" 2>/dev/null | paste -sd' ' -)"
@@ -476,6 +478,8 @@ pick_active_dev() {
 	local line dev kind state uuid dns label
 	while IFS=: read -r dev kind state; do
 		[[ "$kind" == "ethernet" || "$kind" == "wifi" ]] || continue
+		target="$(readlink -f "/sys/class/net/$dev" 2>/dev/null || true)"
+		[[ "$target" != *"/devices/virtual/net/"* ]] || continue
 		uuid="$(active_uuid "$dev" 2>/dev/null || true)"
 		[[ -n "$uuid" ]] || continue
 		dns="$(nmcli -g IP4.DNS dev show "$dev" 2>/dev/null | paste -sd' ' -)"
@@ -635,6 +639,12 @@ def devices():
             continue
         dev, kind, state = parts[0], parts[1], parts[2]
         if kind not in ("ethernet", "wifi") or not dev or dev == "lo":
+            continue
+        try:
+            target = os.path.realpath(os.path.join("/sys/class/net", dev))
+        except OSError:
+            continue
+        if "/devices/virtual/net/" in target:
             continue
         _c, uuid, _e = run(["nmcli", "-g", "GENERAL.CON-UUID", "dev", "show", dev])
         uuid = uuid.strip()

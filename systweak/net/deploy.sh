@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # 安装 / 更新 / 卸掉 netswitch、routeedit、netaid、hostdns 和命令行网卡工具。
-# 用法：sudo ./deploy.sh install
-# 用 sudo 装一次即可：命令装到桌面用户的 ~/.local/bin，并写入免密规则，限速不再弹密码。
+#
+# 用法：
+#   sudo ./deploy.sh              默认安装；已装过的文件自动更新
+#   sudo ./deploy.sh install      同上
+#   sudo ./deploy.sh upgrade      同上
+#   sudo ./deploy.sh uninstall    卸掉命令和免密规则
+#
+# 用 sudo 装一次即可：命令装到桌面用户的 ~/.local/bin，并写入限速免密规则。
 set -euo pipefail
 
 HERE=$(dirname "$(readlink -f "$0")")
@@ -15,7 +21,7 @@ die() {
 require_sudo_install() {
 	[[ "$(id -u)" -eq 0 ]] || die "请用管理员安装：sudo $0 ${1:-install}"
 	[[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]] \
-		|| die "请用桌面用户执行：sudo -u 你的用户 $0 ${1:-install}，或直接：sudo $0 ${1:-install}"
+		|| die "请用桌面用户执行：sudo $0 ${1:-install}"
 }
 
 target_user() {
@@ -145,8 +151,13 @@ do_install() {
 	install_one "$HERE/hostdns.sh" "$bin/hostdns"
 	install_cli
 	install_sudoers
-	echo "窗口：netswitch    routeedit    netaid    hostdns"
-	echo "命令行：netcli    eth-cfg    eth-ctrl    wifi-cfg    wifi-ctrl"
+	echo
+	echo "已装好。日常这样用："
+	echo "  sudo netswitch"
+	echo "  sudo routeedit"
+	echo "  netaid"
+	echo "  hostdns"
+	echo "  netcli"
 }
 
 do_uninstall() {
@@ -169,17 +180,23 @@ do_uninstall() {
 	echo "配置文件还在 ~/.config/systweak/ ，这次没有删，也没有改当前路由。"
 }
 
-case "${1:-}" in
+case "${1:-install}" in
 	install|upgrade)
 		do_install
 		;;
 	uninstall)
 		do_uninstall
 		;;
+	-h|--help|help)
+		echo "用法：sudo $0              安装；已有则更新"
+		echo "      sudo $0 install      同上"
+		echo "      sudo $0 upgrade      同上"
+		echo "      sudo $0 uninstall    卸掉命令和免密规则"
+		;;
 	*)
-		echo "用法：sudo $0 install     安装命令 + 限速免密（推荐）"
-		echo "      sudo $0 upgrade     同上，覆盖已安装文件"
-		echo "      sudo $0 uninstall   卸掉命令和免密规则"
+		echo "未知参数：$1"
+		echo "用法：sudo $0              安装；已有则更新"
+		echo "      sudo $0 uninstall    卸掉"
 		exit 1
 		;;
 esac

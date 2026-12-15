@@ -7,38 +7,81 @@
 #
 # 自带窗口只动有线和无线。有线开关是自动连接。
 # 无线有两个开关：硬件是机身物理开关（内核只许看），软件是系统 Wi-Fi。
-# 主网卡：把它的路由优先级写成主优先级，其它有线/无线写成另一个数字（数字越小越优先）。
-# 默认是 100 和 900。窗口和命令可以改这两个数。和 routeedit 写的是同一个字段。
-# 其它网卡保持连接。网段不同时，各自网段仍走各自的网卡；网段相同时，流量偏向主网卡。
+# 优先级：每块网卡各自一个数字（越小越优先）。窗口里直接显示，可单独填写。
+# 「设为主网卡」只改这一块的优先级，不会把其它网卡批量改成 900。
+# 其它网卡保持连接。网段不同时各自走各自；网段相同时，数字更小的优先。
 # VPN、隧道、回环不动。主网卡断开后，下一块有线/无线会顶上。
 #
 # 用法：
-#   netswitch                         有图形就开窗口，没有就进终端菜单
-#   netswitch --tui                   强制终端菜单
+#   sudo netswitch                    打开窗口或终端菜单（要管理员）
+#   sudo netswitch --tui              强制终端菜单
 #   netswitch --ui gnome              只打开 GNOME 网络设置
-#   netswitch --status                看主路由、每块网卡
+#   netswitch --status                看主路由、每块网卡（不用 sudo）
 #   netswitch --dump                  打印网卡表
-#   netswitch --switch 网卡 on|off    开或关一块网卡
-#   netswitch --primary 网卡 [主优先级] [其它优先级]
-#   netswitch --wifi-list 网卡        列出扫到的无线网络
-#   netswitch --wifi-rescan 网卡      重新扫描再列出
+#   sudo netswitch --switch 网卡 on|off
+#   sudo netswitch --primary 网卡 [优先级]
+#   netswitch --wifi-list 网卡
+#   netswitch --wifi-rescan 网卡
 #   netswitch --wifi-connect 网卡 SSID [--hidden]
 #                                     连接。密码放环境变量 NETSWITCH_WIFI_PASSWORD
-#   netswitch --undo                  撤销最近一次开关或设主网卡
-#   netswitch --limit 网卡 [速率 [下行]]  限速；只写网卡名则查看。off 取消
-#   netswitch --install               装到 ~/.local/bin/netswitch，终端可直接运行
-#   netswitch --uninstall             卸掉这条命令
+#   sudo netswitch --undo
+#   sudo netswitch --limit 网卡 [速率 [下行]]  限速；off 取消
+#   netswitch --install               装到 ~/.local/bin/netswitch
+#   netswitch --uninstall
 #   netswitch --help
 #
+# 打开窗口请用：sudo netswitch
+# 用 sudo 时配置仍写回原用户目录（~/.config/systweak/）。
 # 依赖：network-manager。自带窗口优先 python3-gi（GTK3），没有则用 zenity。
-# 限速用 tc（iproute2），窗口和命令都能用。默认 mbps=MB/s 真网速；mbit/mb=运营商带宽。
+# 限速用 tc（iproute2）。默认 mbps=MB/s 真网速；mbit/mb=运营商带宽。
 # 一个文件拷走即可跑。
 set -uo pipefail
 
 NAME="netswitch"
+SELF=$(readlink -f "$0")
+
+die() { echo "$*" >&2; exit 1; }
+
+owner_home() {
+	if [[ -n "${NETSWITCH_HOME:-}" ]]; then
+		printf '%s' "$NETSWITCH_HOME"
+	elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+		getent passwd "$SUDO_USER" | cut -d: -f6
+	elif [[ -n "${PKEXEC_UID:-}" ]]; then
+		getent passwd "$PKEXEC_UID" | cut -d: -f6
+	else
+		printf '%s' "$HOME"
+	fi
+}
+
+# sudo netswitch 时，HOME/配置回到原用户，并接上他的桌面会话。
+if [[ "$(id -u)" -eq 0 ]]; then
+	NETSWITCH_HOME="$(owner_home)"
+	export NETSWITCH_HOME
+	if [[ -n "$NETSWITCH_HOME" && "$NETSWITCH_HOME" != / && -d "$NETSWITCH_HOME" ]]; then
+		export HOME="$NETSWITCH_HOME"
+		if [[ -z "${XAUTHORITY:-}" && -f "$NETSWITCH_HOME/.Xauthority" ]]; then
+			export XAUTHORITY="$NETSWITCH_HOME/.Xauthority"
+		fi
+		_uid=""
+		if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+			_uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+		elif [[ -n "${PKEXEC_UID:-}" ]]; then
+			_uid="$PKEXEC_UID"
+		fi
+		if [[ -n "${_uid:-}" ]]; then
+			if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/${_uid}/bus" ]]; then
+				export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"
+			fi
+			if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/${_uid}" ]]; then
+				export XDG_RUNTIME_DIR="/run/user/${_uid}"
+			fi
+		fi
+	fi
+fi
+
 BACKUP_DIR="${SYSTWEAK_BACKUP:-$HOME/.systweak-backup}/${NAME}"
 LAST="$BACKUP_DIR/last.tsv"
-SELF=$(readlink -f "$0")
 LIMIT_DIR_SHARED="/run/systweak-net-limit"
 LIMIT_DIR_USER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systweak-net-limit"
 LIMIT_DIR="$LIMIT_DIR_SHARED"
@@ -47,9 +90,35 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/$(id -u)/bus" ]]; then
 	export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 fi
 
-die() { echo "$*" >&2; exit 1; }
+# 打开窗口/菜单必须是管理员。没有 root 就自动 sudo 再起一次。
+# 已是 root，或 sudo 免密/缓存期内 → 自动提权；否则直接要求 sudo netswitch，不弹密码框。
+ensure_root() {
+	[[ "$(id -u)" -eq 0 ]] && return 0
+	[[ "${NETSWITCH_REEXEC:-}" == 1 ]] && die "需要管理员权限。请执行：sudo netswitch $*"
+	local home
+	home="$(owner_home)"
+	export NETSWITCH_REEXEC=1
+	export NETSWITCH_HOME="$home"
+	if have sudo && sudo -n true 2>/dev/null; then
+		exec sudo -n -E \
+			env NETSWITCH_HOME="$home" NETSWITCH_REEXEC=1 \
+			DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+			XAUTHORITY="${XAUTHORITY:-}" \
+			DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+			XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+			"$SELF" "$@"
+	fi
+	die "需要管理员权限。请执行：sudo netswitch $*"
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Docker veth、网桥等在 virtual/net 下，不当成可开关的有线/无线。
+is_physical_nic() {
+	local name=$1 target
+	target=$(readlink -f "/sys/class/net/$name" 2>/dev/null) || return 1
+	[[ "$target" != *"/devices/virtual/net/"* ]]
+}
 
 have_gnome() { have gnome-control-center; }
 
@@ -123,42 +192,29 @@ usage() {
 	cat <<EOF
 用法：netswitch [选项]
 
-  netswitch                         打开自带窗口
+  sudo netswitch                    打开窗口（要管理员）
+  sudo netswitch --tui              终端菜单
   netswitch --ui gnome              只打开 GNOME 网络设置
   netswitch --status                看主路由、每块网卡
   netswitch --dump                  打印网卡表
-  netswitch --switch 网卡 on|off    打开或关掉一块网卡
-  netswitch --switch all off        一键断网（全部有线断开 + 关无线）
-  netswitch --switch all on         一键恢复全部网卡
-  netswitch --only 网卡             一键只用这块网卡（其它都关）
-  netswitch --primary 网卡 [主优先级] [其它优先级]
-                                    把这块网卡设为上网用的主网卡。数字越小越优先
-  netswitch --wifi-list 网卡        列出扫到的无线网络
-  netswitch --wifi-rescan 网卡      重新扫描再列出
+  sudo netswitch --switch 网卡 on|off
+  sudo netswitch --switch all off   一键断网
+  sudo netswitch --switch all on    一键恢复
+  sudo netswitch --only 网卡
+  sudo netswitch --primary 网卡 [优先级]
+  netswitch --wifi-list 网卡
+  netswitch --wifi-rescan 网卡
   netswitch --wifi-connect 网卡 SSID [--hidden]
-                                    连接。密码用环境变量 NETSWITCH_WIFI_PASSWORD
-  netswitch --undo                  撤销最近一次开关 / 一键断网 / --only / 设主网卡
-  netswitch --limit 网卡            查看这块网卡的限速
-  netswitch --limit 网卡 1mbps      上下行都限 1 MB/s（真网速，如下载速度）
-  netswitch --limit 网卡 1mbps 2mbps  上行 1MB/s，下行 2MB/s
-  netswitch --limit 网卡 8mbit      8 Mbit/s（运营商带宽口径）
-  netswitch --limit 网卡 off        取消限速
-  netswitch --limit all 1mbps       全部有线/无线一起限速
-  netswitch --limit all off         全部解除限速
-  netswitch --install               装到 ~/.local/bin，之后终端执行 netswitch
-  netswitch --uninstall             卸掉这条命令
+  sudo netswitch --undo
+  sudo netswitch --limit 网卡 [速率 [下行] | off]
+  netswitch --install               装到 ~/.local/bin
+  netswitch --uninstall
   netswitch --help
 
-直接打开自带窗口。GNOME 网络设置从窗口标题栏的按钮打开。
-没装时会先询问，同意后才安装 gnome-control-center。安装失败会显示原因。
-有线开关管自动连接。无线开关与系统 Wi-Fi 相同，关掉就是关闭无线。
-主网卡只决定默认路由（上网走哪块）。其它网卡保持连接。
-限速在窗口每块网卡的 Limit 按钮，也可用 --limit。重启后失效。
-单位：mbps/kbps = 字节每秒（真网速）；mbit/kbit 或 mb/kb = 比特每秒（带宽）。
-窗口默认单位是 MB/s。1 MB/s ≈ 8 Mbit/s。
-再次打开会读当前限速（本工具状态或内核 tc，GUI/CLI 互通）。
-限速免密：sudo ./deploy.sh install（装命令时一并写好）。
-窗口大小记在 ~/.config/systweak/netswitch.geom ，删掉这个文件就恢复默认大小。
+请用：sudo netswitch
+用 sudo 时配置仍写回原用户的 ~/.config/systweak/。
+直接敲 netswitch 也会自动再 sudo 一次。
+窗口大小：~/.config/systweak/netswitch.geom
 撤销记录：${LAST}
 EOF
 }
@@ -221,6 +277,32 @@ default_route() {
 	' | sort -n | awk 'NR == 1 { print; exit }'
 }
 
+# 每块网卡当前默认路由的 metric（可能多块都有）。输出「dev<TAB>metric」。
+live_default_metrics() {
+	have ip || return 0
+	LC_ALL=C ip -4 route show default 2>/dev/null | awk '
+		{
+			dev = ""; met = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dev" && i < NF) dev = $(i + 1)
+				if ($i == "metric" && i < NF) met = $(i + 1)
+			}
+			if (dev == "") next
+			if (met == "") met = 0
+			print dev "\t" met
+		}
+	'
+}
+
+# 连接配置里的 ipv4.route-metric；空 / -- / -1 表示自动。
+conn_route_metric() {
+	local uuid=$1 val
+	[[ -n "$uuid" && "$uuid" != - ]] || return 0
+	val=$(LC_ALL=C nmcli -g ipv4.route-metric connection show "$uuid" 2>/dev/null || true)
+	[[ "$val" == "--" || "$val" == "-1" ]] && val=
+	printf '%s' "$val"
+}
+
 dev_field() {
 	local dev=$1 field=$2 val
 	val=$(LC_ALL=C nmcli -g "$field" device show "$dev" 2>/dev/null || true)
@@ -241,11 +323,12 @@ link_state() {
 }
 
 # 有线/无线，一行一个：device type state autoconnect name uuid gateway primary metric
+# metric 优先用当前默认路由上的数字；没有则用连接配置里的 ipv4.route-metric；再没有为 -。
 # 一次 nmcli 读完。逐块 device show 会在 NetworkManager 忙的时候把界面卡住。
 collect_tsv() {
 	local dev="" type="" state="" ac="" name="" uuid="" gw=""
-	local route met pdev primary metric key val wradio whw rowhw
-	local -A bound_uuid=() bound_name=()
+	local route met pdev primary metric key val wradio whw rowhw ldev lmet cfgm
+	local -A bound_uuid=() bound_name=() live_met=()
 	local bdev buuid brest bname
 	while IFS= read -r line; do
 		bdev=${line%%:*}
@@ -258,6 +341,10 @@ collect_tsv() {
 		bound_uuid[$bdev]=$buuid
 		bound_name[$bdev]=$bname
 	done < <(LC_ALL=C nmcli -t -f DEVICE,UUID,NAME connection show 2>/dev/null)
+	while IFS=$'\t' read -r ldev lmet; do
+		[[ -n "$ldev" ]] || continue
+		live_met[$ldev]=$lmet
+	done < <(live_default_metrics)
 	wradio=no
 	[[ "$(LC_ALL=C nmcli -g WIFI radio 2>/dev/null || true)" == enabled ]] && wradio=yes
 	whw=missing
@@ -275,6 +362,7 @@ collect_tsv() {
 			ethernet|wifi) ;;
 			*) dev=""; return 0 ;;
 		esac
+		is_physical_nic "$dev" || { dev=""; return 0; }
 		[[ -z "$ac" ]] && ac=no
 		if [[ -z "$uuid" && -n "${bound_uuid[$dev]:-}" ]]; then
 			uuid=${bound_uuid[$dev]}
@@ -287,10 +375,15 @@ collect_tsv() {
 		name=${name//$'\t'/ }
 		if [[ -n "$pdev" && "$dev" == "$pdev" ]]; then
 			primary=yes
-			metric=$met
 		else
 			primary=no
-			metric=-
+		fi
+		metric=-
+		if [[ -n "${live_met[$dev]:-}" ]]; then
+			metric=${live_met[$dev]}
+		else
+			cfgm=$(conn_route_metric "$uuid")
+			[[ -n "$cfgm" ]] && metric=$cfgm
 		fi
 		rowhw=-
 		[[ "$type" == wifi ]] && rowhw=$whw
@@ -695,22 +788,22 @@ read_route_metrics() {
 	done <"$cfg"
 }
 
-check_priority_numbers() {
-	local pri=$1 other=$2
-	[[ "$pri" =~ ^[0-9]+$ && "$other" =~ ^[0-9]+$ ]] || die "优先级要填数字"
-	[[ "$pri" -le 99999 && "$other" -le 99999 ]] || die "优先级要在 0 到 99999 之间。"
-	[[ "$pri" -lt "$other" ]] || die "主网卡的数字要小于其它网卡。数字越小越优先。"
+check_priority_number() {
+	local pri=$1
+	[[ "$pri" =~ ^[0-9]+$ ]] || die "优先级要填数字"
+	[[ "$pri" -le 99999 ]] || die "优先级要在 0 到 99999 之间。"
 }
 
+# 只改 routeedit 里的 default；metric 行若已有则更新第一个数，没有则补 metric <pri> 900（给 routeedit 用，不批量改其它网卡）。
 sync_routeedit_choice() {
-	local dev=$1 pri=$2 other=$3 cfg py
+	local dev=$1 pri=$2 cfg py
 	cfg=$(routeedit_cfg)
 	py=$(python_bin)
 	[[ -n "$py" ]] || die "没有 python3，没能写回路由配置。"
 	mkdir -p "$(dirname "$cfg")"
-	"$py" - "$cfg" "$dev" "$pri" "$other" <<'PY'
+	"$py" - "$cfg" "$dev" "$pri" <<'PY'
 import pathlib, sys
-path, dev, pri, other = sys.argv[1:]
+path, dev, pri = sys.argv[1:]
 file = pathlib.Path(path)
 file.parent.mkdir(parents=True, exist_ok=True)
 text = file.read_text(encoding="utf-8") if file.is_file() else ""
@@ -718,6 +811,7 @@ lines = text.splitlines()
 out = []
 saw_default = False
 saw_metric = False
+other = "900"
 for line in lines:
     body = line.split("#", 1)[0].strip()
     parts = body.split()
@@ -728,6 +822,8 @@ for line in lines:
         continue
     if parts[:1] == ["metric"]:
         if not saw_metric:
+            if len(parts) >= 3 and parts[2].isdigit():
+                other = parts[2]
             out.append("metric " + pri + " " + other)
             saw_metric = True
         continue
@@ -805,17 +901,17 @@ restore_routeedit_snapshot() {
 	rm -f "$BACKUP_DIR/routeedit.tsv.snap" "$BACKUP_DIR/routeedit.absent"
 }
 
+# 只改这一块网卡的路由优先级，其它网卡数字不动。数字越小越优先。
 primary_device() {
-	local dev=$1 pri=${2:-} other=${3:-} uuid u state route now err dtype cfg target phone prefer=0
+	local dev=$1 pri=${2:-} uuid u state route now err dtype cfg target phone prefer=0 t_uuid
 	require_device "$dev"
-	if [[ -z "$pri" || -z "$other" ]]; then
+	if [[ -z "$pri" ]]; then
 		read_route_metrics
-		[[ -n "$pri" ]] || pri=$ROUTE_PRI
-		[[ -n "$other" ]] || other=$ROUTE_OTHER
+		pri=$ROUTE_PRI
 	fi
-	check_priority_numbers "$pri" "$other"
+	check_priority_number "$pri"
 	state=$(dev_state "$dev")
-	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，不能设为主网卡。"
+	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，不能设优先级。"
 	uuid=$(dev_uuid "$dev")
 	[[ -n "$uuid" ]] || die "$dev 还没有连接配置。先连上一次，或在连接设置里新建。"
 	cfg=$(routeedit_cfg)
@@ -828,25 +924,16 @@ primary_device() {
 			target=$phone
 		fi
 	fi
+	t_uuid=$(dev_uuid "$target")
+	[[ -n "$t_uuid" ]] || die "$target 还没有连接配置。"
 	backup_begin primary
 	snapshot_routeedit
-	while read -r u; do
-		[[ -n "$u" ]] && backup_conn "$u"
-	done < <(list_lan_uuids)
-	while IFS=: read -r u state; do
-		case "$state" in
-			ethernet|wifi) backup_device "$u" ;;
-		esac
-	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
-	while read -r u; do
-		[[ -n "$u" ]] || continue
-		if [[ "$u" == "$(dev_uuid "$target")" ]]; then
-			modify_metrics "$u" "$pri" 0 || die "没能写下 $target 的路由优先级"
-		else
-			modify_metrics "$u" "$other" 100 || die "没能写下其它网卡的路由优先级"
-		fi
-	done < <(list_lan_uuids)
-	sync_routeedit_choice "$dev" "$pri" "$other"
+	backup_conn "$t_uuid"
+	[[ "$t_uuid" != "$uuid" ]] && backup_conn "$uuid"
+	backup_device "$target"
+	[[ "$target" != "$dev" ]] && backup_device "$dev"
+	modify_metrics "$t_uuid" "$pri" 0 || die "没能写下 $target 的路由优先级"
+	sync_routeedit_choice "$dev" "$pri"
 	LC_ALL=C nmcli device set "$dev" autoconnect yes || die "没能打开 $dev 的自动连接"
 	LC_ALL=C nmcli connection modify "$uuid" connection.autoconnect yes || true
 	state=$(dev_state "$dev")
@@ -863,34 +950,32 @@ primary_device() {
 			die "优先级已写上，但 $dev 现在没连上，还不能当主路由。"
 		fi
 	fi
-	reapply_lan
+	LC_ALL=C nmcli device reapply "$target" >/dev/null 2>&1 || true
 	route=$(default_route)
 	now=${route#*$'\t'}
 	[[ "$route" == "$now" ]] && now=
 	if [[ "$now" != "$target" ]]; then
-		echo "正在重新连接 $target，让主路由生效。" >&2
-		if ! err=$(LC_ALL=C nmcli --wait 8 connection up "$(dev_uuid "$target")" 2>&1); then
+		echo "正在重新连接 $target，让优先级生效。" >&2
+		if ! err=$(LC_ALL=C nmcli --wait 8 connection up "$t_uuid" 2>&1); then
 			echo "$err" >&2
 			die "优先级已写上，但重新连接 $target 失败。"
 		fi
-		reapply_lan
+		LC_ALL=C nmcli device reapply "$target" >/dev/null 2>&1 || true
 		route=$(default_route)
 		now=${route#*$'\t'}
 		[[ "$route" == "$now" ]] && now=
 	fi
 	if [[ "$now" != "$target" ]]; then
-		die "优先级已写上，但默认路由现在仍是 ${now:-没有}。可能有 VPN 的优先级更高。"
-	fi
-	if [[ "$target" != "$dev" ]]; then
-		echo "已记下 $dev 为主网卡，优先级 $pri，其它 $other。"
-		echo "手机 USB 共享 $target 正插着，现在上网走它。拔掉后才是 $dev。"
+		echo "已把 $target 优先级设为 $pri。当前默认路由仍是 ${now:-没有}（可能其它网卡数字更小，或有 VPN）。" >&2
+	elif [[ "$target" != "$dev" ]]; then
+		echo "已记下 $dev，并给手机 USB 共享 $target 设优先级 $pri。拔掉后才是 $dev。"
 	else
-		echo "已把 $dev 设为主网卡。优先级 $pri，其它有线/无线 $other。"
+		echo "已把 $dev 优先级设为 $pri（只改这一块，其它网卡不动）。"
 		if [[ "$prefer" -eq 1 ]]; then
-			echo "手机 USB 共享优先仍开着。手机插上时用主优先级 $pri，拔掉后才是 $dev。"
+			echo "手机 USB 共享优先仍开着。手机插上时会改走手机。"
 		fi
 	fi
-	echo "routeedit 使用同一份配置：$(routeedit_cfg)"
+	echo "routeedit 默认上网记为 $dev：$(routeedit_cfg)"
 }
 
 cmd_undo() {
@@ -948,6 +1033,7 @@ cmd_status() {
 		esac
 		[[ "$ac" == yes ]] && ac=自动连接 || ac=不自动连接
 		[[ "$name" == - ]] && name=无配置
+		[[ "$metric" == - || -z "$metric" ]] && metric=自动 || metric="优先级 $metric"
 		if [[ "$type" == 无线 ]]; then
 			case "$hw" in
 				yes) hwlabel=硬件开 ;;
@@ -956,25 +1042,23 @@ cmd_status() {
 			esac
 			if [[ "$radio" == yes ]]; then swlabel=软件开; else swlabel=软件关; fi
 			if [[ "$hw" == yes && "$radio" == yes ]]; then
-				echo "$d  $type  $hwlabel  $swlabel  $state  $name"
+				line="$d  $type  $hwlabel  $swlabel  $state  $name  $metric"
 			else
-				echo "$d  $type  $hwlabel  $swlabel"
+				line="$d  $type  $hwlabel  $swlabel  $metric"
 			fi
-			continue
-		fi
-		if [[ "$primary" == yes ]]; then
-			echo "$d  $type  $state  $ac  主路由  $name"
 		else
-			echo "$d  $type  $state  $ac  $name"
+			line="$d  $type  $state  $ac  $name  $metric"
 		fi
+		[[ "$primary" == yes ]] && line+="  主路由"
+		echo "$line"
 	done < <(collect_tsv)
 }
 
 cmd_dump() {
 	local d type state ac name uuid gw primary metric radio hw
 	while IFS=$'\t' read -r d type state ac name uuid gw primary metric radio hw; do
-		printf '%s  %s  %s  autoconnect=%s  primary=%s  %s\n' \
-			"$d" "$type" "$state" "$ac" "$primary" "$name"
+		printf '%s  %s  %s  autoconnect=%s  primary=%s  metric=%s  %s\n' \
+			"$d" "$type" "$state" "$ac" "$primary" "$metric" "$name"
 	done < <(collect_tsv)
 }
 
@@ -1544,21 +1628,22 @@ zenity_wifi() {
 }
 
 ask_primary_metrics() {
-	local dev=$1 text pri other extra
-	read_route_metrics
+	local dev=$1 text pri cur
+	cur=$(conn_route_metric "$(dev_uuid "$dev")")
+	[[ -n "$cur" ]] || { read_route_metrics; cur=$ROUTE_PRI; }
 	if [[ -n "${DISPLAY:-}" ]] && have zenity; then
-		text=$(zenity --entry --title="主网卡" \
-			--text="两个数字，空格分开。前面是 $dev 的优先级，后面是其它有线/无线。数字越小越优先。" \
-			--entry-text="$ROUTE_PRI $ROUTE_OTHER" 2>/dev/null) || return 0
-		read -r pri other extra <<<"$text"
-		if [[ -n "${extra:-}" || -z "${pri:-}" || -z "${other:-}" ]]; then
-			zenity --error --title="主网卡" --text="要填两个数字，例如 100 900" 2>/dev/null || true
+		text=$(zenity --entry --title="优先级 - $dev" \
+			--text="只改 $dev。数字越小越优先。其它网卡不动。" \
+			--entry-text="$cur" 2>/dev/null) || return 0
+		pri=$(printf '%s' "$text" | tr -d '[:space:]')
+		if [[ ! "$pri" =~ ^[0-9]+$ ]]; then
+			zenity --error --title="优先级" --text="要填一个数字，例如 100" 2>/dev/null || true
 			return 0
 		fi
-		primary_device "$dev" "$pri" "$other"
+		primary_device "$dev" "$pri"
 		return 0
 	fi
-	primary_device "$dev"
+	primary_device "$dev" "$cur"
 }
 
 zenity_loop() {
@@ -1569,24 +1654,25 @@ zenity_loop() {
 			[[ "$type" == ethernet ]] && type=有线 || type=无线
 			[[ "$primary" == yes ]] && primary=主 || primary=
 			[[ "$name" == - ]] && name=
+			[[ "$metric" == - || -z "$metric" ]] && metric=自动
 			rows+=("$([[ ${#rows[@]} -eq 0 ]] && echo TRUE || echo FALSE)" \
-				"$dev" "$type" "$(state_cn "$state")" "$primary" "$name")
+				"$dev" "$type" "$(state_cn "$state")" "$primary" "$metric" "$name")
 		done < <(collect_tsv)
 		if [[ ${#rows[@]} -eq 0 ]]; then
 			zenity --error --title="网卡" --width=420 --text="没有找到有线或无线网卡。" 2>/dev/null || true
 			return 1
 		fi
 		sel=$(zenity --list --radiolist --title="网卡" \
-			--text="选择网卡。主路由那块负责上网。" \
-			--column="" --column="网卡" --column="类型" --column="状态" --column="主" --column="配置" \
-			--width=720 --height=320 --print-column=2 \
+			--text="选择网卡。数字越小越优先；设优先级只改这一块。" \
+			--column="" --column="网卡" --column="类型" --column="状态" --column="主" --column="优先级" --column="配置" \
+			--width=780 --height=320 --print-column=2 \
 			"${rows[@]}" 2>/dev/null) || return 0
 		[[ -z "${sel:-}" ]] && return 0
 		choice=$(zenity --list --title="网卡 - $sel" --text="对 <b>$sel</b>：" \
 			--column="操作" --width=420 --height=320 \
 			"打开（允许自动连接）" \
 			"关掉（不再自动连接）" \
-			"设为主网卡" \
+			"设置优先级" \
 			"限速" \
 			"扫描并连接无线网络" \
 			"连接设置" \
@@ -1594,7 +1680,7 @@ zenity_loop() {
 		case "$choice" in
 			"打开（允许自动连接）") switch_device "$sel" on || true ;;
 			"关掉（不再自动连接）") switch_device "$sel" off || true ;;
-			"设为主网卡") ask_primary_metrics "$sel" || true ;;
+			"设置优先级") ask_primary_metrics "$sel" || true ;;
 			"限速") zenity_limit "$sel" || true ;;
 			"扫描并连接无线网络") zenity_wifi "$sel" || true ;;
 			"连接设置")
@@ -1630,7 +1716,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 SELF = os.environ["NETSWITCH_SELF"]
-GEOM = os.path.join(os.path.expanduser("~"), ".config", "systweak", "netswitch.geom")
+_HOME = os.environ.get("NETSWITCH_HOME") or os.path.expanduser("~")
+GEOM = os.path.join(_HOME, ".config", "systweak", "netswitch.geom")
 
 
 def load_window_size(default_w, default_h):
@@ -1754,12 +1841,13 @@ def status_line(dev):
     bits = [text, name]
     if dev["gateway"]:
         bits.append("网关 " + dev["gateway"])
+    metric = dev.get("metric") or ""
+    if metric and metric != "-":
+        bits.append("优先级 " + metric)
+    else:
+        bits.append("优先级 自动")
     if dev["primary"]:
-        metric = dev["metric"]
-        if metric and metric != "-":
-            bits.append("主路由，优先级 " + metric)
-        else:
-            bits.append("主路由")
+        bits.append("主路由")
     lim = limit_text(dev["device"])
     if lim:
         bits.append(lim)
@@ -2031,10 +2119,10 @@ class DeviceRow(Gtk.ListBoxRow):
         line.pack_end(self.hw_box, False, False, 0)
         line.pack_end(self.switch, False, False, 0)
 
-        self.primary_btn = Gtk.Button.new_with_label("设为主网卡")
+        self.primary_btn = Gtk.Button.new_with_label("设置优先级")
         self.primary_btn.set_halign(Gtk.Align.START)
         self.primary_btn.set_no_show_all(True)
-        self.primary_btn.set_tooltip_text("上网改走这块网卡。其它网卡保持连接。")
+        self.primary_btn.set_tooltip_text("只改这块网卡的路由优先级。数字越小越优先。其它网卡不动。")
         self.primary_btn.connect("clicked", self.on_primary)
 
         self.limit_btn = Gtk.Button.new_with_label("Limit")
@@ -2096,8 +2184,7 @@ class DeviceRow(Gtk.ListBoxRow):
             self.settings_btn.set_tooltip_text("连接设置")
         else:
             self.settings_btn.set_tooltip_text("打开连接设置。这块网卡还没有保存的配置。")
-        show_primary = (not dev["primary"]) and dev["state"] != "unmanaged"
-        self.primary_btn.set_visible(show_primary)
+        self.primary_btn.set_visible(dev["state"] != "unmanaged")
         self.limit_btn.set_visible(dev["state"] != "unmanaged")
         lim = limit_text(dev["device"])
         if lim:
@@ -2129,10 +2216,10 @@ class DeviceRow(Gtk.ListBoxRow):
         self.app.set_notice(self.app.status_note)
 
     def on_primary(self, *_args):
-        pri, other = self.read_saved_metrics()
-        dialog = Gtk.Dialog(title="主网卡", transient_for=self.app, flags=Gtk.DialogFlags.MODAL)
+        cur = self.current_metric()
+        dialog = Gtk.Dialog(title="优先级 - " + self.dev["device"], transient_for=self.app, flags=Gtk.DialogFlags.MODAL)
         dialog.add_button("取消", Gtk.ResponseType.CANCEL)
-        dialog.add_button("设为主网卡", Gtk.ResponseType.OK)
+        dialog.add_button("应用", Gtk.ResponseType.OK)
         box = dialog.get_content_area()
         box.set_spacing(8)
         box.set_margin_top(8)
@@ -2143,44 +2230,39 @@ class DeviceRow(Gtk.ListBoxRow):
         hint.set_line_wrap(True)
         hint.set_width_chars(36)
         hint.set_text(
-            "数字越小越优先。" + self.dev["device"] + " 用第一个数，其它有线/无线用第二个。"
-            "如果已经有 routeedit 的配置文件，默认上网会写成这块网卡。"
+            "只改 " + self.dev["device"] + " 的优先级，其它网卡数字不动。"
+            "数字越小越优先。routeedit 会把默认上网记成这块网卡。"
         )
         box.pack_start(hint, False, False, 0)
         row = Gtk.Box(spacing=8)
-        row.pack_start(Gtk.Label(label="主优先级"), False, False, 0)
+        row.pack_start(Gtk.Label(label="优先级"), False, False, 0)
         spin_pri = Gtk.SpinButton.new_with_range(0, 99999, 1)
-        spin_pri.set_value(pri)
+        spin_pri.set_value(cur)
         row.pack_start(spin_pri, False, False, 0)
-        row.pack_start(Gtk.Label(label="其它网卡"), False, False, 0)
-        spin_other = Gtk.SpinButton.new_with_range(0, 99999, 1)
-        spin_other.set_value(other)
-        row.pack_start(spin_other, False, False, 0)
         box.pack_start(row, False, False, 0)
         dialog.show_all()
         response = dialog.run()
         chosen_pri = spin_pri.get_value_as_int()
-        chosen_other = spin_other.get_value_as_int()
         dialog.destroy()
         if response != Gtk.ResponseType.OK:
             return
-        if chosen_pri >= chosen_other:
-            self.app.set_notice("主网卡的数字要小于其它网卡。数字越小越优先。")
-            return
-        self.app.run_action(["--primary", self.dev["device"], str(chosen_pri), str(chosen_other)])
+        self.app.run_action(["--primary", self.dev["device"], str(chosen_pri)])
 
-    def read_saved_metrics(self):
-        pri, other = 100, 900
-        path = os.path.expanduser("~/.config/systweak/routeedit.tsv")
+    def current_metric(self):
+        raw = self.dev.get("metric") or ""
+        if raw.isdigit():
+            return int(raw)
+        pri = 100
+        path = os.path.join(os.environ.get("NETSWITCH_HOME") or os.path.expanduser("~"), ".config", "systweak", "routeedit.tsv")
         if not os.path.isfile(path):
-            return pri, other
+            return pri
         with open(path, encoding="utf-8") as handle:
-            for raw in handle:
-                body = raw.split("#", 1)[0].strip()
+            for line in handle:
+                body = line.split("#", 1)[0].strip()
                 parts = body.split()
-                if len(parts) == 3 and parts[0] == "metric" and parts[1].isdigit() and parts[2].isdigit():
-                    pri, other = int(parts[1]), int(parts[2])
-        return pri, other
+                if len(parts) >= 2 and parts[0] == "metric" and parts[1].isdigit():
+                    return int(parts[1])
+        return pri
 
     def on_settings(self, *_args):
         cmd = ["nm-connection-editor"]
@@ -2695,6 +2777,11 @@ pick_device() {
 		if [[ "$type" == ethernet ]]; then kind=有线; else kind=无线; fi
 		label="$kind  $(state_cn "$state")"
 		[[ "$name" != - && -n "$name" ]] && label+="  $name"
+		if [[ "$metric" != - && -n "$metric" ]]; then
+			label+="  优先级 $metric"
+		else
+			label+="  优先级自动"
+		fi
 		[[ "$primary" == yes ]] && label+="  主路由"
 		items+=("$d" "$label")
 	done < <(collect_tsv)
@@ -2734,7 +2821,7 @@ tui_ask_rate() {
 }
 
 choose_tui() {
-	local choice dev pri other ssid pass hidden up down
+	local choice dev pri cur ssid pass hidden up down
 	have nmcli || die "没有 nmcli。请先安装 network-manager。"
 	while true; do
 		choice=$(tui_menu "netswitch" "$(cmd_status 2>/dev/null | head -n 12)
@@ -2742,7 +2829,7 @@ choose_tui() {
 			status "看状态" \
 			on "开网卡" \
 			off "关网卡" \
-			primary "设主网卡" \
+			primary "设置优先级" \
 			limit "限速" \
 			scan "扫描 WiFi" \
 			connect "连 WiFi" \
@@ -2762,14 +2849,12 @@ choose_tui() {
 			;;
 		primary)
 			dev=$(pick_device all) || continue
-			pri=$(tui_input "主优先级（空=默认）" "") || continue
-			other=$(tui_input "其它优先级（空=默认；填了一个就要两个都填）" "") || continue
-			if [[ -n "$pri" || -n "$other" ]]; then
-				[[ -n "$pri" && -n "$other" ]] || { tui_msg "两个优先级要一起填"; continue; }
-				primary_device "$dev" "$pri" "$other" || true
-			else
-				primary_device "$dev" || true
-			fi
+			cur=$(conn_route_metric "$(dev_uuid "$dev")")
+			[[ -n "$cur" ]] || { read_route_metrics; cur=$ROUTE_PRI; }
+			pri=$(tui_input "优先级（只改 $dev；数字越小越优先）" "$cur") || continue
+			pri=$(printf '%s' "$pri" | tr -d '[:space:]')
+			[[ "$pri" =~ ^[0-9]+$ ]] || { tui_msg "要填一个数字，例如 100"; continue; }
+			primary_device "$dev" "$pri" || true
 			;;
 		limit)
 			dev=$(pick_device all) || continue
@@ -2876,6 +2961,7 @@ main() {
 			collect_tsv
 			;;
 		--switch)
+			ensure_root "$@"
 			[[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：netswitch --switch 网卡|all on|off"
 			case "$3" in
 				on|off) ;;
@@ -2888,15 +2974,17 @@ main() {
 			fi
 			;;
 		--only)
+			ensure_root "$@"
 			[[ -n "${2:-}" ]] || die "用法：netswitch --only 网卡"
 			only_device "$2"
 			;;
 		--primary)
-			[[ -n "${2:-}" ]] || die "用法：netswitch --primary 网卡 [主优先级] [其它优先级]"
-			if [[ -n "${3:-}" || -n "${4:-}" ]]; then
-				[[ -n "${3:-}" && -n "${4:-}" ]] || die "两个优先级要一起填"
+			ensure_root "$@"
+			[[ -n "${2:-}" ]] || die "用法：netswitch --primary 网卡 [优先级]"
+			if [[ -n "${4:-}" ]]; then
+				echo "提示：其它网卡优先级已不再批量改写，忽略第三个参数。" >&2
 			fi
-			primary_device "$2" "${3:-}" "${4:-}"
+			primary_device "$2" "${3:-}"
 			;;
 		--wifi-list)
 			[[ -n "${2:-}" ]] || die "用法：netswitch --wifi-list 网卡"
@@ -2918,9 +3006,11 @@ main() {
 			fi
 			;;
 		--undo)
+			ensure_root "$@"
 			cmd_undo
 			;;
 		--limit)
+			ensure_root "$@"
 			[[ -n "${2:-}" ]] || die "用法：netswitch --limit 网卡 [速率 [下行] | off]"
 			cmd_limit "$2" "${3:-}" "${4:-}"
 			;;
@@ -2942,9 +3032,11 @@ main() {
 			exit $?
 			;;
 		--tui|tui)
+			ensure_root "$@"
 			choose_tui
 			;;
 		"")
+			ensure_root
 			if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
 				run_own
 			else
