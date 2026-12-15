@@ -1,0 +1,5 @@
+# 自动/手动下载的 Go 转换器（体积大，勿入库）
+ofd-converter
+ofd-converter-linux-*.zip
+*.zip
+_tmp/
