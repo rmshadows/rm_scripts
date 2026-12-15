@@ -25,7 +25,7 @@ Win 组合键不要写成窗口管理器动作。这台 XFCE 上，只要还有�
 | Alt+Shift+E | 文件管理器 | `/commands/custom/<Alt><Shift>e` | `nautilus` |
 | Alt+Shift+W | 系统监视器 | `/commands/custom/<Alt><Shift>w` | `gnome-system-monitor` |
 | Alt+Shift+R | 浏览器 | `/commands/custom/<Alt><Shift>r` | `firefox` |
-| Alt+Shift+S | 截图 | `/commands/custom/<Alt><Shift>s` | `flameshot gui`（银河麒麟改为麒麟截图） |
+| Alt+Shift+S | 截图 | `/commands/custom/<Alt><Shift>s` | `flameshot gui`（银河麒麟改为 `kylin-screenshot`） |
 | Win+L | 锁屏 | `/commands/custom/<Super>l` | `i3lock-fancy` |
 | Win+A | 应用程序查找 | `/commands/custom/<Super>a` | `xfce4-appfinder` |
 | Alt+F1 | Whisker 菜单 | `/commands/custom/<Alt>F1` | `xfce4-popup-whiskermenu` |

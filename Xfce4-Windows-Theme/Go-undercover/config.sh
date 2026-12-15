@@ -35,7 +35,7 @@ EXTRA_PACKAGES="i3lock-fancy flameshot xcape"
 # 快捷键总开关。0 = 一条都不动。
 # 每条再单独开关。命令在这台机器上不存在时，这一条会跳过。
 # 已经设成别的命令时保留，不覆盖。指向 /home/ryan 的会改正。
-# 截图键：非麒麟上若是麒麟截图会改成 flameshot；银河麒麟上若是 flameshot 会改成麒麟截图。
+# 截图键：非麒麟用 flameshot；银河麒麟只用 kylin-screenshot（带横杠，无则 apt 安装，不回退）。
 # 锁屏以前写的是 i3lock，再部署会改成 i3lock-fancy。
 ADD_SHORTCUTS=1
 
@@ -59,7 +59,7 @@ SHORTCUT_BROWSER=1
 SHORTCUT_BROWSER_KEY='<Alt><Shift>r'
 SHORTCUT_BROWSER_CMD='firefox'
 
-# 银河麒麟不看这一行，部署时改成 kylin-screenshot（或 kylinscreenshot）。
+# 银河麒麟不看这一行，部署时固定写成 kylin-screenshot（没有就 apt 装）。
 SHORTCUT_SHOT=1
 SHORTCUT_SHOT_KEY='<Alt><Shift>s'
 SHORTCUT_SHOT_CMD='flameshot gui'

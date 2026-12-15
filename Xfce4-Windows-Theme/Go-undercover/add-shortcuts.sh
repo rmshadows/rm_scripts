@@ -337,6 +337,43 @@ is_kylin() {
 	printf '%s' "$blob" | grep -Eqi 'kylin|麒麟'
 }
 
+# 只要带横杠的 kylin-screenshot；没有就从 apt 仓库装，不回退 kylinscreenshot。
+ensure_kylin_screenshot() {
+	local pkg cand
+	if have_cmd kylin-screenshot; then
+		return 0
+	fi
+	if ! command -v apt-get >/dev/null 2>&1; then
+		echo "跳过    没有 apt-get，装不了 kylin-screenshot" >&2
+		return 1
+	fi
+	echo "银河麒麟  没有 kylin-screenshot，在 apt 仓库里找…"
+	pkg=""
+	if apt-cache show kylin-screenshot >/dev/null 2>&1; then
+		pkg=kylin-screenshot
+	else
+		cand=$(apt-cache search --names-only '^kylin-screenshot$' 2>/dev/null | awk '{print $1; exit}')
+		[[ -n "$cand" ]] || cand=$(apt-cache search kylin-screenshot 2>/dev/null | awk '$1 ~ /kylin-screenshot/{print $1; exit}')
+		pkg=$cand
+	fi
+	if [[ -z "$pkg" ]]; then
+		echo "跳过    apt 仓库里找不到 kylin-screenshot 相关包" >&2
+		return 1
+	fi
+	echo "正在安装  ${pkg}"
+	if [[ "$(id -u)" -eq 0 ]]; then
+		apt-get update -qq
+		apt-get install -y "$pkg"
+	elif command -v sudo >/dev/null 2>&1; then
+		sudo apt-get update -qq
+		sudo apt-get install -y "$pkg"
+	else
+		echo "跳过    需要 sudo 才能安装 ${pkg}" >&2
+		return 1
+	fi
+	have_cmd kylin-screenshot
+}
+
 remember() {
 	printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"$STAMP"
 }
@@ -582,13 +619,11 @@ apply_command "${SHORTCUT_BROWSER:-0}" "${SHORTCUT_BROWSER_KEY}" "${SHORTCUT_BRO
 shot_cmd="${SHORTCUT_SHOT_CMD}"
 shot_also='kylin-screenshot|kylin-screenshot *|kylinscreenshot|kylinscreenshot *'
 if is_kylin; then
-	if have_cmd kylinscreenshot; then
-		shot_cmd='kylinscreenshot'
-	else
-		shot_cmd='kylin-screenshot'
-	fi
-	shot_also='flameshot|flameshot *'
-	echo "银河麒麟  截图用 ${shot_cmd}"
+	# 只要带横杠的 kylin-screenshot，不回退
+	ensure_kylin_screenshot || true
+	shot_cmd='kylin-screenshot'
+	shot_also='flameshot|flameshot *|kylinscreenshot|kylinscreenshot *'
+	echo "银河麒麟  截图用 kylin-screenshot"
 fi
 apply_command "${SHORTCUT_SHOT:-0}" "${SHORTCUT_SHOT_KEY}" "$shot_cmd" "$shot_also"
 apply_command "${SHORTCUT_LOCK:-0}" "${SHORTCUT_LOCK_KEY}" "${SHORTCUT_LOCK_CMD}"

@@ -72,16 +72,24 @@ netswitch --undo
 
 > 和 `--primary` 不同：`--only` 是**关掉其它网卡**；`--primary` 是其它仍可连着，只改默认路由优先级。
 
-### 4. 设置优先级（其它不断开）
+### 4. 设置优先级（每块网卡各自设）
 
-每块网卡各自一个数字，**越小越优先**。`--primary` 只改这一块，不会把其它网卡批量改成 900。
+数字**越小越优先**。`netswitch --primary` **只改当前这块**，不会把其它网卡一律打成 900。  
+三块以上请分别设，例如 `100` / `200` / `300`。
+
+`routeedit` 选「默认上网」时自动抢第一（其它网卡已配置最小 metric − 1），其它网卡不动；「不修改」则不碰优先级。多块长期排序用 netswitch。
+
+界面显示**配置值**。若 `ip route` 里多出约 `+20000`，是 NM 连通性惩罚，不是写错。
 
 ```bash
-netswitch --status                  # 每块都显示当前优先级
-sudo netswitch --primary eth0       # 默认写成 100（或配置文件里记过的值）
-sudo netswitch --primary eth0 50    # 只把 eth0 设成 50，其它不动
-sudo netswitch --primary wlan0 200
+netswitch --status
+sudo netswitch --primary eth0 100      # 只改 eth0
+sudo netswitch --primary eth1 200
+sudo netswitch --primary wlan0 300
+sudo netswitch --factory-reset         # 恢复出厂（限速+优先级+routeedit）
 ```
+
+窗口标题栏有「恢复出厂」按钮。
 
 ---
 

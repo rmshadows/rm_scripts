@@ -8,6 +8,7 @@
 #   sudo ./deploy.sh uninstall    卸掉命令和免密规则
 #
 # 用 sudo 装一次即可：命令装到桌面用户的 ~/.local/bin，并写入限速免密规则。
+# 会尽量装上 GUI 依赖（python3 / PyGObject / GTK / notify-send）。
 set -euo pipefail
 
 HERE=$(dirname "$(readlink -f "$0")")
@@ -16,6 +17,47 @@ SUDOERS_FILE=/etc/sudoers.d/systweak-net
 die() {
 	echo "$*" >&2
 	exit 1
+}
+
+# GUI 窗口需要 python3 + gi + GTK3；提示条可选 notify-send。
+# 没有包管理器或装不上时只警告，不中断安装命令本身。
+ensure_gui_deps() {
+	local -a pkgs=()
+	if command -v apt-get >/dev/null 2>&1; then
+		pkgs=(python3 python3-gi gir1.2-gtk-3.0 libnotify-bin)
+		echo "检查 GUI 依赖：${pkgs[*]}"
+		DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" \
+			|| echo "警告：apt 没能装全 GUI 依赖，窗口可能打不开。" >&2
+	elif command -v dnf >/dev/null 2>&1; then
+		pkgs=(python3 python3-gobject gtk3 libnotify)
+		echo "检查 GUI 依赖：${pkgs[*]}"
+		dnf install -y "${pkgs[@]}" \
+			|| echo "警告：dnf 没能装全 GUI 依赖，窗口可能打不开。" >&2
+	elif command -v yum >/dev/null 2>&1; then
+		pkgs=(python3 python3-gobject gtk3 libnotify)
+		echo "检查 GUI 依赖：${pkgs[*]}"
+		yum install -y "${pkgs[@]}" \
+			|| echo "警告：yum 没能装全 GUI 依赖，窗口可能打不开。" >&2
+	elif command -v zypper >/dev/null 2>&1; then
+		pkgs=(python3 python3-gobject typelib-1_0-Gtk-3_0 libnotify-tools)
+		echo "检查 GUI 依赖：${pkgs[*]}"
+		zypper --non-interactive install -y "${pkgs[@]}" \
+			|| echo "警告：zypper 没能装全 GUI 依赖，窗口可能打不开。" >&2
+	elif command -v pacman >/dev/null 2>&1; then
+		pkgs=(python python-gobject gtk3 libnotify)
+		echo "检查 GUI 依赖：${pkgs[*]}"
+		pacman -S --noconfirm --needed "${pkgs[@]}" \
+			|| echo "警告：pacman 没能装全 GUI 依赖，窗口可能打不开。" >&2
+	else
+		echo "警告：未识别包管理器，请自行安装 python3、PyGObject(GTK3)、libnotify。" >&2
+	fi
+	if ! command -v python3 >/dev/null 2>&1; then
+		echo "警告：没有 python3。netswitch/routeedit/hostdns/netaid 的图形界面不可用（终端菜单仍可用）。" >&2
+	elif ! python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" 2>/dev/null; then
+		echo "警告：python3 缺少 GTK 绑定（python3-gi）。图形界面不可用。" >&2
+	else
+		echo "GUI 依赖可用：python3 + GTK"
+	fi
 }
 
 require_sudo_install() {
@@ -33,19 +75,22 @@ target_home() {
 }
 
 install_sudoers() {
-	local user home netswitch tmp
+	local user home netswitch routeedit tmp
 	user=$(target_user)
 	home=$(target_home)
 	netswitch="${home}/.local/bin/netswitch"
+	routeedit="${home}/.local/bin/routeedit"
 	[[ -x "$netswitch" ]] || die "没有 $netswitch"
+	[[ -x "$routeedit" ]] || die "没有 $routeedit"
 	tmp=$(mktemp)
 	cat >"$tmp" <<EOF
-# systweak-net — 由 deploy.sh 生成。限速免密。
+# systweak-net — 由 deploy.sh 生成。限速 / 路由免密。
 Cmnd_Alias SYSTWEAK_NET_LIMIT = $netswitch --limit-root *
 Cmnd_Alias SYSTWEAK_NET_TC = /sbin/tc, /usr/sbin/tc, /bin/tc, /usr/bin/tc, \\
     /sbin/ip, /usr/sbin/ip, /bin/ip, /usr/bin/ip, \\
     /sbin/modprobe, /usr/sbin/modprobe
-$user ALL=(root) NOPASSWD: SYSTWEAK_NET_LIMIT, SYSTWEAK_NET_TC
+Cmnd_Alias SYSTWEAK_ROUTEEDIT = $routeedit
+$user ALL=(root) NOPASSWD: SYSTWEAK_NET_LIMIT, SYSTWEAK_NET_TC, SYSTWEAK_ROUTEEDIT
 EOF
 	if ! visudo -cf "$tmp" >/dev/null; then
 		rm -f "$tmp"
@@ -53,7 +98,7 @@ EOF
 	fi
 	install -m 440 "$tmp" "$SUDOERS_FILE"
 	rm -f "$tmp"
-	echo "已写入免密规则  $SUDOERS_FILE（$user）— 限速默认不再要密码"
+	echo "已写入免密规则  $SUDOERS_FILE（$user）— 限速/routeedit 默认不再要密码"
 }
 
 uninstall_sudoers() {
@@ -141,6 +186,7 @@ uninstall_one() {
 do_install() {
 	local home bin
 	require_sudo_install install
+	ensure_gui_deps
 	home=$(target_home)
 	bin="${home}/.local/bin"
 	mkdir -p "$bin"
@@ -149,6 +195,8 @@ do_install() {
 	install_one "$HERE/routeedit.sh" "$bin/routeedit"
 	install_one "$HERE/netaid.sh" "$bin/netaid"
 	install_one "$HERE/hostdns.sh" "$bin/hostdns"
+	# 旧版遗留的独立气泡模块，已内嵌进脚本，清掉避免误会
+	rm -f "$bin/gui_bubble.py" "${home}/.local/share/systweak/gui_bubble.py"
 	install_cli
 	install_sudoers
 	echo
@@ -177,6 +225,9 @@ do_uninstall() {
 		uninstall_one "$bin/routeedit" "routeedit ——"
 	fi
 	uninstall_sudoers
+	rm -f "$bin/gui_bubble.py"
+	rm -f "${home}/.local/share/systweak/gui_bubble.py"
+	rmdir "${home}/.local/share/systweak" 2>/dev/null || true
 	echo "配置文件还在 ~/.config/systweak/ ，这次没有删，也没有改当前路由。"
 }
 

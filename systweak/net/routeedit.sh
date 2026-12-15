@@ -7,6 +7,7 @@
 # 临时设置只改当前这次，重启后策略路由消失。
 # 持久设置写入配置文件，并在开机、网卡热插拔时再读这个文件套用。
 # 配置文件可以直接打开修改。脚本认 default / to / pin / prefer usb-phone，以 # 开头的行会忽略。
+# 选了 default（或手机优先）时自动抢第一：其它网卡已配置最小 metric - 1；旧 metric 行忽略。
 #
 #   sudo routeedit                    打开窗口或终端菜单（要管理员）
 #   sudo routeedit --tui              强制终端菜单
@@ -274,6 +275,8 @@ apply_stream() {
 						ipv4.route-metric "$b" ipv6.route-metric "$b" \
 						ipv4.never-default no ipv6.never-default no
 				fi
+				# 只改配置不会立刻进内核，记下来最后统一 reapply。
+				printf '%s\n' "$a" >>"${home}/.config/systweak/.routeedit-reapply-uuids"
 				;;
 			*)
 				die "拒绝的操作：$line"
@@ -283,20 +286,46 @@ apply_stream() {
 	mv -f "$(backup_path).tmp" "$(backup_path)"
 }
 
+# nmcli 改完 route-metric 后，必须 reapply/up 才会反映到 ip route。
+reapply_metric_uuids() {
+	local home=$1 f uuid dev
+	f="${home}/.config/systweak/.routeedit-reapply-uuids"
+	[[ -f "$f" ]] || return 0
+	while read -r uuid; do
+		[[ -n "$uuid" ]] || continue
+		dev=$(nmcli -g GENERAL.DEVICES connection show "$uuid" 2>/dev/null | head -1 || true)
+		dev=${dev%%|*}
+		if [[ -n "$dev" && -d "/sys/class/net/$dev" ]]; then
+			nmcli device reapply "$dev" >/dev/null 2>&1 \
+				|| nmcli --wait 8 connection up "$uuid" >/dev/null 2>&1 \
+				|| true
+		else
+			nmcli --wait 8 connection up "$uuid" >/dev/null 2>&1 || true
+		fi
+	done < <(sort -u "$f")
+	rm -f "$f"
+}
+
 cmd_apply() {
-	local cfg=$1
+	local cfg=$1 home
 	[[ -n "$cfg" && -f "$cfg" ]] || die "用法：sudo routeedit --apply 配置文件"
 	[[ -z "${ROUTEEDIT_FACTS:-}" ]] || die "测试模式不能改路由"
 	[[ "$(id -u)" -eq 0 ]] || die "请用 sudo routeedit --apply 配置文件"
+	home=$(state_home)
+	rm -f "${home}/.config/systweak/.routeedit-reapply-uuids"
 	mkdir -p /run/lock
 	exec 9>/run/lock/routeedit.lock
 	flock -w 30 9 || die "另一轮路由设置还在进行"
-	py --actions "$cfg" | apply_stream "$(state_home)"
+	py --actions "$cfg" | apply_stream "$home"
+	reapply_metric_uuids "$home"
 	if [[ "${ROUTEEDIT_HOTPLUG:-}" == 1 ]]; then
-		echo "已按配置套用。没插上的网卡先跳过，插上后会再套用。"
+		echo "已按配置套用（已 reapply，ip route 的 metric 应已更新）。没插上的网卡先跳过，插上后会再套用。"
 	else
-		echo "已按这次的配置改路由。这是临时的，重启后策略路由会消失。"
+		echo "已按这次的配置改路由（已 reapply）。临时设置：重启后策略路由会消失。"
 	fi
+	echo "查看：ip -4 route show default    # 主路由 metric"
+	echo "      ip rule show               # 网段/单 IP 策略（18100–18179）"
+	echo "      ip route show table 201    # 举例：自定义表（有 to/pin 时才有）"
 }
 
 cmd_persist() {
@@ -427,18 +456,40 @@ def phone_usb(name):
     return any(word in text for word in ("android", "iphone", "ipad", "rndis"))
 
 
-def parse_metric(text):
-    if not text.isdigit():
-        die("优先级要填数字：" + text)
-    value = int(text)
-    if value > 99999:
-        die("优先级要在 0 到 99999 之间。")
-    return value
+def configured_metric(dev):
+    text = (dev.get("metric") or "").strip()
+    if text.isdigit():
+        return int(text)
+    return None
 
 
-def check_metrics(primary, other):
-    if primary >= other:
-        die("主网卡的数字要小于其它网卡。数字越小越优先。")
+def pick_auto_metric(devices, chosen):
+    """选中块自动抢第一：比其它网卡已配置最小 metric 再小 1。
+    并列最小也会 -1 拉开。返回 (target_or_None, 说明)。None = 已严格最优先。"""
+    others = []
+    for dev in devices:
+        if not dev.get("uuid"):
+            continue
+        if dev.get("name") == chosen.get("name"):
+            continue
+        value = configured_metric(dev)
+        if value is not None:
+            others.append(value)
+    chosen_m = configured_metric(chosen)
+    if not others and chosen_m is not None:
+        return None, "这块已是唯一写了优先级的网卡（配置 " + str(chosen_m) + "），不改数字。"
+    if not others and chosen_m is None:
+        return 100, "各网卡尚未写死优先级，给这块设为 100。"
+    beat = min(others)
+    if chosen_m is not None and chosen_m < beat:
+        return None, "这块已是最优先（配置 " + str(chosen_m) + "，其它最小 " + str(beat) + "），不改数字。"
+    if beat <= 0:
+        die(
+            "其它网卡优先级已是 0，没法再自动抢第一。"
+            "请用 netswitch 先把其它网卡调高（例如 100/200/300）。"
+        )
+    target = beat - 1
+    return target, "自动设为 " + str(target) + "（其它最小 " + str(beat) + " - 1）。其它网卡不动。"
 
 
 def load_config(path):
@@ -446,8 +497,6 @@ def load_config(path):
     nets = []
     pins = []
     prefer_phone = False
-    metric_primary = 100
-    metric_other = 900
     with open(path, encoding="utf-8") as handle:
         for raw in handle:
             line = raw.strip()
@@ -466,13 +515,12 @@ def load_config(path):
                 pins.append((parts[1], parts[2]))
             elif kind == "prefer" and len(parts) == 2 and parts[1] == "usb-phone":
                 prefer_phone = True
-            elif kind == "metric" and len(parts) == 3:
-                metric_primary = parse_metric(parts[1])
-                metric_other = parse_metric(parts[2])
+            elif kind == "metric" and len(parts) in (2, 3):
+                # 旧格式忽略：默认上网优先级改为每次自动算。
+                continue
             else:
                 die("配置里有无法识别的一行：" + line)
-    check_metrics(metric_primary, metric_other)
-    return default, nets, pins, prefer_phone, metric_primary, metric_other
+    return default, nets, pins, prefer_phone
 
 
 def dump_live():
@@ -569,8 +617,7 @@ def dump_live():
         for dev in devices:
             if dev["name"] == best[1]:
                 dev["default"] = True
-                if not dev["metric"]:
-                    dev["metric"] = str(best[0])
+                # 不把内核实时 metric（NM 连通性惩罚可能 +20000）当成配置值
     return devices
 
 
@@ -587,7 +634,7 @@ def need_dev(devices, name):
     return dev
 
 
-def build(devices, default, nets, pins, prefer_phone=False, metric_primary=100, metric_other=900):
+def build(devices, default, nets, pins, prefer_phone=False):
     comments = []
     actions = ["clear-rules"]
     # 只给配置里真正用到的网卡分表。不要按名字哈希，也不要把 Docker veth 算进来。
@@ -626,52 +673,23 @@ def build(devices, default, nets, pins, prefer_phone=False, metric_primary=100, 
             phone_now = True
             chosen = phone
     if chosen is not None:
-        check_metrics(metric_primary, metric_other)
+        target, metric_note = pick_auto_metric(devices, chosen)
         if phone_now:
             comments.append(
-                "手机 USB 共享 " + chosen["name"] + " 已插上，默认上网走它，优先级 "
-                + str(metric_primary) + "。其它有线/无线放到 " + str(metric_other)
-                + "。拔掉后回到所选的默认网卡。"
+                "手机 USB 共享 " + chosen["name"] + " 已插上，默认上网走它。"
+                + metric_note
+                + "拔掉后回到所选的默认网卡。长期多块排序请用 netswitch。"
             )
         else:
             comments.append(
-                "默认上网走 " + chosen["name"] + "，优先级 " + str(metric_primary)
-                + "。其它有线/无线仍保持连接，优先级放到 " + str(metric_other) + "。"
+                "默认上网走 " + chosen["name"] + "。" + metric_note
+                + "长期多块排序请用 netswitch 分别设 100/200/300。"
             )
-        seen_uuid = set()
-        for dev in devices:
-            if not dev["uuid"] or dev["uuid"] in seen_uuid:
-                continue
-            seen_uuid.add(dev["uuid"])
-            metric = str(metric_primary) if dev["name"] == chosen["name"] else str(metric_other)
-            dns = "0" if dev["name"] == chosen["name"] else "100"
-            old = dev["metric"] or metric
-            old_dns = dev.get("dns") or "0"
-            actions.append("backup-metric " + dev["uuid"] + " " + old + " " + old_dns)
-            actions.append("metric " + dev["uuid"] + " " + metric + " " + dns)
-        if not os.environ.get("ROUTEEDIT_FACTS"):
-            listed = subprocess.run(
-                ["nmcli", "-t", "-f", "UUID,TYPE", "connection", "show"],
-                text=True, capture_output=True, check=False,
-            )
-            for line in (listed.stdout or "").splitlines():
-                uuid, _, kind = line.partition(":")
-                if kind not in ("802-3-ethernet", "802-11-wireless") or not uuid or uuid in seen_uuid:
-                    continue
-                seen_uuid.add(uuid)
-                shown = subprocess.run(
-                    ["nmcli", "-g", "ipv4.route-metric,ipv4.dns-priority", "connection", "show", uuid],
-                    text=True, capture_output=True, check=False,
-                )
-                shown_lines = (shown.stdout or "").splitlines()
-                old = shown_lines[0].strip() if shown_lines else ""
-                old_dns = shown_lines[1].strip() if len(shown_lines) > 1 else "0"
-                if old in ("", "--"):
-                    old = str(metric_other)
-                if old_dns in ("", "--"):
-                    old_dns = "0"
-                actions.append("backup-metric " + uuid + " " + old + " " + old_dns)
-                actions.append("metric " + uuid + " " + str(metric_other) + " 100")
+        if chosen.get("uuid") and target is not None:
+            old = chosen.get("metric") or str(target)
+            old_dns = chosen.get("dns") or "0"
+            actions.append("backup-metric " + chosen["uuid"] + " " + old + " " + old_dns)
+            actions.append("metric " + chosen["uuid"] + " " + str(target) + " 0")
 
     touched = set()
     pref = PREF_PIN
@@ -791,10 +809,8 @@ def cmd_dump():
 
 def cmd_plan(path, actions_only):
     devices = dump_live()
-    default, nets, pins, prefer_phone, metric_primary, metric_other = load_config(path)
-    comments, actions = build(
-        devices, default, nets, pins, prefer_phone, metric_primary, metric_other
-    )
+    default, nets, pins, prefer_phone = load_config(path)
+    comments, actions = build(devices, default, nets, pins, prefer_phone)
     if actions_only:
         for line in actions:
             print(line)
@@ -836,17 +852,14 @@ CONFIG_HEADER = """# routeedit 的配置文件。可以直接改，改完脚本�
 #     同一个目的 IP 只能发给一块网卡。没插上的网卡可以先写上，插上后再生效。
 # prefer usb-phone
 #     手机 USB 共享插上后默认上网走它，不看网卡名字。拔掉后回到 default 那一块。
-# metric 主优先级 其它优先级
-#     例如：metric 100 900
-#     数字越小越优先。主优先级要小于其它网卡。手机 USB 共享插上时用主优先级。
+# 优先级：选了 default（或手机优先）时自动设为「当前已配置最小 metric - 1」。
+#     不写 metric 行。旧配置里的 metric 行会被忽略。多块长期排序用 netswitch。
 """
 
 
-def write_config(path, default, nets, pins, prefer_phone=False, metric_primary=100, metric_other=900):
+def write_config(path, default, nets, pins, prefer_phone=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    check_metrics(metric_primary, metric_other)
     lines = [CONFIG_HEADER.rstrip("\n"), "default " + (default or "-")]
-    lines.append("metric " + str(metric_primary) + " " + str(metric_other))
     if prefer_phone:
         lines.append("prefer usb-phone")
     for cidr, nic in nets:
@@ -921,19 +934,28 @@ def run_root(*args):
     if not shutil_which("sudo"):
         die("没有 sudo，不能改路由。")
 
-    # 1) 已经免密：直接改，不弹窗
-    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
-        proc = subprocess.run(
-            ["sudo", "-n", "env", "ROUTEEDIT_HOME=" + home, SELF, *args],
-            text=True, capture_output=True,
-        )
-        if proc.returncode == 0:
-            return (proc.stdout or "").strip()
-        die((proc.stderr or proc.stdout or "没有改成").strip())
+    elev = ["sudo", "-n", "env", "ROUTEEDIT_HOME=" + home, SELF, *args]
+    # 1) 免密（deploy 已放行 routeedit）：直接改，不弹窗、不卡界面
+    proc = subprocess.run(elev, text=True, capture_output=True)
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode == 0:
+        return (proc.stdout or "").strip()
+    need_pw = (
+        "password is required" in out
+        or "a password is required" in out
+        or "a terminal is required" in out
+        or "需要密码" in out
+    )
+    if not need_pw and out:
+        # 命令本身失败（不是缺密码）
+        die(out)
 
-    # 2) 图形密码框：sudo -A（窗口里点按钮时用这个）
-    askpass = make_askpass()
     texts = []
+    if out:
+        texts.append(out)
+
+    # 2) 图形密码框：sudo -A
+    askpass = make_askpass()
     if askpass:
         try:
             ask_env = env.copy()
@@ -951,7 +973,7 @@ def run_root(*args):
             except OSError:
                 pass
 
-    # 3) 再试 pkexec（有的桌面能用，麒麟上经常不行）
+    # 3) pkexec
     if shutil_which("pkexec"):
         proc = subprocess.run(
             ["pkexec", "/usr/bin/env", "ROUTEEDIT_HOME=" + home, SELF, *args],
@@ -964,8 +986,8 @@ def run_root(*args):
     detail = "\n".join(t for t in texts if t)
     die(
         "没能取得管理员权限，路由没有改。\n"
-        "请在终端执行（会要一次密码）：\n"
-        "  sudo routeedit " + " ".join(args) + "\n"
+        "请先：sudo systweak/net/deploy.sh install\n"
+        "或终端执行：sudo routeedit " + " ".join(args) + "\n"
         + (("\n" + detail) if detail else "")
     )
 
@@ -976,6 +998,7 @@ def run_apply(path):
 
 def gui():
     import shutil
+    import time
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import GLib, Gtk
@@ -1025,6 +1048,20 @@ def gui():
             header.set_title("路由")
             header.set_subtitle("请用 sudo routeedit 打开。改完马上生效")
             self.set_titlebar(header)
+            self.set_resizable(True)
+            self.set_size_request(480, 360)
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self._banner_timer = None
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_hexpand(True)
+            scroll.set_vexpand(True)
+            try:
+                scroll.set_propagate_natural_width(True)
+            except AttributeError:
+                pass
+
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             root.set_margin_top(8)
             root.set_margin_bottom(8)
@@ -1033,9 +1070,10 @@ def gui():
             hint = Gtk.Label(xalign=0)
             hint.set_line_wrap(True)
             hint.set_text(
-                "临时设置只对这一次生效，重启后策略路由消失。"
-                "持久设置会把下面的选择写进配置文件，开机和网卡热插拔时再读它。"
-                "配置文件可以直接打开改。改完点重新读取；已经持久的话，插上网卡也会按文件生效。"
+                "要改主路由：先选「默认上网」再点临时/持久设置。"
+                "网段和单个 IP 写在策略路由里，用 ip rule / ip route show table N 看，"
+                "不一定出现在普通的 ip route 里。"
+                "临时设置重启后策略路由消失；持久设置会写配置文件并在开机/热插拔时再套用。"
             )
             hint.get_style_context().add_class("dim-label")
             root.pack_start(hint, False, False, 0)
@@ -1058,32 +1096,38 @@ def gui():
             for dev in devices:
                 self.default_combo.append(dev["name"], self.label_of(dev))
             self.default_combo.set_active_id("")
+            self.default_combo.connect("changed", lambda *_: self.update_metric_preview())
             default_row.pack_start(self.default_combo, True, True, 0)
             root.pack_start(default_row, False, False, 0)
-            metric_row = Gtk.Box(spacing=8)
-            metric_row.pack_start(Gtk.Label(label="主优先级", xalign=0), False, False, 0)
-            self.metric_primary = Gtk.SpinButton.new_with_range(0, 99999, 1)
-            self.metric_primary.set_value(100)
-            metric_row.pack_start(self.metric_primary, False, False, 0)
-            metric_row.pack_start(Gtk.Label(label="其它网卡", xalign=0), False, False, 0)
-            self.metric_other = Gtk.SpinButton.new_with_range(0, 99999, 1)
-            self.metric_other.set_value(900)
-            metric_row.pack_start(self.metric_other, False, False, 0)
-            root.pack_start(metric_row, False, False, 0)
+            self.metric_preview = Gtk.Label(xalign=0)
+            self.metric_preview.set_line_wrap(True)
+            self.metric_preview.get_style_context().add_class("dim-label")
+            root.pack_start(self.metric_preview, False, False, 0)
             metric_hint = Gtk.Label(xalign=0)
             metric_hint.set_line_wrap(True)
-            metric_hint.set_text("数字越小越优先。主优先级要小于其它网卡。手机 USB 共享插上时用主优先级。")
+            metric_hint.set_text(
+                "选了「默认上网」会自动抢第一：已配置最小优先级 - 1，其它网卡不动。"
+                "「不修改」则完全不碰优先级。长期多块排序用 netswitch。"
+                "内核若多出约 +20000 是 NM 连通性惩罚，不是写错。"
+            )
             metric_hint.get_style_context().add_class("dim-label")
             root.pack_start(metric_hint, False, False, 0)
             self.phone_check = Gtk.CheckButton(label="手机 USB 共享优先")
+            self.phone_check.connect("toggled", lambda *_: self.update_metric_preview())
             root.pack_start(self.phone_check, False, False, 0)
             phone_hint = Gtk.Label(xalign=0)
             phone_hint.set_line_wrap(True)
-            phone_hint.set_text("这类网卡插上就作为默认上网，不用事先知道名字，用上面的主优先级。拔掉后回到上面选的那块。普通 USB 网卡不算。")
+            phone_hint.set_text("这类网卡插上就作为默认上网，同样自动抢第一。拔掉后回到上面选的那块。普通 USB 网卡不算。")
             phone_hint.get_style_context().add_class("dim-label")
             root.pack_start(phone_hint, False, False, 0)
+            self.update_metric_preview()
 
             root.pack_start(self.heading("网段走哪块网卡"), False, False, 0)
+            net_hint = Gtk.Label(xalign=0)
+            net_hint.set_line_wrap(True)
+            net_hint.set_text("按网段（CIDR，如 10.0.0.0/8）指定出口网卡。")
+            net_hint.get_style_context().add_class("dim-label")
+            root.pack_start(net_hint, False, False, 0)
             self.net_box = Gtk.ListBox()
             self.net_box.set_selection_mode(Gtk.SelectionMode.NONE)
             root.pack_start(self.net_box, False, False, 0)
@@ -1093,6 +1137,11 @@ def gui():
             root.pack_start(add_net, False, False, 0)
 
             root.pack_start(self.heading("这个 IP 发给哪块网卡"), False, False, 0)
+            pin_hint = Gtk.Label(xalign=0)
+            pin_hint.set_line_wrap(True)
+            pin_hint.set_text("个别 IP 的特殊指定（如两块网卡同网关时，把网关 IP 钉到其中一块）。")
+            pin_hint.get_style_context().add_class("dim-label")
+            root.pack_start(pin_hint, False, False, 0)
             self.pin_box = Gtk.ListBox()
             self.pin_box.set_selection_mode(Gtk.SelectionMode.NONE)
             root.pack_start(self.pin_box, False, False, 0)
@@ -1117,7 +1166,16 @@ def gui():
             root.pack_start(self.always_check, False, False, 0)
             self.sync_always_check()
 
+            viewport = Gtk.Viewport()
+            viewport.add(root)
+            scroll.add(viewport)
+            outer.pack_start(scroll, True, True, 0)
+
             buttons = Gtk.Box(spacing=8)
+            buttons.set_margin_top(6)
+            buttons.set_margin_bottom(8)
+            buttons.set_margin_start(8)
+            buttons.set_margin_end(8)
             for text, handler in (
                 ("预览", self.on_preview),
                 ("临时设置", self.on_once),
@@ -1129,10 +1187,46 @@ def gui():
                 button = Gtk.Button.new_with_label(text)
                 button.connect("clicked", handler)
                 buttons.pack_start(button, False, False, 0)
-            root.pack_end(buttons, False, False, 0)
-            self.add(root)
+            outer.pack_start(buttons, False, False, 0)
+            self.add(outer)
             self.load_saved()
             self.prefill_shared()
+
+        def banner(self, text, ok=True):
+            """彩色横幅只显示短结果，禁止弹窗。"""
+            head = "设置成功" if ok else "设置失败"
+            bg = "#1b5e20" if ok else "#b71c1c"
+            self.note.set_markup(
+                '<span background="%s" foreground="#ffffff" size="x-large" weight="bold">'
+                "&#160;%s&#160;</span>"
+                % (bg, head)
+            )
+            if self._banner_timer:
+                GLib.source_remove(self._banner_timer)
+            self._banner_timer = GLib.timeout_add(8000, self._banner_clear)
+            if shutil.which("notify-send"):
+                args = [
+                    "notify-send", "-a", "routeedit", "-t", "5000",
+                    "-u", "normal" if ok else "critical",
+                    "--", head, head,
+                ]
+                user = os.environ.get("SUDO_USER") or ""
+                cmd = args
+                if os.geteuid() == 0 and user and user != "root":
+                    cmd = ["sudo", "-u", user, "env",
+                           "DISPLAY=" + (os.environ.get("DISPLAY") or ":0"), *args]
+                try:
+                    subprocess.Popen(
+                        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                except OSError:
+                    pass
+
+        def _banner_clear(self):
+            self._banner_timer = None
+            self.note.set_use_markup(False)
+            self.note.set_text("")
+            return False
 
         def on_delete(self, *_args):
             self._closing = True
@@ -1244,16 +1338,15 @@ def gui():
             path = saved_file()
             if not os.path.isfile(path):
                 return
-            default, nets, pins, prefer_phone, metric_primary, metric_other = load_config(path)
+            default, nets, pins, prefer_phone = load_config(path)
             self.phone_check.set_active(prefer_phone)
-            self.metric_primary.set_value(metric_primary)
-            self.metric_other.set_value(metric_other)
             if default:
                 self.default_combo.set_active_id(default)
             for cidr, nic in nets:
                 self.add_net(cidr, nic)
             for ip_text, nic in pins:
                 self.add_pin(ip_text, nic)
+            self.update_metric_preview()
 
         def prefill_shared(self):
             existing = set()
@@ -1269,6 +1362,35 @@ def gui():
                 if len(names) > 1 and gw not in existing:
                     self.add_pin(gw, "")
 
+        def preview_chosen(self):
+            """预览当前会抢第一的那块网卡（与 build 一致）。"""
+            if self.phone_check.get_active():
+                phones = [dev for dev in self.devices if dev.get("phone")]
+                phone = next((dev for dev in phones if dev.get("addr")), None)
+                if phone is None and phones:
+                    phone = phones[0]
+                if phone is not None and phone.get("uuid"):
+                    return phone
+            default = self.default_combo.get_active_id() or ""
+            if not default:
+                return None
+            return device_map(self.devices).get(default)
+
+        def update_metric_preview(self):
+            chosen = self.preview_chosen()
+            if chosen is None:
+                self.metric_preview.set_text("优先级：不修改默认上网时不动；选中后自动抢第一（最小 - 1）。")
+                return
+            try:
+                target, note = pick_auto_metric(self.devices, chosen)
+            except PlanError as exc:
+                self.metric_preview.set_text(str(exc))
+                return
+            if target is None:
+                self.metric_preview.set_text("优先级：" + note)
+            else:
+                self.metric_preview.set_text("优先级：将给 " + chosen["name"] + " " + note)
+
         def form(self):
             default = self.default_combo.get_active_id() or ""
             return (
@@ -1276,15 +1398,12 @@ def gui():
                 self.collect(self.net_box, False),
                 self.collect(self.pin_box, True),
                 self.phone_check.get_active(),
-                self.metric_primary.get_value_as_int(),
-                self.metric_other.get_value_as_int(),
             )
 
         def plan_text(self):
-            default, nets, pins, prefer_phone, metric_primary, metric_other = self.form()
-            comments, actions = build(
-                self.devices, default, nets, pins, prefer_phone, metric_primary, metric_other
-            )
+            self.devices = dump_live()
+            default, nets, pins, prefer_phone = self.form()
+            comments, actions = build(self.devices, default, nets, pins, prefer_phone)
             lines = ["# " + line for line in comments]
             lines.extend(actions)
             return "\n".join(lines)
@@ -1329,8 +1448,7 @@ def gui():
             self.clear_rows()
             self.default_combo.set_active_id("")
             self.phone_check.set_active(False)
-            self.metric_primary.set_value(100)
-            self.metric_other.set_value(900)
+            self.update_metric_preview()
             if not os.path.isfile(path):
                 self.note.set_text("还没有配置文件。")
                 return
@@ -1474,13 +1592,17 @@ def gui():
             self.note.set_text("已用 " + command + " 打开 " + path + "。改完后点重新读取。")
 
         def apply_form(self, save, persist=False):
+            import threading
             try:
-                default, nets, pins, prefer_phone, metric_primary, metric_other = self.form()
+                self.devices = dump_live()
+                default, nets, pins, prefer_phone = self.form()
                 previous = os.environ.get("ROUTEEDIT_HOTPLUG")
                 if persist:
                     os.environ["ROUTEEDIT_HOTPLUG"] = "1"
                 try:
-                    build(self.devices, default, nets, pins, prefer_phone, metric_primary, metric_other)
+                    _comments, actions = build(
+                        self.devices, default, nets, pins, prefer_phone
+                    )
                 finally:
                     if persist:
                         if previous is None:
@@ -1489,43 +1611,94 @@ def gui():
                             os.environ["ROUTEEDIT_HOTPLUG"] = previous
             except PlanError as exc:
                 self.note.set_text(str(exc))
+                self.banner(str(exc), ok=False)
+                return
+            meaningful = [a for a in actions if a != "clear-rules"]
+            if not meaningful:
+                msg = (
+                    "请先在「默认上网」里选一块网卡（才会自动抢第一），"
+                    "或添加网段/单个 IP。默认仍是「不修改」且已是最优先时，ip route 可能不变。"
+                )
+                self.note.set_text(msg)
+                self.banner(msg, ok=False)
                 return
             path = saved_file() if save else tempfile.mkstemp(prefix="routeedit-", suffix=".tsv")[1]
-            write_config(path, default, nets, pins, prefer_phone, metric_primary, metric_other)
-            try:
-                if persist:
-                    note = run_root("--persist", path)
-                else:
-                    note = run_apply(path)
-            except PlanError as exc:
-                self.note.set_text(str(exc))
+            write_config(path, default, nets, pins, prefer_phone)
+            self.set_sensitive(False)
+            self.note.set_text("正在设置路由…")
+
+            def work():
+                err = None
+                note = ""
+                try:
+                    if persist:
+                        note = run_root("--persist", path)
+                    else:
+                        note = run_apply(path)
+                except PlanError as exc:
+                    err = str(exc)
                 if not save:
-                    os.unlink(path)
-                return
-            if not save:
-                os.unlink(path)
-            self.note.set_text(note or "已改好。")
-            self.refresh_current()
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+
+                def done():
+                    self.set_sensitive(True)
+                    if err:
+                        self.banner(err, ok=False)
+                    else:
+                        msg = note or "已改好。"
+                        self.banner(msg, ok=True)
+                        self.devices = dump_live()
+                        self.refresh_current()
+                        self.update_metric_preview()
+                    return False
+
+                GLib.idle_add(done)
+
+            threading.Thread(target=work, daemon=True).start()
 
         def on_reset(self, *_args):
-            if not self.confirm("去掉这个工具加的策略路由，恢复改过的优先级，并停止开机和热插拔时再套用。配置文件会清成不改默认路由。"):
+            import threading
+            if not self.confirm(
+                "去掉这个工具加的策略路由，恢复改过的优先级，并停止开机和热插拔时再套用。"
+                "配置文件会清空默认网卡与规则。"
+            ):
                 return
             if os.environ.get("ROUTEEDIT_FACTS"):
-                self.note.set_text("测试模式不能改路由。")
+                self.banner("测试模式不能改路由。", ok=False)
                 return
-            try:
-                note = run_root("--reset")
-            except PlanError as exc:
-                self.note.set_text(str(exc))
-                return
-            write_config(saved_file(), "", [], [])
-            self.clear_rows()
-            self.default_combo.set_active_id("")
-            self.phone_check.set_active(False)
-            self.metric_primary.set_value(100)
-            self.metric_other.set_value(900)
-            self.refresh_current()
-            self.note.set_text(note or "已恢复。")
+            self.set_sensitive(False)
+            self.note.set_use_markup(False)
+            self.note.set_text("正在恢复…")
+
+            def work():
+                err = None
+                note = ""
+                try:
+                    note = run_root("--reset")
+                except PlanError as exc:
+                    err = str(exc)
+
+                def done():
+                    self.set_sensitive(True)
+                    if err:
+                        self.banner(err, ok=False)
+                        return False
+                    write_config(saved_file(), "", [], [], False)
+                    self.clear_rows()
+                    self.default_combo.set_active_id("")
+                    self.phone_check.set_active(False)
+                    self.devices = dump_live()
+                    self.refresh_current()
+                    self.update_metric_preview()
+                    self.banner(note or "已恢复。", ok=True)
+                    return False
+
+                GLib.idle_add(done)
+
+            threading.Thread(target=work, daemon=True).start()
 
         def show_text(self, title, text):
             dialog = Gtk.Dialog(title=title, parent=self, flags=Gtk.DialogFlags.MODAL)

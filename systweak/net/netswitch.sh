@@ -7,10 +7,11 @@
 #
 # 自带窗口只动有线和无线。有线开关是自动连接。
 # 无线有两个开关：硬件是机身物理开关（内核只许看），软件是系统 Wi-Fi。
-# 优先级：每块网卡各自一个数字（越小越优先）。窗口里直接显示，可单独填写。
-# 「设为主网卡」只改这一块的优先级，不会把其它网卡批量改成 900。
-# 其它网卡保持连接。网段不同时各自走各自；网段相同时，数字更小的优先。
-# VPN、隧道、回环不动。主网卡断开后，下一块有线/无线会顶上。
+# 优先级：每块网卡各自一个数字（越小越优先）。可排成 100 / 200 / 300 …
+# 「设置优先级」只改当前这块，不会把其它网卡一律改成 900。
+# routeedit 选「默认上网」时自动抢第一（其它最小 metric - 1）；两边共用配置文件记 default。
+# 界面显示配置值；内核若多出约 +20000 是 NM 连通性惩罚，不是写错。
+# 其它网卡保持连接。VPN、隧道、回环不动。
 #
 # 用法：
 #   sudo netswitch                    打开窗口或终端菜单（要管理员）
@@ -201,19 +202,20 @@ usage() {
   sudo netswitch --switch all off   一键断网
   sudo netswitch --switch all on    一键恢复
   sudo netswitch --only 网卡
-  sudo netswitch --primary 网卡 [优先级]
+  sudo netswitch --primary 网卡 [优先级]   只改这一块；多块请分别设 100/200/300
   netswitch --wifi-list 网卡
   netswitch --wifi-rescan 网卡
   netswitch --wifi-connect 网卡 SSID [--hidden]
   sudo netswitch --undo
+  sudo netswitch --factory-reset    清限速+优先级+routeedit
   sudo netswitch --limit 网卡 [速率 [下行] | off]
   netswitch --install               装到 ~/.local/bin
   netswitch --uninstall
   netswitch --help
 
 请用：sudo netswitch
-用 sudo 时配置仍写回原用户的 ~/.config/systweak/。
-直接敲 netswitch 也会自动再 sudo 一次。
+优先级只改当前网卡，不会把其它一律打成 900。
+界面显示配置值；内核多出约 +20000 是 NM 连通性惩罚，不是写错。
 窗口大小：~/.config/systweak/netswitch.geom
 撤销记录：${LAST}
 EOF
@@ -323,12 +325,13 @@ link_state() {
 }
 
 # 有线/无线，一行一个：device type state autoconnect name uuid gateway primary metric
-# metric 优先用当前默认路由上的数字；没有则用连接配置里的 ipv4.route-metric；再没有为 -。
+# metric 用连接配置里的 ipv4.route-metric（我们写的 100/900），不用内核实时值
+# （NM 连通性失败时会给默认路由 +20000，看起来像 20100/29100，容易误会）。
 # 一次 nmcli 读完。逐块 device show 会在 NetworkManager 忙的时候把界面卡住。
 collect_tsv() {
 	local dev="" type="" state="" ac="" name="" uuid="" gw=""
-	local route met pdev primary metric key val wradio whw rowhw ldev lmet cfgm
-	local -A bound_uuid=() bound_name=() live_met=()
+	local route met pdev primary metric key val wradio whw rowhw cfgm
+	local -A bound_uuid=() bound_name=()
 	local bdev buuid brest bname
 	while IFS= read -r line; do
 		bdev=${line%%:*}
@@ -341,10 +344,6 @@ collect_tsv() {
 		bound_uuid[$bdev]=$buuid
 		bound_name[$bdev]=$bname
 	done < <(LC_ALL=C nmcli -t -f DEVICE,UUID,NAME connection show 2>/dev/null)
-	while IFS=$'\t' read -r ldev lmet; do
-		[[ -n "$ldev" ]] || continue
-		live_met[$ldev]=$lmet
-	done < <(live_default_metrics)
 	wradio=no
 	[[ "$(LC_ALL=C nmcli -g WIFI radio 2>/dev/null || true)" == enabled ]] && wradio=yes
 	whw=missing
@@ -379,12 +378,8 @@ collect_tsv() {
 			primary=no
 		fi
 		metric=-
-		if [[ -n "${live_met[$dev]:-}" ]]; then
-			metric=${live_met[$dev]}
-		else
-			cfgm=$(conn_route_metric "$uuid")
-			[[ -n "$cfgm" ]] && metric=$cfgm
-		fi
+		cfgm=$(conn_route_metric "$uuid")
+		[[ -n "$cfgm" ]] && metric=$cfgm
 		rowhw=-
 		[[ "$type" == wifi ]] && rowhw=$whw
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -794,24 +789,22 @@ check_priority_number() {
 	[[ "$pri" -le 99999 ]] || die "优先级要在 0 到 99999 之间。"
 }
 
-# 只改 routeedit 里的 default；metric 行若已有则更新第一个数，没有则补 metric <pri> 900（给 routeedit 用，不批量改其它网卡）。
+# 只记下 default（routeedit 优先级改为套用时自动算，不再写 metric 行）。
 sync_routeedit_choice() {
 	local dev=$1 pri=$2 cfg py
 	cfg=$(routeedit_cfg)
 	py=$(python_bin)
 	[[ -n "$py" ]] || die "没有 python3，没能写回路由配置。"
 	mkdir -p "$(dirname "$cfg")"
-	"$py" - "$cfg" "$dev" "$pri" <<'PY'
+	"$py" - "$cfg" "$dev" <<'PY'
 import pathlib, sys
-path, dev, pri = sys.argv[1:]
+path, dev = sys.argv[1:]
 file = pathlib.Path(path)
 file.parent.mkdir(parents=True, exist_ok=True)
 text = file.read_text(encoding="utf-8") if file.is_file() else ""
 lines = text.splitlines()
 out = []
 saw_default = False
-saw_metric = False
-other = "900"
 for line in lines:
     body = line.split("#", 1)[0].strip()
     parts = body.split()
@@ -821,17 +814,11 @@ for line in lines:
             saw_default = True
         continue
     if parts[:1] == ["metric"]:
-        if not saw_metric:
-            if len(parts) >= 3 and parts[2].isdigit():
-                other = parts[2]
-            out.append("metric " + pri + " " + other)
-            saw_metric = True
+        # 旧格式丢掉：routeedit 已改为自动抢第一。
         continue
     out.append(line)
 if not saw_default:
     out.append("default " + dev)
-if not saw_metric:
-    out.append("metric " + pri + " " + other)
 file.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
 }
@@ -901,14 +888,16 @@ restore_routeedit_snapshot() {
 	rm -f "$BACKUP_DIR/routeedit.tsv.snap" "$BACKUP_DIR/routeedit.absent"
 }
 
-# 只改这一块网卡的路由优先级，其它网卡数字不动。数字越小越优先。
+# 只改这一块网卡的优先级，其它网卡数字不动（才能排出 100/200/300）。
 primary_device() {
-	local dev=$1 pri=${2:-} uuid u state route now err dtype cfg target phone prefer=0 t_uuid
+	local dev=$1 pri=${2:-} uuid u state route now err dtype cfg target phone prefer=0 t_uuid cur warn=""
 	require_device "$dev"
-	if [[ -z "$pri" ]]; then
-		read_route_metrics
-		pri=$ROUTE_PRI
+	# 兼容旧用法：第三个参数（其它=900）忽略，避免误伤多网卡排列。
+	if [[ -n "${3:-}" ]]; then
+		echo "提示：不再批量改其它网卡。请给每块网卡分别设优先级（如 100、200、300）。已忽略参数：${3}" >&2
 	fi
+	read_route_metrics
+	[[ -n "$pri" ]] || pri=$ROUTE_PRI
 	check_priority_number "$pri"
 	state=$(dev_state "$dev")
 	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，不能设优先级。"
@@ -926,6 +915,13 @@ primary_device() {
 	fi
 	t_uuid=$(dev_uuid "$target")
 	[[ -n "$t_uuid" ]] || die "$target 还没有连接配置。"
+	# 提醒：其它已配置且数字更小或相同的网卡会并列/抢路由
+	while read -r u; do
+		[[ -n "$u" && "$u" != "$t_uuid" ]] || continue
+		cur=$(conn_route_metric "$u")
+		[[ -n "$cur" && "$cur" -le "$pri" ]] 2>/dev/null || continue
+		warn+=" $u=$cur"
+	done < <(list_lan_uuids)
 	backup_begin primary
 	snapshot_routeedit
 	backup_conn "$t_uuid"
@@ -965,17 +961,21 @@ primary_device() {
 		now=${route#*$'\t'}
 		[[ "$route" == "$now" ]] && now=
 	fi
+	if [[ -n "$warn" ]]; then
+		echo "注意：以下网卡优先级 ≤ $pri，可能并列或仍更优先：$warn" >&2
+		echo "若要排出先后，请分别设成例如 100、200、300。" >&2
+	fi
 	if [[ "$now" != "$target" ]]; then
-		echo "已把 $target 优先级设为 $pri。当前默认路由仍是 ${now:-没有}（可能其它网卡数字更小，或有 VPN）。" >&2
+		echo "已把 $target 优先级设为 $pri（其它网卡未改）。当前默认路由仍是 ${now:-没有}。" >&2
 	elif [[ "$target" != "$dev" ]]; then
-		echo "已记下 $dev，并给手机 USB 共享 $target 设优先级 $pri。拔掉后才是 $dev。"
+		echo "已记下 $dev；手机 USB $target 优先级 $pri（其它网卡未改）。"
 	else
 		echo "已把 $dev 优先级设为 $pri（只改这一块，其它网卡不动）。"
 		if [[ "$prefer" -eq 1 ]]; then
 			echo "手机 USB 共享优先仍开着。手机插上时会改走手机。"
 		fi
 	fi
-	echo "routeedit 默认上网记为 $dev：$(routeedit_cfg)"
+	echo "已同步 default → $dev（$(routeedit_cfg)）"
 }
 
 cmd_undo() {
@@ -1009,6 +1009,62 @@ cmd_undo() {
 	done <"$LAST"
 	rm -f "$LAST"
 	echo "已撤销最近一次${kind:-操作}。"
+}
+
+routeedit_bin() {
+	local b
+	b="${HOME}/.local/bin/routeedit"
+	if [[ -x "$b" ]]; then
+		printf '%s' "$b"
+		return 0
+	fi
+	b="$(dirname "$SELF")/routeedit.sh"
+	[[ -x "$b" || -f "$b" ]] || return 1
+	printf '%s' "$b"
+}
+
+# 恢复出厂：清限速、清网卡优先级（回自动）、清 routeedit 策略路由与配置。
+cmd_factory_reset() {
+	local u dev type re
+	echo "正在恢复出厂设置（限速 / 优先级 / 策略路由）…" >&2
+	# 1) 先清 routeedit（会 undo 备份的 metric；下面再统一清成自动）
+	re=$(routeedit_bin || true)
+	if [[ -n "$re" ]]; then
+		if [[ "$(id -u)" -eq 0 ]]; then
+			ROUTEEDIT_HOME="${NETSWITCH_HOME:-$HOME}" "$re" --reset >/dev/null 2>&1 || true
+		elif have sudo; then
+			sudo -n env ROUTEEDIT_HOME="${NETSWITCH_HOME:-$HOME}" "$re" --reset >/dev/null 2>&1 || true
+		fi
+	fi
+	# 2) 全部限速去掉
+	while IFS=: read -r dev type; do
+		case "$type" in
+			ethernet|wifi)
+				NETSWITCH_ASSUME_YES=1 limit_clear "$dev" 2>/dev/null || true
+				;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	# 3) 所有有线/无线连接的 metric / dns 优先级恢复自动（在 routeedit undo 之后）
+	while read -r u; do
+		[[ -n "$u" ]] || continue
+		LC_ALL=C nmcli connection modify "$u" \
+			ipv4.route-metric "" ipv6.route-metric "" \
+			ipv4.dns-priority 0 ipv6.dns-priority 0 \
+			ipv4.never-default no ipv6.never-default no >/dev/null 2>&1 \
+			|| LC_ALL=C nmcli connection modify "$u" \
+				ipv4.route-metric "" ipv4.dns-priority 0 ipv4.never-default no >/dev/null 2>&1 \
+			|| true
+	done < <(list_lan_uuids)
+	mkdir -p "$(dirname "$(routeedit_cfg)")"
+	cat >"$(routeedit_cfg)" <<'EOF'
+# systweak routeedit — 出厂空配置（不改默认路由）
+# 选了 default 时 routeedit 会自动抢第一（其它最小 metric - 1）
+default -
+EOF
+	reapply_lan
+	rm -f "$LAST"
+	echo "已恢复出厂：限速已清，网卡优先级已回自动，routeedit 策略路由已去掉。"
+	echo "配置模板：$(routeedit_cfg)（无 default）"
 }
 
 cmd_status() {
@@ -1633,11 +1689,11 @@ ask_primary_metrics() {
 	[[ -n "$cur" ]] || { read_route_metrics; cur=$ROUTE_PRI; }
 	if [[ -n "${DISPLAY:-}" ]] && have zenity; then
 		text=$(zenity --entry --title="优先级 - $dev" \
-			--text="只改 $dev。数字越小越优先。其它网卡不动。" \
+			--text="只改 $dev，其它网卡不动。数字越小越优先。多块请分别设 100、200、300。" \
 			--entry-text="$cur" 2>/dev/null) || return 0
 		pri=$(printf '%s' "$text" | tr -d '[:space:]')
 		if [[ ! "$pri" =~ ^[0-9]+$ ]]; then
-			zenity --error --title="优先级" --text="要填一个数字，例如 100" 2>/dev/null || true
+			zenity --error --title="优先级" --text="要填数字，例如 100" 2>/dev/null || true
 			return 0
 		fi
 		primary_device "$dev" "$pri"
@@ -1713,12 +1769,13 @@ import threading
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
 
 SELF = os.environ["NETSWITCH_SELF"]
 _HOME = os.environ.get("NETSWITCH_HOME") or os.path.expanduser("~")
 GEOM = os.path.join(_HOME, ".config", "systweak", "netswitch.geom")
-
+SORT_FILE = os.path.join(_HOME, ".config", "systweak", "netswitch.sort")
 
 def load_window_size(default_w, default_h):
     try:
@@ -2034,8 +2091,12 @@ class WifiDialog(Gtk.Dialog):
                 self.app.busy = False
                 self.working = False
                 if proc.returncode != 0:
-                    self.note.set_text((proc.stderr or proc.stdout or "没能连上").strip())
+                    err = (proc.stderr or proc.stdout or "没能连上").strip()
+                    self.note.set_text(err)
+                    self.app.toast_msg(err, ok=False)
                     return False
+                self.note.set_text("已连接 " + ssid)
+                self.app.toast_msg("已连接 " + ssid, ok=True)
                 self.load(False)
                 return False
 
@@ -2122,7 +2183,7 @@ class DeviceRow(Gtk.ListBoxRow):
         self.primary_btn = Gtk.Button.new_with_label("设置优先级")
         self.primary_btn.set_halign(Gtk.Align.START)
         self.primary_btn.set_no_show_all(True)
-        self.primary_btn.set_tooltip_text("只改这块网卡的路由优先级。数字越小越优先。其它网卡不动。")
+        self.primary_btn.set_tooltip_text("只改这块网卡的优先级。多块请分别设 100/200/300。")
         self.primary_btn.connect("clicked", self.on_primary)
 
         self.limit_btn = Gtk.Button.new_with_label("Limit")
@@ -2217,7 +2278,7 @@ class DeviceRow(Gtk.ListBoxRow):
 
     def on_primary(self, *_args):
         cur = self.current_metric()
-        dialog = Gtk.Dialog(title="优先级 - " + self.dev["device"], transient_for=self.app, flags=Gtk.DialogFlags.MODAL)
+        dialog = Gtk.Dialog(title="优先级 - " + self.dev["device"], transient_for=self.app, modal=True)
         dialog.add_button("取消", Gtk.ResponseType.CANCEL)
         dialog.add_button("应用", Gtk.ResponseType.OK)
         box = dialog.get_content_area()
@@ -2228,10 +2289,12 @@ class DeviceRow(Gtk.ListBoxRow):
         box.set_margin_end(8)
         hint = Gtk.Label(xalign=0)
         hint.set_line_wrap(True)
-        hint.set_width_chars(36)
+        hint.set_width_chars(40)
         hint.set_text(
-            "只改 " + self.dev["device"] + " 的优先级，其它网卡数字不动。"
-            "数字越小越优先。routeedit 会把默认上网记成这块网卡。"
+            "只改 " + self.dev["device"] + "，其它网卡数字不动。"
+            "数字越小越优先。多块网卡请分别设成 100、200、300 排出先后，"
+            "不要指望一次把「其它」全打成同一个数。"
+            "内核若多出约 +20000 是 NM 连通性惩罚，不是写错。"
         )
         box.pack_start(hint, False, False, 0)
         row = Gtk.Box(spacing=8)
@@ -2249,20 +2312,10 @@ class DeviceRow(Gtk.ListBoxRow):
         self.app.run_action(["--primary", self.dev["device"], str(chosen_pri)])
 
     def current_metric(self):
-        raw = self.dev.get("metric") or ""
+        raw = (self.dev.get("metric") or "").strip()
         if raw.isdigit():
             return int(raw)
-        pri = 100
-        path = os.path.join(os.environ.get("NETSWITCH_HOME") or os.path.expanduser("~"), ".config", "systweak", "routeedit.tsv")
-        if not os.path.isfile(path):
-            return pri
-        with open(path, encoding="utf-8") as handle:
-            for line in handle:
-                body = line.split("#", 1)[0].strip()
-                parts = body.split()
-                if len(parts) >= 2 and parts[0] == "metric" and parts[1].isdigit():
-                    return int(parts[1])
-        return pri
+        return 100
 
     def on_settings(self, *_args):
         cmd = ["nm-connection-editor"]
@@ -2293,7 +2346,7 @@ class LimitDialog(Gtk.Dialog):
     )
 
     def __init__(self, app, device):
-        super().__init__(title="Limit - " + device, transient_for=app, flags=Gtk.DialogFlags.MODAL)
+        super().__init__(title="Limit - " + device, transient_for=app, modal=True)
         self.app = app
         self.device = device
         self.add_button("Close", Gtk.ResponseType.CLOSE)
@@ -2416,6 +2469,8 @@ class App(Gtk.Window):
         self._closing = False
         self._saved_size = load_window_size(460, 420)
         self.set_default_size(*self._saved_size)
+        self.set_resizable(True)
+        self.set_size_request(360, 280)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.connect("configure-event", self.on_configure)
         self.connect("delete-event", self.on_delete)
@@ -2429,6 +2484,14 @@ class App(Gtk.Window):
         self.gnome_btn.set_tooltip_text("打开 GNOME 网络设置。没安装时会先询问。")
         self.gnome_btn.connect("clicked", self.on_gnome)
         header.pack_start(self.gnome_btn)
+        self.clear_limit_btn = Gtk.Button.new_with_label("一键去除限速")
+        self.clear_limit_btn.set_tooltip_text("去掉全部有线/无线网卡上的限速。")
+        self.clear_limit_btn.connect("clicked", self.on_clear_all_limits)
+        header.pack_end(self.clear_limit_btn)
+        self.reset_btn = Gtk.Button.new_with_label("恢复出厂")
+        self.reset_btn.set_tooltip_text("清限速、清优先级（回自动）、清 routeedit 策略路由。")
+        self.reset_btn.connect("clicked", self.on_factory_reset)
+        header.pack_end(self.reset_btn)
         self.set_titlebar(header)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -2436,6 +2499,16 @@ class App(Gtk.Window):
         root.set_margin_bottom(8)
         root.set_margin_start(8)
         root.set_margin_end(8)
+        self._banner_until = 0.0
+        self._banner_timer = None
+
+        # 横幅：就用这条已验证能显示的 Label，上色；不再另挂一套藏起来的控件
+        self.err = Gtk.Label(xalign=0)
+        self.err.set_line_wrap(True)
+        self.err.set_selectable(True)
+        self.err.set_no_show_all(True)
+        self.err.set_visible(False)
+        root.pack_start(self.err, False, False, 0)
 
         hint = Gtk.Label(xalign=0)
         hint.set_line_wrap(True)
@@ -2443,25 +2516,87 @@ class App(Gtk.Window):
         hint.get_style_context().add_class("dim-label")
         root.pack_start(hint, False, False, 0)
 
-        self.err = Gtk.Label(xalign=0)
-        self.err.set_line_wrap(True)
-        self.err.set_no_show_all(True)
-        self.err.set_visible(False)
-        root.pack_start(self.err, False, False, 0)
+        sort_row = Gtk.Box(spacing=8)
+        sort_row.pack_start(Gtk.Label(label="排序", xalign=0), False, False, 0)
+        self.sort_combo = Gtk.ComboBoxText()
+        self.sort_combo.append("name", "按网卡名")
+        self.sort_combo.append("metric", "按优先级（小的在前）")
+        self.sort_combo.set_active_id(self.load_sort_mode())
+        self.sort_combo.connect("changed", self.on_sort_changed)
+        sort_row.pack_start(self.sort_combo, False, False, 0)
+        root.pack_start(sort_row, False, False, 0)
 
-        frame = Gtk.Frame()
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
-        frame.add(self.listbox)
-        root.pack_start(frame, True, True, 0)
+        scroll.add(self.listbox)
+        root.pack_start(scroll, True, True, 0)
 
         self.add(root)
         self.reload()
         GLib.timeout_add_seconds(3, self.on_tick)
 
-    def set_notice(self, text):
-        self.err.set_text(text or "")
-        self.err.set_visible(bool(text))
+    def set_notice(self, text, ok=None):
+        import time
+        # reload / 定时刷新会 set_notice("")，横幅锁定期内不许清掉
+        if not text and ok is None and time.time() < self._banner_until:
+            return
+        if not text:
+            self.err.set_use_markup(False)
+            self.err.set_text("")
+            self.err.set_visible(False)
+            return
+        if ok is True or ok is False:
+            head = "设置成功" if ok else "设置失败"
+            bg = "#1b5e20" if ok else "#b71c1c"
+            self.err.set_markup(
+                '<span background="%s" foreground="#ffffff" size="x-large" weight="bold">'
+                "&#160;%s&#160;</span>"
+                % (bg, head)
+            )
+            self.err.set_visible(True)
+            return
+        self.err.set_use_markup(False)
+        self.err.set_text(text)
+        self.err.set_visible(True)
+
+    def toast_msg(self, text, ok=True):
+        import time
+        head = "设置成功" if ok else "设置失败"
+        self._banner_until = time.time() + 8
+        self.set_notice(head, ok=ok)
+        if self._banner_timer:
+            GLib.source_remove(self._banner_timer)
+        self._banner_timer = GLib.timeout_add(8000, self._banner_clear)
+        # 桌面气泡（有则发，没有也不影响横幅）
+        if shutil.which("notify-send"):
+            args = [
+                "notify-send", "-a", "netswitch", "-t", "5000",
+                "-u", "normal" if ok else "critical",
+                "--", head, head,
+            ]
+            user = os.environ.get("SUDO_USER") or ""
+            cmd = args
+            if os.geteuid() == 0 and user and user != "root":
+                cmd = ["sudo", "-u", user, "env",
+                       "DISPLAY=" + (os.environ.get("DISPLAY") or ":0"), *args]
+            try:
+                subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+            except OSError:
+                pass
+
+    def _banner_clear(self):
+        self._banner_timer = None
+        self._banner_until = 0.0
+        self.err.set_use_markup(False)
+        self.err.set_text("")
+        self.err.set_visible(False)
+        return False
 
     def on_delete(self, *_args):
         self._closing = True
@@ -2528,21 +2663,56 @@ class App(Gtk.Window):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def load_sort_mode(self):
+        try:
+            mode = open(SORT_FILE, encoding="utf-8").read().strip()
+        except OSError:
+            return "name"
+        return mode if mode in ("name", "metric") else "name"
+
+    def save_sort_mode(self, mode):
+        os.makedirs(os.path.dirname(SORT_FILE), exist_ok=True)
+        with open(SORT_FILE, "w", encoding="utf-8") as handle:
+            handle.write(mode + "\n")
+
+    def on_sort_changed(self, combo):
+        mode = combo.get_active_id() or "name"
+        self.save_sort_mode(mode)
+        self.reload()
+
+    def sort_devices(self, devices):
+        mode = self.sort_combo.get_active_id() if hasattr(self, "sort_combo") else "name"
+
+        def metric_key(dev):
+            raw = (dev.get("metric") or "").strip()
+            if raw.isdigit():
+                return (0, int(raw), dev["device"])
+            # 自动 / 空：排后面；主路由仍靠 name 次序
+            return (1, 0, dev["device"])
+
+        if mode == "metric":
+            return sorted(devices, key=metric_key)
+        return sorted(devices, key=lambda d: d["device"])
+
     def _fill(self, devices):
         self.set_notice("")
+        devices = self.sort_devices(devices or [])
         seen = set()
-        for dev in devices:
+        for index, dev in enumerate(devices):
             name = dev["device"]
             seen.add(name)
             row = self.rows.get(name)
             if row is None:
                 row = DeviceRow(self, dev)
                 self.rows[name] = row
-                self.listbox.add(row)
+                self.listbox.insert(row, index)
                 row.show_all()
                 row.apply(dev)
             else:
                 row.apply(dev)
+                # 已存在则挪到正确位置
+                self.listbox.remove(row)
+                self.listbox.insert(row, index)
         for name in list(self.rows):
             if name not in seen:
                 self.listbox.remove(self.rows.pop(name))
@@ -2563,10 +2733,13 @@ class App(Gtk.Window):
                 note = (proc.stderr or "").strip()
                 if proc.returncode != 0:
                     self.status_note = ""
-                    self.alert((proc.stderr or proc.stdout or "操作失败").strip())
+                    err = (proc.stderr or proc.stdout or "操作失败").strip()
+                    self.alert(err)
                 else:
-                    self.status_note = note
-                    self.set_notice(note)
+                    # 成功只走彩色横幅；勿写入 status_note，否则 reload 又变成灰黑小字
+                    self.status_note = ""
+                    self.set_notice("")
+                    self.toast_msg(note or "设置成功", ok=True)
                 self.reload()
                 return False
 
@@ -2575,16 +2748,30 @@ class App(Gtk.Window):
         threading.Thread(target=work, daemon=True).start()
 
     def alert(self, text):
+        # 失败也只横幅/气泡，不弹窗挡操作
+        self.set_notice("")
+        self.toast_msg(text or "操作失败", ok=False)
+
+    def on_clear_all_limits(self, *_args):
+        self.run_action(["--limit", "all", "off"])
+
+    def on_factory_reset(self, *_args):
         dialog = Gtk.MessageDialog(
-            parent=self,
-            flags=Gtk.DialogFlags.MODAL,
+            transient_for=self,
+            modal=True,
             message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.OK,
-            text="没有完成",
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text="恢复出厂设置？",
         )
-        dialog.format_secondary_text(text)
-        dialog.run()
+        dialog.format_secondary_text(
+            "会清除：全部限速、所有网卡自定义优先级（回自动）、"
+            "routeedit 策略路由与开机套用。网卡开关本身不动。"
+        )
+        response = dialog.run()
         dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+        self.run_action(["--factory-reset"])
 
     def launch_gnome(self):
         env = os.environ.copy()
@@ -2602,8 +2789,8 @@ class App(Gtk.Window):
 
     def ask_install_gnome(self):
         dialog = Gtk.MessageDialog(
-            parent=self,
-            flags=Gtk.DialogFlags.MODAL,
+            transient_for=self,
+            modal=True,
             message_type=Gtk.MessageType.QUESTION,
             buttons=Gtk.ButtonsType.OK_CANCEL,
             text="要安装 GNOME 设置吗？",
@@ -2831,13 +3018,18 @@ choose_tui() {
 			off "关网卡" \
 			primary "设置优先级" \
 			limit "限速" \
+			limitoff "一键去除限速" \
 			scan "扫描 WiFi" \
 			connect "连 WiFi" \
 			undo "撤销最近一次" \
+			factory "恢复出厂" \
 			quit "退出") || return 0
 		case "$choice" in
 		status)
 			tui_msg "$(cmd_status 2>/dev/null)"
+			;;
+		limitoff)
+			cmd_limit all off || true
 			;;
 		on)
 			dev=$(pick_device all) || continue
@@ -2851,10 +3043,14 @@ choose_tui() {
 			dev=$(pick_device all) || continue
 			cur=$(conn_route_metric "$(dev_uuid "$dev")")
 			[[ -n "$cur" ]] || { read_route_metrics; cur=$ROUTE_PRI; }
-			pri=$(tui_input "优先级（只改 $dev；数字越小越优先）" "$cur") || continue
+			pri=$(tui_input "优先级（只改 $dev；多块请分别设 100/200/300）" "$cur") || continue
 			pri=$(printf '%s' "$pri" | tr -d '[:space:]')
-			[[ "$pri" =~ ^[0-9]+$ ]] || { tui_msg "要填一个数字，例如 100"; continue; }
+			[[ "$pri" =~ ^[0-9]+$ ]] || { tui_msg "要填数字，例如 100"; continue; }
 			primary_device "$dev" "$pri" || true
+			;;
+		factory)
+			tui_yesno "恢复出厂？清限速、优先级、routeedit。" || continue
+			cmd_factory_reset || true
 			;;
 		limit)
 			dev=$(pick_device all) || continue
@@ -2981,10 +3177,11 @@ main() {
 		--primary)
 			ensure_root "$@"
 			[[ -n "${2:-}" ]] || die "用法：netswitch --primary 网卡 [优先级]"
-			if [[ -n "${4:-}" ]]; then
-				echo "提示：其它网卡优先级已不再批量改写，忽略第三个参数。" >&2
-			fi
-			primary_device "$2" "${3:-}"
+			primary_device "$2" "${3:-}" "${4:-}"
+			;;
+		--factory-reset)
+			ensure_root "$@"
+			cmd_factory_reset
 			;;
 		--wifi-list)
 			[[ -n "${2:-}" ]] || die "用法：netswitch --wifi-list 网卡"

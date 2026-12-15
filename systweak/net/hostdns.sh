@@ -510,7 +510,7 @@ choose_tui() {
 			quit "退出") || return 0
 		case "$choice" in
 		hostname)
-			name=$(tui_input "新主机名" "") || continue
+			name=$(tui_input "主机名（可直接改）" "$(current_hostname | tr -d '\r\n')") || continue
 			[[ -n "$name" ]] || continue
 			sudo "$SELF" --hostname "$name" || true
 			;;
@@ -521,15 +521,31 @@ choose_tui() {
 			dev=$(pick_active_dev) || continue
 			dns=$(tui_input "DNS（逗号分隔）" "") || continue
 			[[ -n "$dns" ]] || continue
+			keep=()
 			if tui_yesno "还用路由器下发的 DNS 吗？"; then
-				sudo "$SELF" --dns "$dev" "$dns" --keep-auto || true
+				keep=(--keep-auto)
+			fi
+			if tui_yesno "其它已连接网卡也用这个 DNS？"; then
+				while IFS=: read -r d k _s; do
+					[[ "$k" == ethernet || "$k" == wifi ]] || continue
+					active_uuid "$d" >/dev/null 2>&1 || continue
+					sudo "$SELF" --dns "$d" "$dns" "${keep[@]}" || true
+				done < <(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null)
 			else
-				sudo "$SELF" --dns "$dev" "$dns" || true
+				sudo "$SELF" --dns "$dev" "$dns" "${keep[@]}" || true
 			fi
 			;;
 		dnsauto)
 			dev=$(pick_active_dev) || continue
-			sudo "$SELF" --dns "$dev" --auto || true
+			if tui_yesno "其它已连接网卡也恢复自动 DNS？"; then
+				while IFS=: read -r d k _s; do
+					[[ "$k" == ethernet || "$k" == wifi ]] || continue
+					active_uuid "$d" >/dev/null 2>&1 || continue
+					sudo "$SELF" --dns "$d" --auto || true
+				done < <(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null)
+			else
+				sudo "$SELF" --dns "$dev" --auto || true
+			fi
 			;;
 		hostsset)
 			name=$(tui_input "域名" "") || continue
@@ -662,7 +678,7 @@ try:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    from gi.repository import GLib, Gtk
+    from gi.repository import Gdk, GLib, Gtk
 except Exception as exc:
     print("图形界面不可用：%s" % exc, file=sys.stderr)
     sys.exit(1)
@@ -710,11 +726,19 @@ class Window(Gtk.Window):
         root.set_margin_bottom(8)
         root.set_margin_start(8)
         root.set_margin_end(8)
+        self._banner_timer = None
+        self.banner_label = Gtk.Label(xalign=0)
+        self.banner_label.set_line_wrap(True)
+        self.banner_label.set_selectable(True)
+        self.banner_label.set_no_show_all(True)
+        self.banner_label.set_visible(False)
+        root.pack_start(self.banner_label, False, False, 0)
+        host_title = Gtk.Label(xalign=0)
+        host_title.set_markup("<b>主机名</b>")
         host_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.host_now = Gtk.Label(xalign=0)
-        self.host_now.set_text("现在的主机名：" + hostname_now())
         self.host_entry = Gtk.Entry()
-        self.host_entry.set_placeholder_text("新主机名")
+        self.host_entry.set_text(hostname_now())
+        self.host_entry.set_placeholder_text("主机名")
         host_btn = Gtk.Button.new_with_label("马上改主机名")
         host_btn.connect("clicked", self.on_hostname)
         undo_btn = Gtk.Button.new_with_label("还原主机名")
@@ -722,11 +746,11 @@ class Window(Gtk.Window):
         host_row.pack_start(self.host_entry, True, True, 0)
         host_row.pack_start(host_btn, False, False, 0)
         host_row.pack_start(undo_btn, False, False, 0)
-        root.pack_start(self.host_now, False, False, 0)
+        root.pack_start(host_title, False, False, 0)
         root.pack_start(host_row, False, False, 0)
         note = Gtk.Label(xalign=0)
         note.set_line_wrap(True)
-        note.set_text("主机名会立刻换成新的。已经开着的终端，提示符要新开一个窗口才变。")
+        note.set_text("输入框里是当前主机名，改完点按钮立刻生效。已经开着的终端，提示符要新开一个窗口才变。")
         note.get_style_context().add_class("dim-label")
         root.pack_start(note, False, False, 0)
         hosts_title = Gtk.Label(xalign=0)
@@ -754,79 +778,153 @@ class Window(Gtk.Window):
         root.pack_start(hosts_scroll, False, False, 0)
         root.pack_start(hosts_row, False, False, 0)
         root.pack_start(hosts_note, False, False, 0)
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        scroll.add(self.listing)
-        root.pack_start(scroll, True, True, 0)
+
+        dns_title = Gtk.Label(xalign=0)
+        dns_title.set_markup("<b>DNS</b>")
+        root.pack_start(dns_title, False, False, 0)
+        nic_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        nic_row.pack_start(Gtk.Label(label="网卡", xalign=0), False, False, 0)
+        self.dns_combo = Gtk.ComboBoxText()
+        self.dns_combo.connect("changed", self.on_dns_nic_changed)
+        nic_row.pack_start(self.dns_combo, True, True, 0)
+        refresh_btn = Gtk.Button.new_with_label("刷新")
+        refresh_btn.connect("clicked", lambda *_: self.fill_devices())
+        nic_row.pack_start(refresh_btn, False, False, 0)
+        root.pack_start(nic_row, False, False, 0)
+        self.dns_now = Gtk.Label(xalign=0)
+        self.dns_now.set_line_wrap(True)
+        self.dns_now.get_style_context().add_class("dim-label")
+        root.pack_start(self.dns_now, False, False, 0)
+        dns_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dns_entry = Gtk.Entry()
+        self.dns_entry.set_placeholder_text("1.1.1.1,8.8.8.8")
+        self.dns_ignore = Gtk.CheckButton.new_with_label("不用路由器下发的")
+        self.dns_ignore.set_active(True)
+        apply_btn = Gtk.Button.new_with_label("马上改 DNS")
+        apply_btn.connect("clicked", self.on_dns)
+        auto_btn = Gtk.Button.new_with_label("恢复自动")
+        auto_btn.connect("clicked", self.on_auto)
+        dns_row.pack_start(self.dns_entry, True, True, 0)
+        dns_row.pack_start(self.dns_ignore, False, False, 0)
+        dns_row.pack_start(apply_btn, False, False, 0)
+        dns_row.pack_start(auto_btn, False, False, 0)
+        root.pack_start(dns_row, False, False, 0)
+        self.dns_all = Gtk.CheckButton.new_with_label("其它网卡也用这个 DNS")
+        root.pack_start(self.dns_all, False, False, 0)
+        dns_hint = Gtk.Label(xalign=0)
+        dns_hint.set_line_wrap(True)
+        dns_hint.set_text(
+            "先选网卡再改。勾选「其它网卡也用这个」会给当前已连接的有线/无线一并写入。"
+            "没连上的网卡改了也不会马上生效。"
+        )
+        dns_hint.get_style_context().add_class("dim-label")
+        root.pack_start(dns_hint, False, False, 0)
+        self.dns_status = Gtk.Label(xalign=0)
+        self.dns_status.set_line_wrap(True)
+        self.dns_status.get_style_context().add_class("dim-label")
+        root.pack_start(self.dns_status, True, True, 0)
+        self._dns_rows = []
         self.add(root)
         self.fill_devices()
 
     def fill_devices(self):
-        for child in self.listing.get_children():
-            self.listing.remove(child)
-        rows = devices()
-        if not rows:
-            empty = Gtk.Label(xalign=0)
-            empty.set_text("没有正在使用的有线或无线连接。没连上的网卡改了也不会马上生效。")
-            self.listing.pack_start(empty, False, False, 0)
-            self.listing.show_all()
-            return
-        for dev, kind, state, dns in rows:
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            title = Gtk.Label(xalign=0)
+        prev = self.dns_combo.get_active_id() or ""
+        self._dns_rows = devices()
+        self.dns_combo.remove_all()
+        for dev, kind, state, dns in self._dns_rows:
             kind_text = "有线" if kind == "ethernet" else "无线"
-            title.set_markup("<b>%s</b>  %s  %s" % (dev, kind_text, state))
-            now = Gtk.Label(xalign=0)
-            now.set_text("正在用的 DNS：" + dns)
-            now.get_style_context().add_class("dim-label")
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            entry = Gtk.Entry()
-            entry.set_placeholder_text("1.1.1.1,8.8.8.8")
-            ignore = Gtk.CheckButton.new_with_label("不用路由器下发的")
-            ignore.set_active(True)
-            apply_btn = Gtk.Button.new_with_label("马上改 DNS")
-            auto_btn = Gtk.Button.new_with_label("恢复自动")
-            apply_btn.connect("clicked", self.on_dns, dev, entry, ignore)
-            auto_btn.connect("clicked", self.on_auto, dev)
-            row.pack_start(entry, True, True, 0)
-            row.pack_start(ignore, False, False, 0)
-            row.pack_start(apply_btn, False, False, 0)
-            row.pack_start(auto_btn, False, False, 0)
-            box.pack_start(title, False, False, 0)
-            box.pack_start(now, False, False, 0)
-            box.pack_start(row, False, False, 0)
-            self.listing.pack_start(box, False, False, 0)
-        self.listing.show_all()
+            self.dns_combo.append(dev, "%s  %s  %s" % (dev, kind_text, state))
+        if not self._dns_rows:
+            self.dns_now.set_text("没有正在使用的有线或无线连接。")
+            self.dns_entry.set_text("")
+            self.dns_status.set_text("")
+            return
+        if prev and any(dev == prev for dev, *_ in self._dns_rows):
+            self.dns_combo.set_active_id(prev)
+        else:
+            self.dns_combo.set_active(0)
+        self.on_dns_nic_changed()
+        lines = []
+        for dev, kind, state, dns in self._dns_rows:
+            kind_text = "有线" if kind == "ethernet" else "无线"
+            lines.append("%s（%s）正在用：%s" % (dev, kind_text, dns))
+        self.dns_status.set_text("各网卡现状：\n" + "\n".join(lines))
+
+    def on_dns_nic_changed(self, *_args):
+        dev = self.dns_combo.get_active_id() or ""
+        for name, _kind, _state, dns in self._dns_rows:
+            if name == dev:
+                self.dns_now.set_text("正在用的 DNS：" + dns)
+                # 输入框预填当前值，方便改；「没有」则清空
+                if dns and dns != "（没有）":
+                    self.dns_entry.set_text(dns.replace(" ", ","))
+                else:
+                    self.dns_entry.set_text("")
+                return
+        self.dns_now.set_text("正在用的 DNS：（未选网卡）")
+
+    def dns_targets(self, primary):
+        if not self.dns_all.get_active():
+            return [primary]
+        names = [dev for dev, *_ in self._dns_rows]
+        if primary in names:
+            names = [primary] + [n for n in names if n != primary]
+        return names
 
     def tell(self, text, error=False):
-        dialog = Gtk.MessageDialog(
-            parent=self,
-            modal=True,
-            message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text="没有改成" if error else "已经改好",
+        ok = not error
+        head = "设置成功" if ok else "设置失败"
+        bg = "#1b5e20" if ok else "#b71c1c"
+        self.banner_label.set_markup(
+            '<span background="%s" foreground="#ffffff" size="x-large" weight="bold">'
+            "&#160;%s&#160;</span>"
+            % (bg, head)
         )
-        dialog.format_secondary_text(text or "")
-        dialog.run()
-        dialog.destroy()
+        self.banner_label.set_visible(True)
+        if self._banner_timer:
+            GLib.source_remove(self._banner_timer)
+        self._banner_timer = GLib.timeout_add(8000, self._banner_clear)
+        if shutil.which("notify-send"):
+            args = [
+                "notify-send", "-a", "hostdns", "-t", "5000",
+                "-u", "normal" if ok else "critical",
+                "--", head, head,
+            ]
+            user = os.environ.get("SUDO_USER") or ""
+            cmd = args
+            if os.geteuid() == 0 and user and user != "root":
+                cmd = ["sudo", "-u", user, "env",
+                       "DISPLAY=" + (os.environ.get("DISPLAY") or ":0"), *args]
+            try:
+                subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+            except OSError:
+                pass
+
+    def _banner_clear(self):
+        self._banner_timer = None
+        self.banner_label.set_use_markup(False)
+        self.banner_label.set_text("")
+        self.banner_label.set_visible(False)
+        return False
 
     def on_hostname(self, *_args):
         name = self.host_entry.get_text().strip()
         if not name:
-            self.tell("先填写新主机名。", True)
+            self.tell("先填写主机名。", True)
             return
         code, text = root_cmd(["--hostname", name])
         self.tell(text, code != 0)
         if code == 0:
-            self.host_now.set_text("现在的主机名：" + hostname_now())
+            self.host_entry.set_text(hostname_now())
             self.hosts_buf.set_text(read_hosts())
 
     def on_undo(self, *_args):
         code, text = root_cmd(["--undo"])
         self.tell(text, code != 0)
         if code == 0:
-            self.host_now.set_text("现在的主机名：" + hostname_now())
+            self.host_entry.set_text(hostname_now())
             self.hosts_buf.set_text(read_hosts())
 
     def hosts_text(self):
@@ -845,24 +943,42 @@ class Window(Gtk.Window):
         if code == 0:
             self.hosts_buf.set_text(read_hosts())
 
-    def on_dns(self, _btn, dev, entry, ignore):
-        dns = entry.get_text().strip()
+    def on_dns(self, *_args):
+        dev = self.dns_combo.get_active_id() or ""
+        if not dev:
+            self.tell("先选择网卡。", True)
+            return
+        dns = self.dns_entry.get_text().strip()
         if not dns:
             self.tell("先填写 DNS。", True)
             return
-        args = ["--dns", dev, dns]
-        if not ignore.get_active():
-            args.append("--keep-auto")
-        code, text = root_cmd(args)
-        self.tell(text, code != 0)
-        if code == 0:
-            self.fill_devices()
+        texts = []
+        failed = False
+        for name in self.dns_targets(dev):
+            args = ["--dns", name, dns]
+            if not self.dns_ignore.get_active():
+                args.append("--keep-auto")
+            code, text = root_cmd(args)
+            texts.append(text or name)
+            if code != 0:
+                failed = True
+        self.tell("\n".join(texts), failed)
+        self.fill_devices()
 
-    def on_auto(self, _btn, dev):
-        code, text = root_cmd(["--dns", dev, "--auto"])
-        self.tell(text, code != 0)
-        if code == 0:
-            self.fill_devices()
+    def on_auto(self, *_args):
+        dev = self.dns_combo.get_active_id() or ""
+        if not dev:
+            self.tell("先选择网卡。", True)
+            return
+        texts = []
+        failed = False
+        for name in self.dns_targets(dev):
+            code, text = root_cmd(["--dns", name, "--auto"])
+            texts.append(text or name)
+            if code != 0:
+                failed = True
+        self.tell("\n".join(texts), failed)
+        self.fill_devices()
 
     def on_delete(self, *_args):
         self._closing = True

@@ -13,7 +13,7 @@
 #   <Alt><Shift>e          nautilus
 #   <Alt><Shift>w          gnome-system-monitor
 #   <Alt><Shift>r          firefox
-#   <Alt><Shift>s          flameshot gui（银河麒麟改为麒麟截图）
+#   <Alt><Shift>s          flameshot gui（银河麒麟改为 kylin-screenshot）
 #   <Super>l               i3lock-fancy
 #   <Super>a               xfce4-appfinder
 #   <Alt>F1                xfce4-popup-whiskermenu
@@ -54,13 +54,25 @@ pkg_installed() {
 	dpkg-query -W -f '${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
 }
 
+is_kylin() {
+	local blob
+	[[ -r /etc/os-release ]] || return 1
+	blob=$(grep -E '^(ID|ID_LIKE|NAME|PRETTY_NAME)=' /etc/os-release || true)
+	printf '%s' "$blob" | grep -Eqi 'kylin|麒麟'
+}
+
 install_packages() {
-	local missing=() pkg
+	local missing=() pkg list
 	if [[ "${INSTALL_PACKAGES}" != "1" ]]; then
 		echo "软件包开关是关的，跳过。"
 		return 0
 	fi
-	for pkg in $PACKAGES; do
+	list=$PACKAGES
+	# 银河麒麟截图只要 kylin-screenshot（带横杠），没有就装仓库里的包
+	if is_kylin; then
+		list="$list kylin-screenshot"
+	fi
+	for pkg in $list; do
 		if pkg_installed "$pkg"; then
 			echo "已安装  ${pkg}"
 		else
@@ -73,7 +85,27 @@ install_packages() {
 	fi
 	echo "正在安装：${missing[*]}"
 	apt-get update
-	apt-get install -y "${missing[@]}"
+	# 麒麟上若包名偶有差异，先试装；失败再 apt-cache 搜一次
+	if ! apt-get install -y "${missing[@]}"; then
+		local retry=() name cand
+		for name in "${missing[@]}"; do
+			if pkg_installed "$name"; then
+				continue
+			fi
+			if [[ "$name" == "kylin-screenshot" ]]; then
+				cand=$(apt-cache search --names-only '^kylin-screenshot$' 2>/dev/null | awk '{print $1; exit}')
+				[[ -n "$cand" ]] || cand=$(apt-cache search kylin-screenshot 2>/dev/null | awk '$1 ~ /kylin-screenshot/{print $1; exit}')
+				if [[ -n "$cand" ]]; then
+					retry+=("$cand")
+					continue
+				fi
+			fi
+			retry+=("$name")
+		done
+		if [[ ${#retry[@]} -gt 0 ]]; then
+			apt-get install -y "${retry[@]}"
+		fi
+	fi
 }
 
 # 已安装的文件和仓库内容不一致时返回 0。只比内容，权限不同不算。
