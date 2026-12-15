@@ -12,8 +12,13 @@
 #   ./wifi-ctrl.sh reconnect [网卡]     断开后连回当前网络
 #   ./wifi-ctrl.sh reapply [网卡]       续租 DHCP / 让已改的配置即时生效
 #   ./wifi-ctrl.sh test [网卡]          连通性测试
+#   ./wifi-ctrl.sh limit [网卡]               查看限速
+#   ./wifi-ctrl.sh limit [网卡] 1mbps         上下行都限 1 MB/s（真网速）
+#   ./wifi-ctrl.sh limit [网卡] 1mbps 2mbps   上行 1MB/s，下行 2MB/s
+#   ./wifi-ctrl.sh limit [网卡] off           取消限速
 #   -h, --help
-# 注意：radio/up/down/reconnect 需要 root（自动 sudo）；status/scan 的读取不需要。
+# 注意：radio/up/down/reconnect/limit 需要 root（自动 sudo）；status/scan 的读取不需要。
+# 限速用 tc，重启后失效。mbps/kbps=真网速；mbit/kbit 或 mb/kb=运营商带宽。
 # 交互总入口是同目录的 ./net.sh。本脚本无参数时仍是无线控制菜单。
 set -u
 
@@ -24,7 +29,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROG="$(basename "$0")"
 
 usage() {
-	sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 wifi_radio_state() {
@@ -128,6 +133,51 @@ do_test() {
 	net_connectivity_test "$dev"
 }
 
+# limit [网卡] [速率|off] [下行速率]
+do_limit() {
+	local given="" up="" down="" a
+	local -a args=()
+	for a in "$@"; do
+		case "$a" in
+			-y|--yes) NET_ASSUME_YES=1 ;;
+			*) args+=("$a") ;;
+		esac
+	done
+	set -- "${args[@]}"
+	if [ $# -eq 0 ]; then
+		net_limit_menu wifi
+		return $?
+	fi
+	if net_parse_rate "${1:-}" 2>/dev/null || [[ "${1:-}" =~ ^(off|clear|0)$ ]]; then
+		given=""
+		up="$1"
+		down="${2:-}"
+	else
+		given="$1"
+		up="${2:-}"
+		down="${3:-}"
+	fi
+	local dev
+	dev=$(net_pick_device wifi "$given") || return 1
+	if [ -z "$up" ]; then
+		if tty -s; then
+			net_limit_menu wifi "$dev"
+		else
+			net_limit_show "$dev"
+		fi
+		return $?
+	fi
+	case "$up" in
+		off|clear|0|OFF|CLEAR)
+			net_confirm "确认取消 $dev 的限速？" || return 1
+			net_limit_clear "$dev"
+			;;
+		*)
+			net_limit_set "$dev" "$up" "$down"
+			;;
+	esac
+}
+
 ##################################### 菜单 #########################################
 
 menu_scan_connect() {
@@ -171,6 +221,7 @@ menu() {
 		printf '  6) 重新连接\n'
 		printf '  7) 续租 DHCP / 配置即时生效\n'
 		printf '  8) 连通性测试\n'
+		printf '  9) 限速（默认 MB/s 真网速）\n'
 		printf '  q) 退出\n'
 		local choice
 		read -r -p "请选择（空回车退出）: " choice </dev/tty || true
@@ -183,6 +234,7 @@ menu() {
 			6) do_reconnect ;;
 			7) do_reapply ;;
 			8) do_test ;;
+			9) do_limit ;;
 			''|q|Q) exit 0 ;;
 			*) net_warn "无效选择: $choice" ;;
 		esac
@@ -205,6 +257,7 @@ main() {
 		reconnect) shift; do_reconnect "$@" ;;
 		reapply)   shift; do_reapply "$@" ;;
 		test)      shift; do_test "$@" ;;
+		limit)     shift; do_limit "$@" ;;
 		*) net_err "未知参数: $1"; echo; usage; exit 1 ;;
 	esac
 }

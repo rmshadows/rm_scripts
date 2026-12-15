@@ -43,10 +43,20 @@ net_require_nm() {
 	return 0
 }
 
-# 以 root 执行；非 root 时自动 sudo
+# 免密 sudo 是否可用（deploy 的 sudoers 放行了 tc/ip，不一定放行 true）。
+net_sudo_n_ok() {
+	command -v sudo >/dev/null 2>&1 || return 1
+	sudo -n /sbin/tc -V >/dev/null 2>&1 && return 0
+	sudo -n /usr/sbin/tc -V >/dev/null 2>&1 && return 0
+	sudo -n true >/dev/null 2>&1
+}
+
+# 以 root 执行。先试免密 sudo -n，避免每次弹密码；不行再交互 sudo。
 net_run_root() {
 	if [ "$(id -u)" -eq 0 ]; then
 		"$@"
+	elif net_sudo_n_ok; then
+		sudo -n "$@"
 	else
 		sudo "$@"
 	fi
@@ -697,6 +707,412 @@ net_wifi_scan() {
 	net_info "共 ${#_NET_SCAN[@]} 个网络"
 }
 
+##################################### 限速（tc，重启后失效） #######################
+
+# 状态目录：系统共享，GUI/CLI/root 都能读到同一份；旧的用户 runtime 目录仅作回退。
+NET_LIMIT_DIR_SHARED="/run/systweak-net-limit"
+NET_LIMIT_DIR_USER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systweak-net-limit"
+NET_LIMIT_DIR="$NET_LIMIT_DIR_SHARED"
+
+net_tc_bin() {
+	if command -v tc >/dev/null 2>&1; then
+		command -v tc
+	elif [ -x /sbin/tc ]; then
+		printf '%s' /sbin/tc
+	elif [ -x /usr/sbin/tc ]; then
+		printf '%s' /usr/sbin/tc
+	else
+		return 1
+	fi
+}
+
+net_require_tc() {
+	if ! net_tc_bin >/dev/null; then
+		net_err "未找到 tc（iproute2）。安装：sudo apt install iproute2"
+		return 1
+	fi
+	return 0
+}
+
+# ifb 名最长 15。前面加 i，避免和原网卡名冲突。
+net_limit_ifb_name() {
+	printf '%.15s' "i$1"
+}
+
+# 把用户写的速率变成 tc 用的字符串，以及换算成 kbit 整数（算 burst）。
+# 支持：1mbps / 500kbps（字节每秒，真网速，如下载速度）
+#       8mbit / 8mb / 500kbit / 500kb（比特每秒，运营商带宽）
+# 结果：NET_RATE_TC（如 1mbps）、NET_RATE_KBIT（整数）、NET_RATE_HUMAN
+NET_RATE_TC=""; NET_RATE_KBIT=0; NET_RATE_HUMAN=""
+net_parse_rate() {
+	local raw="${1:-}" num unit
+	NET_RATE_TC=""; NET_RATE_KBIT=0; NET_RATE_HUMAN=""
+	raw=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+	[ -n "$raw" ] || return 1
+	case "$raw" in
+		*[!0-9.kmbitps]*) return 1 ;;
+	esac
+	if ! [[ "$raw" =~ ^([0-9]+(\.[0-9]+)?)([a-z]+)$ ]]; then
+		return 1
+	fi
+	num="${BASH_REMATCH[1]}"
+	unit="${BASH_REMATCH[3]}"
+	case "$unit" in
+		kb|k|kbit)
+			NET_RATE_TC="${num}kbit"
+			NET_RATE_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n+0.5}')
+			NET_RATE_HUMAN="${num} Kbit/s（带宽）"
+			;;
+		mb|m|mbit)
+			NET_RATE_TC="${num}mbit"
+			NET_RATE_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*1000+0.5}')
+			NET_RATE_HUMAN="${num} Mbit/s（带宽）"
+			;;
+		kbps)
+			NET_RATE_TC="${num}kbps"
+			NET_RATE_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*8+0.5}')
+			NET_RATE_HUMAN="${num} KB/s（真网速）"
+			;;
+		mbps)
+			NET_RATE_TC="${num}mbps"
+			NET_RATE_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*8000+0.5}')
+			NET_RATE_HUMAN="${num} MB/s（真网速）"
+			;;
+		*) return 1 ;;
+	esac
+	[ "$NET_RATE_KBIT" -ge 1 ] 2>/dev/null || return 1
+	return 0
+}
+
+net_limit_burst() {
+	local kbit="$1" b
+	b=$((kbit / 8))
+	[ "$b" -lt 32 ] && b=32
+	[ "$b" -gt 2048 ] && b=2048
+	printf '%skbit' "$b"
+}
+
+net_limit_state_basename() {
+	printf '%s' "$(printf '%s' "$1" | tr '/ ' '__')"
+}
+
+net_limit_state_file() {
+	printf '%s/%s' "$NET_LIMIT_DIR_SHARED" "$(net_limit_state_basename "$1")"
+}
+
+net_limit_state_file_user() {
+	printf '%s/%s' "$NET_LIMIT_DIR_USER" "$(net_limit_state_basename "$1")"
+}
+
+# 从一行 tc qdisc 里抠 rate，归一成 tc 单位串（如 8mbit / 1mbps）。
+net_limit_parse_tc_rate() {
+	local line=$1 num unit
+	NET_TC_RATE=""
+	[[ "$line" =~ rate[[:space:]]+([0-9]+(\.[0-9]+)?)([KMGkmg]?[Bb]it|[KkMm]bps) ]] || return 1
+	num="${BASH_REMATCH[1]}"
+	unit=$(printf '%s' "${BASH_REMATCH[3]}" | tr '[:upper:]' '[:lower:]')
+	case "$unit" in
+		bit) NET_TC_RATE="${num}bit" ;;
+		kbit) NET_TC_RATE="${num}kbit" ;;
+		mbit) NET_TC_RATE="${num}mbit" ;;
+		gbit)
+			NET_TC_RATE=$(awk -v n="$num" 'BEGIN{printf "%gmbit", n*1000}')
+			;;
+		kbps) NET_TC_RATE="${num}kbps" ;;
+		mbps) NET_TC_RATE="${num}mbps" ;;
+		*) return 1 ;;
+	esac
+	return 0
+}
+
+# 没有状态文件时，直接读内核里的 tc（不论谁设的）。
+net_limit_probe_tc() {
+	local dev=$1 tcbin ifb root_line ifb_line
+	NET_LIMIT_UP=""; NET_LIMIT_DOWN=""; NET_LIMIT_IFB=""; NET_LIMIT_SOURCE=""
+	net_require_tc || return 1
+	tcbin=$(net_tc_bin)
+	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	[[ "$root_line" == *tbf* ]] || return 1
+	net_limit_parse_tc_rate "$root_line" || return 1
+	NET_LIMIT_UP="$NET_TC_RATE"
+	ifb=$(net_limit_ifb_name "$dev")
+	if [ -d "/sys/class/net/$ifb" ]; then
+		ifb_line=$("$tcbin" qdisc show dev "$ifb" root 2>/dev/null | head -1 || true)
+		if [[ "$ifb_line" == *tbf* ]] && net_limit_parse_tc_rate "$ifb_line"; then
+			NET_LIMIT_DOWN="$NET_TC_RATE"
+			NET_LIMIT_IFB="$ifb"
+		fi
+	fi
+	if [ -z "$NET_LIMIT_DOWN" ]; then
+		# ingress police 时 filter 里才有 rate；这里至少标出有 ingress。
+		if "$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | grep -q ingress; then
+			NET_LIMIT_DOWN="${NET_LIMIT_UP}"
+		fi
+	fi
+	NET_LIMIT_SOURCE=tc
+	return 0
+}
+
+net_limit_read_state() {
+	local f
+	NET_LIMIT_UP=""; NET_LIMIT_DOWN=""; NET_LIMIT_IFB=""
+	LIMIT_UP=""; LIMIT_DOWN=""; LIMIT_IFB=""
+	NET_LIMIT_SOURCE=""
+	for f in "$(net_limit_state_file "$1")" "$(net_limit_state_file_user "$1")"; do
+		[ -f "$f" ] || continue
+		# shellcheck disable=SC1090
+		. "$f"
+		NET_LIMIT_UP="${NET_LIMIT_UP:-${LIMIT_UP:-}}"
+		NET_LIMIT_DOWN="${NET_LIMIT_DOWN:-${LIMIT_DOWN:-}}"
+		NET_LIMIT_IFB="${NET_LIMIT_IFB:-${LIMIT_IFB:-}}"
+		if [ -n "$NET_LIMIT_UP" ] || [ -n "$NET_LIMIT_DOWN" ]; then
+			NET_LIMIT_SOURCE=state
+			return 0
+		fi
+	done
+	return 1
+}
+
+net_limit_live_tbf() {
+	local tcbin
+	tcbin=$(net_tc_bin) || return 1
+	"$tcbin" qdisc show dev "$1" root 2>/dev/null | grep -q tbf
+}
+
+# 优先读本工具状态（且内核仍有 tbf）；否则探测 tc（GUI/CLI 哪边设的都能看到）。
+net_limit_current() {
+	local up down ifb
+	if net_limit_read_state "$1"; then
+		up=$NET_LIMIT_UP; down=$NET_LIMIT_DOWN; ifb=$NET_LIMIT_IFB
+		if net_limit_live_tbf "$1"; then
+			NET_LIMIT_UP=$up; NET_LIMIT_DOWN=$down; NET_LIMIT_IFB=$ifb
+			NET_LIMIT_SOURCE=state
+			return 0
+		fi
+		NET_LIMIT_UP=""; NET_LIMIT_DOWN=""; NET_LIMIT_IFB=""; NET_LIMIT_SOURCE=""
+	fi
+	net_limit_probe_tc "$1"
+}
+
+net_limit_write_state() {
+	local dev="$1" up="$2" down="$3" ifb="${4:-}" body
+	body=$(cat <<EOF
+LIMIT_UP='$up'
+LIMIT_DOWN='$down'
+LIMIT_IFB='$ifb'
+NET_LIMIT_UP='$up'
+NET_LIMIT_DOWN='$down'
+NET_LIMIT_IFB='$ifb'
+EOF
+)
+	# 共享目录需要 root；写得进就写，并同步一份到用户目录方便无 root 时也能看到自己设的。
+	if [ "$(id -u)" -eq 0 ]; then
+		mkdir -p "$NET_LIMIT_DIR_SHARED"
+		chmod 755 "$NET_LIMIT_DIR_SHARED" 2>/dev/null || true
+		printf '%s\n' "$body" >"$(net_limit_state_file "$dev")"
+		chmod 644 "$(net_limit_state_file "$dev")" 2>/dev/null || true
+	elif net_sudo_n_ok; then
+		# 共享目录一般由 netswitch --limit-root 写入；这里尽量同步。
+		sudo -n mkdir -p "$NET_LIMIT_DIR_SHARED" 2>/dev/null || true
+		printf '%s\n' "$body" | sudo -n tee "$(net_limit_state_file "$dev")" >/dev/null 2>/dev/null || true
+		sudo -n chmod 644 "$(net_limit_state_file "$dev")" 2>/dev/null || true
+	fi
+	mkdir -p "$NET_LIMIT_DIR_USER" 2>/dev/null || true
+	printf '%s\n' "$body" >"$(net_limit_state_file_user "$dev")" 2>/dev/null || true
+}
+
+net_limit_clear_state() {
+	local dev=$1
+	rm -f "$(net_limit_state_file_user "$dev")" 2>/dev/null || true
+	if [ "$(id -u)" -eq 0 ]; then
+		rm -f "$(net_limit_state_file "$dev")" 2>/dev/null || true
+	elif net_sudo_n_ok; then
+		sudo -n rm -f "$(net_limit_state_file "$dev")" 2>/dev/null || true
+	else
+		rm -f "$(net_limit_state_file "$dev")" 2>/dev/null || true
+	fi
+}
+
+# 打印当前限速。先看本工具状态，没有则读 tc；再对照 tc 原文。
+net_limit_show() {
+	local dev="$1" tcbin root_line ingress_line up="（无）" down="（无）" ifb="" src=""
+	net_require_tc || return 1
+	tcbin=$(net_tc_bin)
+	if net_limit_current "$dev"; then
+		up="${NET_LIMIT_UP:-（无）}"
+		down="${NET_LIMIT_DOWN:-（无）}"
+		ifb="${NET_LIMIT_IFB:-}"
+		src="${NET_LIMIT_SOURCE:-}"
+	fi
+	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	ingress_line=$("$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | head -1 || true)
+	net_section "限速（$dev）"
+	printf '  上行（本机发出）: %s\n' "$up"
+	printf '  下行（进入本机）: %s\n' "$down"
+	[ -n "$ifb" ] && printf '  下行辅助网卡  : %s\n' "$ifb"
+	[ -n "$src" ] && printf '  来源            : %s\n' "$src"
+	printf '  tc root         : %s\n' "${root_line:-（无）}"
+	printf '  tc ingress      : %s\n' "${ingress_line:-（无）}"
+	printf '  说明            : 重启后失效。mbps=MB/s 真网速；mbit=运营商带宽\n'
+}
+
+# 清掉本工具加在这块网卡上的限速。
+net_limit_clear() {
+	local dev="$1" tcbin ifb=""
+	net_require_tc || return 1
+	tcbin=$(net_tc_bin)
+	if net_limit_read_state "$dev"; then
+		ifb="${NET_LIMIT_IFB:-}"
+	fi
+	[ -z "$ifb" ] && ifb=$(net_limit_ifb_name "$dev")
+
+	net_run_root "$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+	net_run_root "$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+	net_run_root "$tcbin" qdisc del dev "$dev" root 2>/dev/null || true
+	if [ -n "$ifb" ] && [ -d "/sys/class/net/$ifb" ]; then
+		net_run_root "$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+		net_run_root ip link set "$ifb" down 2>/dev/null || true
+		net_run_root ip link delete "$ifb" type ifb 2>/dev/null || true
+	fi
+	net_limit_clear_state "$dev"
+	net_ok "已清除 $dev 的限速"
+}
+
+# 设置限速。$2=上行速率；$3=下行速率（可空=与上行相同）。
+net_limit_set() {
+	local dev="$1" up_raw="$2" down_raw="${3:-}"
+	local tcbin up_tc down_tc up_kbit down_kbit up_human down_human
+	local burst_up burst_down ifb filter_ok=0
+
+	net_require_tc || return 1
+	tcbin=$(net_tc_bin)
+	[ -d "/sys/class/net/$dev" ] || { net_err "没有网卡 $dev"; return 1; }
+
+	net_parse_rate "$up_raw" || {
+		net_err "上行速率不合法：$up_raw（例：1mbps、500kbps、8mbit）"
+		return 1
+	}
+	up_tc="$NET_RATE_TC"; up_kbit="$NET_RATE_KBIT"; up_human="$NET_RATE_HUMAN"
+
+	if [ -z "$down_raw" ]; then
+		down_raw="$up_raw"
+	fi
+	net_parse_rate "$down_raw" || {
+		net_err "下行速率不合法：$down_raw（例：20mb、1mb）"
+		return 1
+	}
+	down_tc="$NET_RATE_TC"; down_kbit="$NET_RATE_KBIT"; down_human="$NET_RATE_HUMAN"
+
+	burst_up=$(net_limit_burst "$up_kbit")
+	burst_down=$(net_limit_burst "$down_kbit")
+	ifb=$(net_limit_ifb_name "$dev")
+
+	{
+		echo "上行（发出）|（见当前 tc）|$up_human"
+		echo "下行（进入）|（见当前 tc）|$down_human"
+		echo "实现|tc tbf + ifb/ingress|$ifb"
+	} | net_preview "网卡 $dev 限速（重启后失效，不改 NetworkManager 配置）"
+
+	net_ssh_guard "$dev"
+	net_confirm "确认对 $dev 限速？上行 $up_human，下行 $down_human" || return 1
+
+	# 先清掉旧的，再加新的，避免叠加。
+	net_run_root "$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+	net_run_root "$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+	net_run_root "$tcbin" qdisc del dev "$dev" root 2>/dev/null || true
+	if [ -d "/sys/class/net/$ifb" ]; then
+		net_run_root "$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+		net_run_root ip link set "$ifb" down 2>/dev/null || true
+		net_run_root ip link delete "$ifb" type ifb 2>/dev/null || true
+	fi
+
+	# 上行：本机发出方向。
+	if ! net_run_root "$tcbin" qdisc replace dev "$dev" root handle 1: tbf \
+		rate "$up_tc" burst "$burst_up" latency 400ms; then
+		net_err "设置上行限速失败"
+		return 1
+	fi
+
+	# 下行：优先 ifb 整形；没有 ifb 就用 ingress police（超速直接丢）。
+	if net_run_root modprobe ifb 2>/dev/null; then
+		:
+	fi
+	if net_run_root ip link add "$ifb" type ifb 2>/dev/null \
+		|| [ -d "/sys/class/net/$ifb" ]; then
+		net_run_root ip link set "$ifb" up || true
+		if net_run_root "$tcbin" qdisc replace dev "$dev" handle ffff: ingress \
+			&& net_run_root "$tcbin" filter add dev "$dev" parent ffff: protocol all u32 \
+				match u32 0 0 action mirred egress redirect dev "$ifb" \
+			&& net_run_root "$tcbin" qdisc replace dev "$ifb" root handle 1: tbf \
+				rate "$down_tc" burst "$burst_down" latency 400ms; then
+			filter_ok=1
+		else
+			net_warn "ifb 下行整形没加上，改用 ingress police（超速会丢包）"
+			net_run_root "$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+			net_run_root "$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+			net_run_root "$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+			net_run_root ip link set "$ifb" down 2>/dev/null || true
+			net_run_root ip link delete "$ifb" type ifb 2>/dev/null || true
+			ifb=""
+		fi
+	fi
+
+	if [ "$filter_ok" -ne 1 ]; then
+		if net_run_root "$tcbin" qdisc replace dev "$dev" handle ffff: ingress \
+			&& net_run_root "$tcbin" filter add dev "$dev" parent ffff: protocol all u32 \
+				match u32 0 0 police rate "$down_tc" burst "$burst_down" drop flowid :1; then
+			:
+		else
+			net_warn "下行限速失败，仅上行生效（$up_human）"
+			down_human="（未设置）"
+			down_tc=""
+		fi
+		ifb=""
+	fi
+
+	net_limit_write_state "$dev" "$up_tc" "${down_tc:-}" "$ifb"
+	net_ok "已限速 $dev：上行 $up_human，下行 ${down_human}"
+	net_limit_show "$dev"
+}
+
+# 交互菜单：查看 / 设置 / 取消限速
+net_limit_menu() {
+	local kind="$1" given="${2:-}" dev cur choice up_raw down_raw
+	dev=$(net_pick_device "$kind" "$given") || return 1
+	while true; do
+		net_limit_show "$dev" || true
+		printf '\n  1) 设置限速（上下行相同）\n'
+		printf '  2) 分别设置上行 / 下行\n'
+		printf '  3) 取消限速\n'
+		printf '  q) 返回\n'
+		read -r -p "请选择（空回车返回）: " choice </dev/tty || true
+		case "$choice" in
+			1)
+				net_ask "速率（例 1mbps=1MB/s 真网速；8mbit=带宽）" "1mbps"
+				up_raw="$NET_ASK"
+				net_parse_rate "$up_raw" || { net_warn "速率不合法"; continue; }
+				net_limit_set "$dev" "$up_raw" || true
+				;;
+			2)
+				net_ask "上行（例 1mbps）" "1mbps"
+				up_raw="$NET_ASK"
+				net_ask "下行（例 2mbps）" "2mbps"
+				down_raw="$NET_ASK"
+				net_parse_rate "$up_raw" && net_parse_rate "$down_raw" || {
+					net_warn "速率不合法"; continue
+				}
+				net_limit_set "$dev" "$up_raw" "$down_raw" || true
+				;;
+			3)
+				net_confirm "确认取消 $dev 的限速？" || continue
+				net_limit_clear "$dev" || true
+				;;
+			''|q|Q) return 0 ;;
+			*) net_warn "无效选择: $choice" ;;
+		esac
+	done
+}
+
 ##################################### 状态展示 / 测试 ##############################
 
 # 网卡状态详情
@@ -733,6 +1149,10 @@ net_show_status() {
 		printf '  自动连接: %s   优先级: %s\n' \
 			"$(net_con_val "${v[5]}" connection.autoconnect)" \
 			"$(net_con_val "${v[5]}" connection.autoconnect-priority)"
+	fi
+	if net_limit_current "$dev" 2>/dev/null; then
+		printf '  限速   : 上行 %s  下行 %s\n' \
+			"${NET_LIMIT_UP:-（无）}" "${NET_LIMIT_DOWN:-（无）}"
 	fi
 	net_hr
 }

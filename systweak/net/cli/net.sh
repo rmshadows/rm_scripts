@@ -201,13 +201,14 @@ menu_ethernet() {
 		printf '  4) 重新连接\n'
 		printf '  5) 让已改的配置立刻生效\n'
 		printf '  6) 连通性测试\n'
-		printf '  7) 手动 IP / 网关 / DNS\n'
-		printf '  8) 改回 DHCP\n'
-		printf '  9) 只改 DNS\n'
-		printf '  a) 自动连接 开 / 关\n'
-		printf '  b) 同一网卡上多份配置，谁先连\n'
-		printf '  c) 新建连接\n'
-		printf '  d) 删除连接\n'
+		printf '  7) 限速（默认 MB/s 真网速）\n'
+		printf '  8) 手动 IP / 网关 / DNS\n'
+		printf '  9) 改回 DHCP\n'
+		printf '  a) 只改 DNS\n'
+		printf '  b) 自动连接 开 / 关\n'
+		printf '  c) 同一网卡上多份配置，谁先连\n'
+		printf '  d) 新建连接\n'
+		printf '  e) 删除连接\n'
 		printf '  q) 返回\n'
 		read -r -p "请选择（空回车返回）: " choice </dev/tty || true
 		case "$choice" in
@@ -217,13 +218,14 @@ menu_ethernet() {
 			4) run_in eth-ctrl.sh do_reconnect "$dev" ;;
 			5) run_in eth-ctrl.sh do_reapply "$dev" ;;
 			6) run_in eth-ctrl.sh do_test "$dev" ;;
-			7) run_in eth-cfg.sh menu_static "$dev" ;;
-			8) run_in eth-cfg.sh menu_dhcp "$dev" ;;
-			9) run_in eth-cfg.sh menu_dns "$dev" ;;
-			a|A) run_in eth-cfg.sh menu_autoconnect ;;
-			b|B) run_in eth-cfg.sh menu_priority ;;
-			c|C) run_in eth-cfg.sh do_add "$dev" ;;
-			d|D) run_in eth-cfg.sh do_delete ;;
+			7) run_in eth-ctrl.sh do_limit "$dev" ;;
+			8) run_in eth-cfg.sh menu_static "$dev" ;;
+			9) run_in eth-cfg.sh menu_dhcp "$dev" ;;
+			a|A) run_in eth-cfg.sh menu_dns "$dev" ;;
+			b|B) run_in eth-cfg.sh menu_autoconnect ;;
+			c|C) run_in eth-cfg.sh menu_priority ;;
+			d|D) run_in eth-cfg.sh do_add "$dev" ;;
+			e|E) run_in eth-cfg.sh do_delete ;;
 			''|q|Q) return 0 ;;
 			*) net_warn "无效选择: $choice" ;;
 		esac
@@ -243,10 +245,11 @@ menu_wifi() {
 		printf '  5) 重新连接\n'
 		printf '  6) 让已改的配置立刻生效\n'
 		printf '  7) 连通性测试\n'
-		printf '  8) 改密码 / IP / DHCP / DNS\n'
-		printf '  9) 自动连接 开 / 关\n'
-		printf '  a) 同一网卡上多份配置，谁先连\n'
-		printf '  b) 忘记这个网络\n'
+		printf '  8) 限速（默认 MB/s 真网速）\n'
+		printf '  9) 改密码 / IP / DHCP / DNS\n'
+		printf '  a) 自动连接 开 / 关\n'
+		printf '  b) 同一网卡上多份配置，谁先连\n'
+		printf '  c) 忘记这个网络\n'
 		printf '  q) 返回\n'
 		read -r -p "请选择（空回车返回）: " choice </dev/tty || true
 		case "$choice" in
@@ -257,10 +260,11 @@ menu_wifi() {
 			5) run_in wifi-ctrl.sh do_reconnect "$dev" ;;
 			6) run_in wifi-ctrl.sh do_reapply "$dev" ;;
 			7) run_in wifi-ctrl.sh do_test "$dev" ;;
-			8) run_in wifi-cfg.sh menu_modify ;;
-			9) run_in wifi-cfg.sh menu_autoconnect ;;
-			a|A) run_in wifi-cfg.sh menu_priority ;;
-			b|B) run_in wifi-cfg.sh do_delete ;;
+			8) run_in wifi-ctrl.sh do_limit "$dev" ;;
+			9) run_in wifi-cfg.sh menu_modify ;;
+			a|A) run_in wifi-cfg.sh menu_autoconnect ;;
+			b|B) run_in wifi-cfg.sh menu_priority ;;
+			c|C) run_in wifi-cfg.sh do_delete ;;
 			''|q|Q) return 0 ;;
 			*) net_warn "无效选择: $choice" ;;
 		esac

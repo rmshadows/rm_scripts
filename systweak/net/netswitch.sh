@@ -25,11 +25,13 @@
 #   netswitch --wifi-connect 网卡 SSID [--hidden]
 #                                     连接。密码放环境变量 NETSWITCH_WIFI_PASSWORD
 #   netswitch --undo                  撤销最近一次开关或设主网卡
+#   netswitch --limit 网卡 [速率 [下行]]  限速；只写网卡名则查看。off 取消
 #   netswitch --install               装到 ~/.local/bin/netswitch，终端可直接运行
 #   netswitch --uninstall             卸掉这条命令
 #   netswitch --help
 #
 # 依赖：network-manager。自带窗口优先 python3-gi（GTK3），没有则用 zenity。
+# 限速用 tc（iproute2），窗口和命令都能用。默认 mbps=MB/s 真网速；mbit/mb=运营商带宽。
 # 一个文件拷走即可跑。
 set -uo pipefail
 
@@ -37,6 +39,9 @@ NAME="netswitch"
 BACKUP_DIR="${SYSTWEAK_BACKUP:-$HOME/.systweak-backup}/${NAME}"
 LAST="$BACKUP_DIR/last.tsv"
 SELF=$(readlink -f "$0")
+LIMIT_DIR_SHARED="/run/systweak-net-limit"
+LIMIT_DIR_USER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systweak-net-limit"
+LIMIT_DIR="$LIMIT_DIR_SHARED"
 
 if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/$(id -u)/bus" ]]; then
 	export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
@@ -123,13 +128,23 @@ usage() {
   netswitch --status                看主路由、每块网卡
   netswitch --dump                  打印网卡表
   netswitch --switch 网卡 on|off    打开或关掉一块网卡
+  netswitch --switch all off        一键断网（全部有线断开 + 关无线）
+  netswitch --switch all on         一键恢复全部网卡
+  netswitch --only 网卡             一键只用这块网卡（其它都关）
   netswitch --primary 网卡 [主优先级] [其它优先级]
                                     把这块网卡设为上网用的主网卡。数字越小越优先
   netswitch --wifi-list 网卡        列出扫到的无线网络
   netswitch --wifi-rescan 网卡      重新扫描再列出
   netswitch --wifi-connect 网卡 SSID [--hidden]
                                     连接。密码用环境变量 NETSWITCH_WIFI_PASSWORD
-  netswitch --undo                  撤销最近一次开关或设主网卡
+  netswitch --undo                  撤销最近一次开关 / 一键断网 / --only / 设主网卡
+  netswitch --limit 网卡            查看这块网卡的限速
+  netswitch --limit 网卡 1mbps      上下行都限 1 MB/s（真网速，如下载速度）
+  netswitch --limit 网卡 1mbps 2mbps  上行 1MB/s，下行 2MB/s
+  netswitch --limit 网卡 8mbit      8 Mbit/s（运营商带宽口径）
+  netswitch --limit 网卡 off        取消限速
+  netswitch --limit all 1mbps       全部有线/无线一起限速
+  netswitch --limit all off         全部解除限速
   netswitch --install               装到 ~/.local/bin，之后终端执行 netswitch
   netswitch --uninstall             卸掉这条命令
   netswitch --help
@@ -138,6 +153,11 @@ usage() {
 没装时会先询问，同意后才安装 gnome-control-center。安装失败会显示原因。
 有线开关管自动连接。无线开关与系统 Wi-Fi 相同，关掉就是关闭无线。
 主网卡只决定默认路由（上网走哪块）。其它网卡保持连接。
+限速在窗口每块网卡的 Limit 按钮，也可用 --limit。重启后失效。
+单位：mbps/kbps = 字节每秒（真网速）；mbit/kbit 或 mb/kb = 比特每秒（带宽）。
+窗口默认单位是 MB/s。1 MB/s ≈ 8 Mbit/s。
+再次打开会读当前限速（本工具状态或内核 tc，GUI/CLI 互通）。
+限速免密：sudo ./deploy.sh install（装命令时一并写好）。
 窗口大小记在 ~/.config/systweak/netswitch.geom ，删掉这个文件就恢复默认大小。
 撤销记录：${LAST}
 EOF
@@ -494,7 +514,9 @@ switch_device() {
 	[[ "$state" == unmanaged ]] && die "$dev 未由 NetworkManager 托管，没有开关。"
 	dtype=$(dev_field "$dev" GENERAL.TYPE)
 	uuid=$(dev_uuid "$dev")
-	backup_begin switch
+	if [[ "${NETSWITCH_BATCH:-0}" != 1 ]]; then
+		backup_begin switch
+	fi
 	if [[ "$dtype" == wifi ]]; then
 		backup_radio
 		if [[ "$mode" == off ]]; then
@@ -549,6 +571,96 @@ switch_device() {
 		echo "$dev 已设为自动连接。现在没连上，就绪后会自己连。" >&2
 		return 0
 	fi
+}
+
+# 有线/无线网卡名，一行一个。
+list_lan_devices() {
+	local dev type
+	while IFS=: read -r dev type; do
+		case "$type" in
+			ethernet|wifi) printf '%s\n' "$dev" ;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+}
+
+# 一键：关掉或打开全部有线/无线。无线 off 是关系统 Wi-Fi 无线电。
+switch_all() {
+	local mode=$1 dev type wifi_done=0
+	[[ "$mode" == on || "$mode" == off ]] || die "只能是 on 或 off"
+	backup_begin switch-all
+	while IFS=: read -r dev type; do
+		case "$type" in
+			ethernet)
+				# 避免每块网卡都覆盖撤销记录；批量时已在上面 backup_begin。
+				NETSWITCH_BATCH=1 switch_device "$dev" "$mode" || true
+				echo "$dev → $mode" >&2
+				;;
+			wifi)
+				[[ "$wifi_done" -eq 0 ]] || continue
+				wifi_done=1
+				NETSWITCH_BATCH=1 switch_device "$dev" "$mode" || true
+				echo "无线无线电 → $mode" >&2
+				;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	if [[ "$mode" == off ]]; then
+		echo "已一键断网（全部有线断开，无线关闭）。撤销：netswitch --undo" >&2
+	else
+		echo "已打开全部网卡自动连接 / 无线。撤销：netswitch --undo" >&2
+	fi
+}
+
+# 一键：只用这块网卡，其它有线断开、无线按需关。
+only_device() {
+	local keep=$1 dev type keep_type wifi_done=0
+	require_device "$keep"
+	keep_type=$(dev_field "$keep" GENERAL.TYPE)
+	backup_begin only
+	# 先开目标
+	NETSWITCH_BATCH=1 switch_device "$keep" on || true
+	echo "$keep → on（保留）" >&2
+	while IFS=: read -r dev type; do
+		[[ "$dev" == "$keep" ]] && continue
+		case "$type" in
+			ethernet)
+				NETSWITCH_BATCH=1 switch_device "$dev" off || true
+				echo "$dev → off" >&2
+				;;
+			wifi)
+				# 保留的是无线：其它无线设备一并跟系统无线电走，不必逐块关。
+				# 保留的是有线：关无线无线电。
+				if [[ "$keep_type" != wifi && "$wifi_done" -eq 0 ]]; then
+					wifi_done=1
+					NETSWITCH_BATCH=1 switch_device "$dev" off || true
+					echo "无线无线电 → off" >&2
+				fi
+				;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	echo "已只用 $keep。撤销：netswitch --undo" >&2
+}
+
+# 全部有线/无线限速或解除。
+limit_all() {
+	local a=${1:-} b=${2:-} dev type n=0
+	[[ -n "$a" ]] || die "用法：netswitch --limit all 速率|off"
+	while IFS=: read -r dev type; do
+		case "$type" in
+			ethernet|wifi) ;;
+			*) continue ;;
+		esac
+		n=$((n + 1))
+		case "$a" in
+			off|clear|0|OFF|CLEAR)
+				NETSWITCH_ASSUME_YES=1 limit_clear "$dev" || true
+				;;
+			*)
+				NETSWITCH_ASSUME_YES=1 limit_set "$dev" "$a" "$b" || true
+				;;
+		esac
+	done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	[[ "$n" -gt 0 ]] || die "没有有线/无线网卡"
+	echo "已处理 $n 块网卡。" >&2
 }
 
 reapply_lan() {
@@ -866,6 +978,481 @@ cmd_dump() {
 	done < <(collect_tsv)
 }
 
+##################################### 限速（tc） ###################################
+
+tc_bin() {
+	if have tc; then command -v tc
+	elif [[ -x /sbin/tc ]]; then printf '%s' /sbin/tc
+	elif [[ -x /usr/sbin/tc ]]; then printf '%s' /usr/sbin/tc
+	else return 1
+	fi
+}
+
+ip_bin() {
+	if have ip; then command -v ip
+	elif [[ -x /sbin/ip ]]; then printf '%s' /sbin/ip
+	elif [[ -x /usr/sbin/ip ]]; then printf '%s' /usr/sbin/ip
+	else return 1
+	fi
+}
+
+# 优先用已安装的 netswitch（与 sudoers 路径一致）；开发态则用当前脚本。
+limit_elev_bin() {
+	local b="${HOME}/.local/bin/netswitch"
+	if [[ -x "$b" ]]; then
+		printf '%s' "$b"
+	else
+		printf '%s' "$SELF"
+	fi
+}
+
+# 限速提权：优先免密 sudo -n（sudo ./deploy.sh install 已写入 sudoers）。
+run_limit_root() {
+	local bin probe
+	bin=$(limit_elev_bin)
+	if [[ "$(id -u)" -eq 0 ]]; then
+		"$SELF" --limit-root "$@"
+		return
+	fi
+	if have sudo; then
+		# sudoers 只放行 --limit-root，不放行 true；用探针看免密是否通。
+		probe=$(sudo -n "$bin" --limit-root 2>&1) || true
+		if [[ "$probe" != *"password is required"* && "$probe" != *"a password is required"* && "$probe" != *"a terminal is required"* ]]; then
+			sudo -n "$bin" --limit-root "$@"
+			return
+		fi
+	fi
+	if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && have pkexec; then
+		pkexec "$bin" --limit-root "$@"
+	elif have sudo; then
+		sudo "$bin" --limit-root "$@"
+	else
+		die "限速需要管理员权限。请先：sudo $(dirname "$SELF")/deploy.sh install"
+	fi
+}
+
+limit_ifb_name() { printf '%.15s' "i$1"; }
+
+limit_state_basename() {
+	printf '%s' "$(printf '%s' "$1" | tr '/ ' '__')"
+}
+
+limit_state_file() {
+	printf '%s/%s' "$LIMIT_DIR_SHARED" "$(limit_state_basename "$1")"
+}
+
+limit_state_file_user() {
+	printf '%s/%s' "$LIMIT_DIR_USER" "$(limit_state_basename "$1")"
+}
+
+# 结果：LIMIT_TC / LIMIT_KBIT / LIMIT_HUMAN
+LIMIT_TC=""; LIMIT_KBIT=0; LIMIT_HUMAN=""
+parse_rate() {
+	local raw num unit
+	LIMIT_TC=""; LIMIT_KBIT=0; LIMIT_HUMAN=""
+	raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+	[[ -n "$raw" ]] || return 1
+	[[ "$raw" =~ ^([0-9]+(\.[0-9]+)?)([a-z]+)$ ]] || return 1
+	num="${BASH_REMATCH[1]}"
+	unit="${BASH_REMATCH[3]}"
+	case "$unit" in
+		kb|k|kbit)
+			LIMIT_TC="${num}kbit"
+			LIMIT_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n+0.5}')
+			LIMIT_HUMAN="${num} Kbit/s（带宽）"
+			;;
+		mb|m|mbit)
+			LIMIT_TC="${num}mbit"
+			LIMIT_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*1000+0.5}')
+			LIMIT_HUMAN="${num} Mbit/s（带宽）"
+			;;
+		kbps)
+			LIMIT_TC="${num}kbps"
+			LIMIT_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*8+0.5}')
+			LIMIT_HUMAN="${num} KB/s（真网速）"
+			;;
+		mbps)
+			LIMIT_TC="${num}mbps"
+			LIMIT_KBIT=$(awk -v n="$num" 'BEGIN{printf "%d", n*8000+0.5}')
+			LIMIT_HUMAN="${num} MB/s（真网速）"
+			;;
+		*) return 1 ;;
+	esac
+	[[ "$LIMIT_KBIT" -ge 1 ]] 2>/dev/null || return 1
+	return 0
+}
+
+limit_burst() {
+	local kbit=$1 b
+	b=$((kbit / 8))
+	[[ "$b" -lt 32 ]] && b=32
+	[[ "$b" -gt 2048 ]] && b=2048
+	printf '%skbit' "$b"
+}
+
+limit_parse_tc_rate() {
+	local line=$1 num unit
+	LIMIT_TC_RATE=""
+	[[ "$line" =~ rate[[:space:]]+([0-9]+(\.[0-9]+)?)([KMGkmg]?[Bb]it|[KkMm]bps) ]] || return 1
+	num="${BASH_REMATCH[1]}"
+	unit=$(printf '%s' "${BASH_REMATCH[3]}" | tr '[:upper:]' '[:lower:]')
+	case "$unit" in
+		bit) LIMIT_TC_RATE="${num}bit" ;;
+		kbit) LIMIT_TC_RATE="${num}kbit" ;;
+		mbit) LIMIT_TC_RATE="${num}mbit" ;;
+		gbit) LIMIT_TC_RATE=$(awk -v n="$num" 'BEGIN{printf "%gmbit", n*1000}') ;;
+		kbps) LIMIT_TC_RATE="${num}kbps" ;;
+		mbps) LIMIT_TC_RATE="${num}mbps" ;;
+		*) return 1 ;;
+	esac
+	return 0
+}
+
+limit_probe_tc() {
+	local dev=$1 tcbin ifb root_line ifb_line
+	LIMIT_UP=""; LIMIT_DOWN=""; LIMIT_IFB=""; LIMIT_SOURCE=""
+	tcbin=$(tc_bin) || return 1
+	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	[[ "$root_line" == *tbf* ]] || return 1
+	limit_parse_tc_rate "$root_line" || return 1
+	LIMIT_UP="$LIMIT_TC_RATE"
+	ifb=$(limit_ifb_name "$dev")
+	if [[ -d "/sys/class/net/$ifb" ]]; then
+		ifb_line=$("$tcbin" qdisc show dev "$ifb" root 2>/dev/null | head -1 || true)
+		if [[ "$ifb_line" == *tbf* ]] && limit_parse_tc_rate "$ifb_line"; then
+			LIMIT_DOWN="$LIMIT_TC_RATE"
+			LIMIT_IFB="$ifb"
+		fi
+	fi
+	if [[ -z "$LIMIT_DOWN" ]]; then
+		if "$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | grep -q ingress; then
+			LIMIT_DOWN="$LIMIT_UP"
+		fi
+	fi
+	LIMIT_SOURCE=tc
+	return 0
+}
+
+limit_read_state() {
+	local f
+	LIMIT_UP=""; LIMIT_DOWN=""; LIMIT_IFB=""
+	NET_LIMIT_UP=""; NET_LIMIT_DOWN=""; NET_LIMIT_IFB=""
+	LIMIT_SOURCE=""
+	for f in "$(limit_state_file "$1")" "$(limit_state_file_user "$1")"; do
+		[[ -f "$f" ]] || continue
+		# shellcheck disable=SC1090
+		. "$f"
+		LIMIT_UP="${LIMIT_UP:-${NET_LIMIT_UP:-}}"
+		LIMIT_DOWN="${LIMIT_DOWN:-${NET_LIMIT_DOWN:-}}"
+		LIMIT_IFB="${LIMIT_IFB:-${NET_LIMIT_IFB:-}}"
+		if [[ -n "$LIMIT_UP" || -n "$LIMIT_DOWN" ]]; then
+			LIMIT_SOURCE=state
+			return 0
+		fi
+	done
+	return 1
+}
+
+limit_live_tbf() {
+	local dev=$1 tcbin
+	tcbin=$(tc_bin) || return 1
+	"$tcbin" qdisc show dev "$dev" root 2>/dev/null | grep -q tbf
+}
+
+limit_current() {
+	local up down ifb
+	if limit_read_state "$1"; then
+		up=$LIMIT_UP; down=$LIMIT_DOWN; ifb=$LIMIT_IFB
+		if limit_live_tbf "$1"; then
+			LIMIT_UP=$up; LIMIT_DOWN=$down; LIMIT_IFB=$ifb; LIMIT_SOURCE=state
+			return 0
+		fi
+		# 状态文件过期（限速已不在内核里）
+		LIMIT_UP=""; LIMIT_DOWN=""; LIMIT_IFB=""; LIMIT_SOURCE=""
+	fi
+	limit_probe_tc "$1"
+}
+
+limit_write_state_files() {
+	local dev=$1 up=$2 down=$3 ifb=$4 body
+	body=$(cat <<EOF
+LIMIT_UP='$up'
+LIMIT_DOWN='$down'
+LIMIT_IFB='$ifb'
+NET_LIMIT_UP='$up'
+NET_LIMIT_DOWN='$down'
+NET_LIMIT_IFB='$ifb'
+EOF
+)
+	mkdir -p "$LIMIT_DIR_SHARED"
+	chmod 755 "$LIMIT_DIR_SHARED" 2>/dev/null || true
+	printf '%s\n' "$body" >"$(limit_state_file "$dev")"
+	chmod 644 "$(limit_state_file "$dev")" 2>/dev/null || true
+	# 顺带写用户目录（root 时可能写到 /root，无妨；用户侧还有共享目录可读）
+	if [[ -n "${SUDO_USER:-}" ]]; then
+		local uh
+		uh=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+		if [[ -n "$uh" ]]; then
+			mkdir -p "$uh/.cache/systweak-net-limit" 2>/dev/null || true
+		fi
+	fi
+}
+
+limit_clear_state_files() {
+	local dev=$1
+	rm -f "$(limit_state_file "$dev")" 2>/dev/null || true
+	rm -f "$(limit_state_file_user "$dev")" 2>/dev/null || true
+}
+
+limit_status_text() {
+	local up down
+	if limit_current "$1"; then
+		up="${LIMIT_UP:-}"
+		down="${LIMIT_DOWN:-}"
+		if [[ -n "$up" && -n "$down" && "$up" != "$down" ]]; then
+			printf '上行 %s · 下行 %s' "$up" "$down"
+		elif [[ -n "$up" ]]; then
+			printf '%s' "$up"
+		elif [[ -n "$down" ]]; then
+			printf '下行 %s' "$down"
+		fi
+	fi
+}
+
+# 给 GUI：可解析的当前限速。up=… down=… source=state|tc
+limit_query() {
+	local dev=$1
+	if limit_current "$dev"; then
+		printf 'up=%s\n' "${LIMIT_UP:-}"
+		printf 'down=%s\n' "${LIMIT_DOWN:-}"
+		printf 'ifb=%s\n' "${LIMIT_IFB:-}"
+		printf 'source=%s\n' "${LIMIT_SOURCE:-}"
+		return 0
+	fi
+	printf 'up=\n'
+	printf 'down=\n'
+	printf 'ifb=\n'
+	printf 'source=\n'
+	return 0
+}
+
+limit_show() {
+	local dev=$1 tcbin root_line ingress_line cur
+	tcbin=$(tc_bin) || die "没有 tc（请安装 iproute2）"
+	cur=$(limit_status_text "$dev")
+	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	ingress_line=$("$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | head -1 || true)
+	echo "限速（$dev）：${cur:-无}"
+	[[ -n "${LIMIT_SOURCE:-}" ]] && echo "  来源    : $LIMIT_SOURCE"
+	echo "  tc root   : ${root_line:-（无）}"
+	echo "  tc ingress: ${ingress_line:-（无）}"
+	echo "  说明：重启后失效。mbps=MB/s 真网速；mbit=运营商带宽"
+}
+
+# 仅 root：真正改 tc + 写共享状态。由 run_limit_root 调用。
+cmd_limit_root() {
+	local op=${1:-} dev=${2:-}
+	local tcbin ipbin ifb
+	[[ "$(id -u)" -eq 0 ]] || die "内部命令 --limit-root 需要 root"
+	tcbin=$(tc_bin) || die "没有 tc（请安装 iproute2）"
+	ipbin=$(ip_bin) || die "没有 ip（请安装 iproute2）"
+	case "$op" in
+		clear)
+			[[ -n "$dev" ]] || die "用法：--limit-root clear 网卡 [ifb]"
+			ifb=${3:-$(limit_ifb_name "$dev")}
+			"$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+			"$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+			"$tcbin" qdisc del dev "$dev" root 2>/dev/null || true
+			if [[ -d "/sys/class/net/$ifb" ]]; then
+				"$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+				"$ipbin" link set "$ifb" down 2>/dev/null || true
+				"$ipbin" link delete "$ifb" type ifb 2>/dev/null || true
+			fi
+			limit_clear_state_files "$dev"
+			;;
+		set)
+			local up_tc=$3 down_tc=$4 burst_up=$5 burst_down=$6
+			[[ -n "$dev" && -n "$up_tc" && -n "$down_tc" && -n "$burst_up" && -n "$burst_down" ]] \
+				|| die "用法：--limit-root set 网卡 上行 下行 burst上 burst下"
+			[[ "$dev" =~ ^[a-zA-Z0-9._-]+$ ]] || die "网卡名不合法"
+			[[ "$up_tc" =~ ^[0-9.]+[a-z]+$ && "$down_tc" =~ ^[0-9.]+[a-z]+$ ]] || die "速率不合法"
+			ifb=$(limit_ifb_name "$dev")
+			"$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+			"$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+			"$tcbin" qdisc del dev "$dev" root 2>/dev/null || true
+			if [[ -d "/sys/class/net/$ifb" ]]; then
+				"$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+				"$ipbin" link set "$ifb" down 2>/dev/null || true
+				"$ipbin" link delete "$ifb" type ifb 2>/dev/null || true
+			fi
+			"$tcbin" qdisc replace dev "$dev" root handle 1: tbf rate "$up_tc" burst "$burst_up" latency 400ms
+			modprobe ifb 2>/dev/null || true
+			local down_ok=0 ifb_used=""
+			if "$ipbin" link add "$ifb" type ifb 2>/dev/null || [[ -d "/sys/class/net/$ifb" ]]; then
+				"$ipbin" link set "$ifb" up
+				if "$tcbin" qdisc replace dev "$dev" handle ffff: ingress \
+					&& "$tcbin" filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev "$ifb" \
+					&& "$tcbin" qdisc replace dev "$ifb" root handle 1: tbf rate "$down_tc" burst "$burst_down" latency 400ms; then
+					down_ok=1
+					ifb_used=$ifb
+				else
+					"$tcbin" filter del dev "$dev" parent ffff: 2>/dev/null || true
+					"$tcbin" qdisc del dev "$dev" ingress 2>/dev/null || true
+					"$tcbin" qdisc del dev "$ifb" root 2>/dev/null || true
+					"$ipbin" link set "$ifb" down 2>/dev/null || true
+					"$ipbin" link delete "$ifb" type ifb 2>/dev/null || true
+				fi
+			fi
+			if [[ "$down_ok" -ne 1 ]]; then
+				if "$tcbin" qdisc replace dev "$dev" handle ffff: ingress \
+					&& "$tcbin" filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 police rate "$down_tc" burst "$burst_down" drop flowid :1; then
+					down_ok=1
+				fi
+			fi
+			if [[ "$down_ok" -ne 1 ]]; then
+				limit_write_state_files "$dev" "$up_tc" "" ""
+				printf 'down_ok=0\n'
+			else
+				limit_write_state_files "$dev" "$up_tc" "$down_tc" "$ifb_used"
+				printf 'down_ok=1\n'
+			fi
+			printf 'ifb=%s\n' "$ifb_used"
+			;;
+		*)
+			die "用法：--limit-root set|clear …"
+			;;
+	esac
+}
+
+limit_clear() {
+	local dev=$1 ifb=""
+	tc_bin >/dev/null || die "没有 tc（请安装 iproute2）"
+	[[ -d "/sys/class/net/$dev" ]] || die "没有网卡 $dev"
+	if limit_read_state "$dev"; then
+		ifb="${LIMIT_IFB:-}"
+	fi
+	[[ -z "$ifb" ]] && ifb=$(limit_ifb_name "$dev")
+	run_limit_root clear "$dev" "$ifb" || die "清除限速失败"
+	# 用户目录残留也清掉（无 root 权限时）
+	rm -f "$(limit_state_file_user "$dev")" 2>/dev/null || true
+	echo "已清除 $dev 的限速。" >&2
+}
+
+limit_set() {
+	local dev=$1 up_raw=$2 down_raw=${3:-}
+	local up_tc down_tc up_kbit down_kbit up_human down_human
+	local burst_up burst_down out
+
+	tc_bin >/dev/null || die "没有 tc（请安装 iproute2）"
+	[[ -d "/sys/class/net/$dev" ]] || die "没有网卡 $dev"
+	parse_rate "$up_raw" || die "上行速率不合法：$up_raw（例：1mbps、500kbps、8mbit）"
+	up_tc=$LIMIT_TC; up_kbit=$LIMIT_KBIT; up_human=$LIMIT_HUMAN
+	[[ -z "$down_raw" ]] && down_raw=$up_raw
+	parse_rate "$down_raw" || die "下行速率不合法：$down_raw"
+	down_tc=$LIMIT_TC; down_kbit=$LIMIT_KBIT; down_human=$LIMIT_HUMAN
+	burst_up=$(limit_burst "$up_kbit")
+	burst_down=$(limit_burst "$down_kbit")
+
+	if [[ "${NETSWITCH_ASSUME_YES:-0}" != 1 && -t 0 ]]; then
+		local ans
+		printf '对 %s 限速：上行 %s，下行 %s。确认？ [y/N]: ' "$dev" "$up_human" "$down_human" >&2
+		read -r ans || true
+		case "$ans" in y|Y|yes|YES) ;; *) echo "已取消。" >&2; return 1 ;; esac
+	fi
+
+	out=$(run_limit_root set "$dev" "$up_tc" "$down_tc" "$burst_up" "$burst_down") || die "设置限速失败"
+	# 再写一份用户可见状态（共享目录已由 root 写好）
+	mkdir -p "$LIMIT_DIR_USER" 2>/dev/null || true
+	cat >"$(limit_state_file_user "$dev")" 2>/dev/null <<EOF || true
+LIMIT_UP='$up_tc'
+LIMIT_DOWN='$down_tc'
+LIMIT_IFB='$(printf '%s\n' "$out" | sed -n 's/^ifb=//p' | tail -1)'
+NET_LIMIT_UP='$up_tc'
+NET_LIMIT_DOWN='$down_tc'
+NET_LIMIT_IFB='$(printf '%s\n' "$out" | sed -n 's/^ifb=//p' | tail -1)'
+EOF
+	if printf '%s\n' "$out" | grep -q '^down_ok=0$'; then
+		echo "已限速 $dev：上行 $up_human（下行未设置成功）" >&2
+	else
+		echo "已限速 $dev：上行 $up_human，下行 $down_human" >&2
+	fi
+}
+
+cmd_limit() {
+	local dev=${1:-} a=${2:-} b=${3:-}
+	[[ -n "$dev" ]] || die "用法：netswitch --limit 网卡|all [速率 [下行] | off]"
+	if [[ "$dev" == all || "$dev" == ALL ]]; then
+		limit_all "$a" "$b"
+		return 0
+	fi
+	require_device "$dev"
+	if [[ -z "$a" ]]; then
+		limit_show "$dev"
+		return 0
+	fi
+	case "$a" in
+		off|clear|0|OFF|CLEAR)
+			limit_clear "$dev"
+			;;
+		*)
+			limit_set "$dev" "$a" "$b"
+			;;
+	esac
+}
+
+zenity_pick_unit() {
+	local title=$1
+	zenity --list --title="$title" --text="选单位（只填数字）。默认真网速 MB/s，不是运营商 Mbit。" \
+		--column="单位" --column="含义" --print-column=1 --width=460 --height=280 \
+		mbps "MB/s（真网速，如下载 1MB/s）" \
+		kbps "KB/s（真网速）" \
+		mbit "Mbit/s（运营商带宽）" \
+		kbit "Kbit/s（运营商带宽）" \
+		2>/dev/null
+}
+
+zenity_ask_rate() {
+	local title=$1 def_num=${2:-1} num unit
+	num=$(zenity --entry --title="$title" --text="只填数字（默认再选 MB/s 真网速）：" --entry-text="$def_num" 2>/dev/null) || return 1
+	num=$(printf '%s' "$num" | tr -d '[:space:]')
+	[[ "$num" =~ ^[0-9]+([.][0-9]+)?$ ]] || {
+		zenity --error --title="$title" --text="要填数字，例如 1。" 2>/dev/null || true
+		return 1
+	}
+	unit=$(zenity_pick_unit "$title") || return 1
+	[[ -n "$unit" ]] || return 1
+	printf '%s%s\n' "$num" "$unit"
+}
+
+zenity_limit() {
+	local dev=$1 choice up down cur
+	cur=$(limit_status_text "$dev")
+	[[ -z "$cur" ]] && cur=无
+	choice=$(zenity --list --title="限速 - $dev" \
+		--text="当前：<b>$cur</b>\n只填数字，单位用下拉/列表选。重启后失效。" \
+		--column="操作" --width=460 --height=260 \
+		"设置限速（上下行相同）" \
+		"分别设置上行 / 下行" \
+		"取消限速" \
+		2>/dev/null) || return 0
+	case "$choice" in
+		"设置限速（上下行相同）")
+			up=$(zenity_ask_rate "限速 - $dev" 1) || return 0
+			NETSWITCH_ASSUME_YES=1 limit_set "$dev" "$up" || true
+			;;
+		"分别设置上行 / 下行")
+			up=$(zenity_ask_rate "上行 - $dev" 1) || return 0
+			down=$(zenity_ask_rate "下行 - $dev" 1) || return 0
+			NETSWITCH_ASSUME_YES=1 limit_set "$dev" "$up" "$down" || true
+			;;
+		"取消限速")
+			zenity --question --title="限速" --text="取消 $dev 的限速？" \
+				--ok-label="取消限速" --cancel-label="返回" 2>/dev/null || return 0
+			limit_clear "$dev" || true
+			;;
+	esac
+}
+
 open_gnome() {
 	if ! have_gnome; then
 		if ! ask_install_gnome; then
@@ -968,10 +1555,11 @@ zenity_loop() {
 			"${rows[@]}" 2>/dev/null) || return 0
 		[[ -z "${sel:-}" ]] && return 0
 		choice=$(zenity --list --title="网卡 - $sel" --text="对 <b>$sel</b>：" \
-			--column="操作" --width=420 --height=280 \
+			--column="操作" --width=420 --height=320 \
 			"打开（允许自动连接）" \
 			"关掉（不再自动连接）" \
 			"设为主网卡" \
+			"限速" \
 			"扫描并连接无线网络" \
 			"连接设置" \
 			2>/dev/null) || return 0
@@ -979,6 +1567,7 @@ zenity_loop() {
 			"打开（允许自动连接）") switch_device "$sel" on || true ;;
 			"关掉（不再自动连接）") switch_device "$sel" off || true ;;
 			"设为主网卡") ask_primary_metrics "$sel" || true ;;
+			"限速") zenity_limit "$sel" || true ;;
 			"扫描并连接无线网络") zenity_wifi "$sel" || true ;;
 			"连接设置")
 				uuid=$(dev_uuid "$sel")
@@ -1002,6 +1591,7 @@ run_own() {
 		export NETSWITCH_SELF="$SELF"
 		exec "$py" - <<'PY'
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1037,7 +1627,52 @@ def save_window_size(width, height):
 
 
 def call_self(*args):
-    return subprocess.run([SELF, *args], text=True, capture_output=True)
+    env = os.environ.copy()
+    env["NETSWITCH_ASSUME_YES"] = "1"
+    return subprocess.run([SELF, *args], text=True, capture_output=True, env=env)
+
+
+def limit_info(dev_name):
+    """Read current limit from shared state or live tc (via --limit-query)."""
+    proc = call_self("--limit-query", str(dev_name))
+    info = {"up": "", "down": "", "source": ""}
+    if proc.returncode != 0:
+        return info
+    for raw in (proc.stdout or "").splitlines():
+        if "=" not in raw:
+            continue
+        key, val = raw.split("=", 1)
+        if key in info:
+            info[key] = val.strip()
+    return info
+
+
+def limit_text(dev_name):
+    info = limit_info(dev_name)
+    up = info.get("up") or ""
+    down = info.get("down") or ""
+    if up and down and up != down:
+        return "限速 上%s 下%s" % (up, down)
+    if up:
+        return "限速 " + up
+    if down:
+        return "限速 下" + down
+    return ""
+
+
+def split_rate_token(token):
+    """'1mbps' -> ('1', 'mbps'); unknown -> (None, None)."""
+    if not token:
+        return None, None
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(mbps|kbps|mbit|kbit|mb|kb|m|k)", token.strip().lower())
+    if not match:
+        return None, None
+    num, unit = match.group(1), match.group(2)
+    if unit in ("mb", "m"):
+        unit = "mbit"
+    elif unit in ("kb", "k"):
+        unit = "kbit"
+    return num, unit
 
 
 def load_devices():
@@ -1097,6 +1732,9 @@ def status_line(dev):
             bits.append("主路由，优先级 " + metric)
         else:
             bits.append("主路由")
+    lim = limit_text(dev["device"])
+    if lim:
+        bits.append(lim)
     text = " · ".join(bits)
     if head:
         return head + " · " + text
@@ -1371,6 +2009,12 @@ class DeviceRow(Gtk.ListBoxRow):
         self.primary_btn.set_tooltip_text("上网改走这块网卡。其它网卡保持连接。")
         self.primary_btn.connect("clicked", self.on_primary)
 
+        self.limit_btn = Gtk.Button.new_with_label("Limit")
+        self.limit_btn.set_halign(Gtk.Align.START)
+        self.limit_btn.set_no_show_all(True)
+        self.limit_btn.set_tooltip_text("Limit bandwidth. Default MB/s = real speed.")
+        self.limit_btn.connect("clicked", self.on_limit)
+
         self.wifi_btn = Gtk.Button.new_with_label("无线网络")
         self.wifi_btn.set_halign(Gtk.Align.START)
         self.wifi_btn.set_no_show_all(True)
@@ -1379,6 +2023,7 @@ class DeviceRow(Gtk.ListBoxRow):
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         actions.pack_start(self.primary_btn, False, False, 0)
+        actions.pack_start(self.limit_btn, False, False, 0)
         actions.pack_start(self.wifi_btn, False, False, 0)
 
         outer.pack_start(line, False, False, 0)
@@ -1425,6 +2070,14 @@ class DeviceRow(Gtk.ListBoxRow):
             self.settings_btn.set_tooltip_text("打开连接设置。这块网卡还没有保存的配置。")
         show_primary = (not dev["primary"]) and dev["state"] != "unmanaged"
         self.primary_btn.set_visible(show_primary)
+        self.limit_btn.set_visible(dev["state"] != "unmanaged")
+        lim = limit_text(dev["device"])
+        if lim:
+            self.limit_btn.set_label("Limit*")
+            self.limit_btn.set_tooltip_text("Limit bandwidth. Current: " + lim)
+        else:
+            self.limit_btn.set_label("Limit")
+            self.limit_btn.set_tooltip_text("Limit bandwidth. Default MB/s = real speed.")
         self.wifi_btn.set_visible(dev["type"] == "wifi" and dev["state"] != "unmanaged")
 
     def on_switch(self, widget, _param):
@@ -1512,6 +2165,130 @@ class DeviceRow(Gtk.ListBoxRow):
         dialog.run()
         dialog.destroy()
         self.app.reload()
+
+    def on_limit(self, *_args):
+        dialog = LimitDialog(self.app, self.dev["device"])
+        dialog.run()
+        dialog.destroy()
+        self.app.reload()
+
+
+class LimitDialog(Gtk.Dialog):
+    # tc: mbps/kbps = 字节每秒（下载器那种真网速）；mbit/kbit = 比特每秒（运营商带宽）。
+    UNITS = (
+        ("mbps", "MB/s  (real speed)"),
+        ("kbps", "KB/s  (real speed)"),
+        ("mbit", "Mbit/s  (ISP bandwidth)"),
+        ("kbit", "Kbit/s  (ISP bandwidth)"),
+    )
+
+    def __init__(self, app, device):
+        super().__init__(title="Limit - " + device, transient_for=app, flags=Gtk.DialogFlags.MODAL)
+        self.app = app
+        self.device = device
+        self.add_button("Close", Gtk.ResponseType.CLOSE)
+        self.set_default_size(440, 280)
+        box = self.get_content_area()
+        box.set_spacing(8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        info = limit_info(device)
+        cur = limit_text(device) or "none"
+        src = info.get("source") or ""
+        src_note = (" (from %s)" % src) if src else ""
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        self.status.set_markup(
+            "Current: <b>%s</b>%s\nNumber only + unit. Default <b>MB/s</b> is real transfer speed "
+            "(like a download at 1 MB/s), not ISP Mbit bandwidth. Cleared after reboot."
+            % (GLib.markup_escape_text(cur), GLib.markup_escape_text(src_note))
+        )
+        box.pack_start(self.status, False, False, 0)
+
+        up_num, up_unit = split_rate_token(info.get("up") or "")
+        down_num, down_unit = split_rate_token(info.get("down") or "")
+
+        row_up = Gtk.Box(spacing=8)
+        row_up.pack_start(Gtk.Label(label="Up", xalign=0), False, False, 0)
+        self.up_entry = Gtk.Entry()
+        self.up_entry.set_placeholder_text("number")
+        self.up_entry.set_text(up_num or "1")
+        self.up_entry.set_width_chars(8)
+        self.up_entry.set_input_purpose(Gtk.InputPurpose.NUMBER)
+        row_up.pack_start(self.up_entry, False, False, 0)
+        self.up_unit = self._unit_combo(up_unit or "mbps")
+        row_up.pack_start(self.up_unit, True, True, 0)
+        box.pack_start(row_up, False, False, 0)
+
+        row_down = Gtk.Box(spacing=8)
+        row_down.pack_start(Gtk.Label(label="Down", xalign=0), False, False, 0)
+        self.down_entry = Gtk.Entry()
+        self.down_entry.set_placeholder_text("empty = same")
+        if down_num and (not up_num or down_num != up_num or down_unit != up_unit):
+            self.down_entry.set_text(down_num)
+        self.down_entry.set_width_chars(8)
+        self.down_entry.set_input_purpose(Gtk.InputPurpose.NUMBER)
+        row_down.pack_start(self.down_entry, False, False, 0)
+        self.down_unit = self._unit_combo(down_unit or up_unit or "mbps")
+        row_down.pack_start(self.down_unit, True, True, 0)
+        box.pack_start(row_down, False, False, 0)
+
+        hint = Gtk.Label(xalign=0)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("dim-label")
+        hint.set_text("Example: 1 + MB/s ≈ download speed 1 MB/s. Up = send, Down = receive.")
+        box.pack_start(hint, False, False, 0)
+
+        actions = Gtk.Box(spacing=8)
+        apply_btn = Gtk.Button.new_with_label("Apply")
+        apply_btn.connect("clicked", self.on_apply)
+        clear_btn = Gtk.Button.new_with_label("Clear")
+        clear_btn.connect("clicked", self.on_clear)
+        actions.pack_start(apply_btn, False, False, 0)
+        actions.pack_start(clear_btn, False, False, 0)
+        box.pack_start(actions, False, False, 0)
+        self.show_all()
+
+    def _unit_combo(self, active="mbps"):
+        combo = Gtk.ComboBoxText()
+        for value, label in self.UNITS:
+            combo.append(value, label)
+        combo.set_active_id(active or "mbps")
+        if combo.get_active_id() is None:
+            combo.set_active_id("mbps")
+        combo.set_hexpand(True)
+        return combo
+
+    def _rate_from(self, entry, combo):
+        raw = entry.get_text().strip()
+        if not raw:
+            return ""
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw):
+            return None
+        unit = combo.get_active_id() or "mbps"
+        return raw + unit
+
+    def on_apply(self, *_args):
+        up = self._rate_from(self.up_entry, self.up_unit)
+        down = self._rate_from(self.down_entry, self.down_unit)
+        if up is None or down is None:
+            self.app.alert("Rate must be a number, e.g. 1.")
+            return
+        if not up:
+            self.app.alert("Enter an Up number, e.g. 1.")
+            return
+        args = ["--limit", self.device, up]
+        if down:
+            args.append(down)
+        self.app.run_action(args)
+        self.response(Gtk.ResponseType.CLOSE)
+
+    def on_clear(self, *_args):
+        self.app.run_action(["--limit", self.device, "off"])
+        self.response(Gtk.ResponseType.CLOSE)
 
 
 class App(Gtk.Window):
@@ -1915,8 +2692,21 @@ pick_wifi_ssid() {
 	tui_menu "无线网络 - $dev" "方向键选择要连接的网络。" "${items[@]}"
 }
 
+tui_ask_rate() {
+	local title=$1 def_num=${2:-1} num unit
+	num=$(tui_input "$title（只填数字）" "$def_num") || return 1
+	num=$(printf '%s' "$num" | tr -d '[:space:]')
+	[[ "$num" =~ ^[0-9]+([.][0-9]+)?$ ]] || { tui_msg "要填数字，例如 1。"; return 1; }
+	unit=$(tui_menu "$title 单位" "默认真网速 MB/s（如下载 1MB/s），不是运营商 Mbit。" \
+		mbps "MB/s（真网速）" \
+		kbps "KB/s（真网速）" \
+		mbit "Mbit/s（运营商带宽）" \
+		kbit "Kbit/s（运营商带宽）") || return 1
+	printf '%s%s\n' "$num" "$unit"
+}
+
 choose_tui() {
-	local choice dev pri other ssid pass hidden
+	local choice dev pri other ssid pass hidden up down
 	have nmcli || die "没有 nmcli。请先安装 network-manager。"
 	while true; do
 		choice=$(tui_menu "netswitch" "$(cmd_status 2>/dev/null | head -n 12)
@@ -1925,6 +2715,7 @@ choose_tui() {
 			on "开网卡" \
 			off "关网卡" \
 			primary "设主网卡" \
+			limit "限速" \
 			scan "扫描 WiFi" \
 			connect "连 WiFi" \
 			undo "撤销最近一次" \
@@ -1951,6 +2742,34 @@ choose_tui() {
 			else
 				primary_device "$dev" || true
 			fi
+			;;
+		limit)
+			dev=$(pick_device all) || continue
+			choice=$(tui_menu "限速 - $dev" "当前：$(limit_status_text "$dev" || echo 无)
+kb/mb 按比特。" \
+				same "上下行相同" \
+				split "分别设置上行/下行" \
+				show "只看当前" \
+				off "取消限速" \
+				back "返回") || continue
+			case "$choice" in
+			same)
+				up=$(tui_ask_rate "限速" 1) || continue
+				NETSWITCH_ASSUME_YES=1 limit_set "$dev" "$up" || true
+				;;
+			split)
+				up=$(tui_ask_rate "上行" 1) || continue
+				down=$(tui_ask_rate "下行" 1) || continue
+				NETSWITCH_ASSUME_YES=1 limit_set "$dev" "$up" "$down" || true
+				;;
+			show)
+				tui_msg "$(limit_show "$dev" 2>/dev/null)"
+				;;
+			off)
+				tui_yesno "取消 $dev 的限速？" || continue
+				limit_clear "$dev" || true
+				;;
+			esac
 			;;
 		scan)
 			dev=$(pick_device wifi) || continue
@@ -2029,12 +2848,20 @@ main() {
 			collect_tsv
 			;;
 		--switch)
-			[[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：netswitch --switch 网卡 on|off"
+			[[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：netswitch --switch 网卡|all on|off"
 			case "$3" in
 				on|off) ;;
 				*) die "只能是 on 或 off" ;;
 			esac
-			switch_device "$2" "$3"
+			if [[ "$2" == all || "$2" == ALL ]]; then
+				switch_all "$3"
+			else
+				switch_device "$2" "$3"
+			fi
+			;;
+		--only)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --only 网卡"
+			only_device "$2"
 			;;
 		--primary)
 			[[ -n "${2:-}" ]] || die "用法：netswitch --primary 网卡 [主优先级] [其它优先级]"
@@ -2064,6 +2891,18 @@ main() {
 			;;
 		--undo)
 			cmd_undo
+			;;
+		--limit)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --limit 网卡 [速率 [下行] | off]"
+			cmd_limit "$2" "${3:-}" "${4:-}"
+			;;
+		--limit-query)
+			[[ -n "${2:-}" ]] || die "用法：netswitch --limit-query 网卡"
+			limit_query "$2"
+			;;
+		--limit-root)
+			shift
+			cmd_limit_root "$@"
 			;;
 		--ui)
 			[[ -n "${2:-}" ]] || die "用法：netswitch --ui gnome"
