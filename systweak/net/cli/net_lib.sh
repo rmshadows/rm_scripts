@@ -825,28 +825,53 @@ net_limit_parse_tc_rate() {
 	return 0
 }
 
+# 取 root / ingress 那一行。旧版 tc show 不接受 root 子参数，只能整体列出再挑。
+net_limit_tc_qdisc_line() {
+	local dev=$1 kind=${2:-root} tcbin
+	tcbin=$(net_tc_bin) || return 1
+	"$tcbin" qdisc show dev "$dev" 2>/dev/null | awk -v k="$kind" '
+		$1 != "qdisc" { next }
+		k == "root" {
+			for (i = 1; i <= NF; i++) if ($i == "root") { print; exit }
+		}
+		k == "ingress" {
+			if ($2 == "ingress") { print; exit }
+		}
+	'
+}
+
+net_limit_probe_police_rate() {
+	local dev=$1 tcbin blob
+	tcbin=$(net_tc_bin) || return 1
+	blob=$("$tcbin" filter show dev "$dev" parent ffff: 2>/dev/null | tr '\n' ' ')
+	[[ "$blob" =~ police[[:space:]].*rate[[:space:]]+([0-9]+(\.[0-9]+)?)([KMGkmg]?[Bb]it|[KkMm]bps) ]] || return 1
+	net_limit_parse_tc_rate "rate ${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+}
+
 # 没有状态文件时，直接读内核里的 tc（不论谁设的）。
 net_limit_probe_tc() {
-	local dev=$1 tcbin ifb root_line ifb_line
+	local dev=$1 ifb root_line ifb_line
 	NET_LIMIT_UP=""; NET_LIMIT_DOWN=""; NET_LIMIT_IFB=""; NET_LIMIT_SOURCE=""
 	net_require_tc || return 1
-	tcbin=$(net_tc_bin)
-	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	root_line=$(net_limit_tc_qdisc_line "$dev" root || true)
 	[[ "$root_line" == *tbf* ]] || return 1
 	net_limit_parse_tc_rate "$root_line" || return 1
 	NET_LIMIT_UP="$NET_TC_RATE"
 	ifb=$(net_limit_ifb_name "$dev")
 	if [ -d "/sys/class/net/$ifb" ]; then
-		ifb_line=$("$tcbin" qdisc show dev "$ifb" root 2>/dev/null | head -1 || true)
+		ifb_line=$(net_limit_tc_qdisc_line "$ifb" root || true)
 		if [[ "$ifb_line" == *tbf* ]] && net_limit_parse_tc_rate "$ifb_line"; then
 			NET_LIMIT_DOWN="$NET_TC_RATE"
 			NET_LIMIT_IFB="$ifb"
 		fi
 	fi
 	if [ -z "$NET_LIMIT_DOWN" ]; then
-		# ingress police 时 filter 里才有 rate；这里至少标出有 ingress。
-		if "$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | grep -q ingress; then
-			NET_LIMIT_DOWN="${NET_LIMIT_UP}"
+		if [ -n "$(net_limit_tc_qdisc_line "$dev" ingress || true)" ]; then
+			if net_limit_probe_police_rate "$dev"; then
+				NET_LIMIT_DOWN="$NET_TC_RATE"
+			else
+				NET_LIMIT_DOWN="${NET_LIMIT_UP}"
+			fi
 		fi
 	fi
 	NET_LIMIT_SOURCE=tc
@@ -874,9 +899,7 @@ net_limit_read_state() {
 }
 
 net_limit_live_tbf() {
-	local tcbin
-	tcbin=$(net_tc_bin) || return 1
-	"$tcbin" qdisc show dev "$1" root 2>/dev/null | grep -q tbf
+	net_limit_tc_qdisc_line "$1" root | grep -q tbf
 }
 
 # 优先读本工具状态（且内核仍有 tbf）；否则探测 tc（GUI/CLI 哪边设的都能看到）。
@@ -935,17 +958,16 @@ net_limit_clear_state() {
 
 # 打印当前限速。先看本工具状态，没有则读 tc；再对照 tc 原文。
 net_limit_show() {
-	local dev="$1" tcbin root_line ingress_line up="（无）" down="（无）" ifb="" src=""
+	local dev="$1" root_line ingress_line up="（无）" down="（无）" ifb="" src=""
 	net_require_tc || return 1
-	tcbin=$(net_tc_bin)
 	if net_limit_current "$dev"; then
 		up="${NET_LIMIT_UP:-（无）}"
 		down="${NET_LIMIT_DOWN:-（无）}"
 		ifb="${NET_LIMIT_IFB:-}"
 		src="${NET_LIMIT_SOURCE:-}"
 	fi
-	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
-	ingress_line=$("$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | head -1 || true)
+	root_line=$(net_limit_tc_qdisc_line "$dev" root || true)
+	ingress_line=$(net_limit_tc_qdisc_line "$dev" ingress || true)
 	net_section "限速（$dev）"
 	printf '  上行（本机发出）: %s\n' "$up"
 	printf '  下行（进入本机）: %s\n' "$down"

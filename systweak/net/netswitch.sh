@@ -1108,25 +1108,55 @@ limit_parse_tc_rate() {
 	return 0
 }
 
+# 取某块网卡的 root 或 ingress qdisc 那一行。
+# 旧版 iproute2（如麒麟 ss200127）的 `tc qdisc show` 不接受 root 子参数
+# （报 What is "root"?），只能整体列出后再按字段挑。
+limit_tc_qdisc_line() {
+	local dev=$1 kind=${2:-root} tcbin
+	tcbin=$(tc_bin) || return 1
+	"$tcbin" qdisc show dev "$dev" 2>/dev/null | awk -v k="$kind" '
+		$1 != "qdisc" { next }
+		k == "root" {
+			for (i = 1; i <= NF; i++) if ($i == "root") { print; exit }
+		}
+		k == "ingress" {
+			if ($2 == "ingress") { print; exit }
+		}
+	'
+}
+
+# 无 ifb 时下行在 ingress police 过滤器里，从 filter 抠 rate。
+limit_probe_police_rate() {
+	local dev=$1 tcbin blob
+	tcbin=$(tc_bin) || return 1
+	blob=$("$tcbin" filter show dev "$dev" parent ffff: 2>/dev/null | tr '\n' ' ')
+	[[ "$blob" =~ police[[:space:]].*rate[[:space:]]+([0-9]+(\.[0-9]+)?)([KMGkmg]?[Bb]it|[KkMm]bps) ]] || return 1
+	limit_parse_tc_rate "rate ${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+}
+
 limit_probe_tc() {
 	local dev=$1 tcbin ifb root_line ifb_line
 	LIMIT_UP=""; LIMIT_DOWN=""; LIMIT_IFB=""; LIMIT_SOURCE=""
 	tcbin=$(tc_bin) || return 1
-	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
+	root_line=$(limit_tc_qdisc_line "$dev" root || true)
 	[[ "$root_line" == *tbf* ]] || return 1
 	limit_parse_tc_rate "$root_line" || return 1
 	LIMIT_UP="$LIMIT_TC_RATE"
 	ifb=$(limit_ifb_name "$dev")
 	if [[ -d "/sys/class/net/$ifb" ]]; then
-		ifb_line=$("$tcbin" qdisc show dev "$ifb" root 2>/dev/null | head -1 || true)
+		ifb_line=$(limit_tc_qdisc_line "$ifb" root || true)
 		if [[ "$ifb_line" == *tbf* ]] && limit_parse_tc_rate "$ifb_line"; then
 			LIMIT_DOWN="$LIMIT_TC_RATE"
 			LIMIT_IFB="$ifb"
 		fi
 	fi
 	if [[ -z "$LIMIT_DOWN" ]]; then
-		if "$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | grep -q ingress; then
-			LIMIT_DOWN="$LIMIT_UP"
+		if [[ -n "$(limit_tc_qdisc_line "$dev" ingress || true)" ]]; then
+			if limit_probe_police_rate "$dev"; then
+				LIMIT_DOWN="$LIMIT_TC_RATE"
+			else
+				LIMIT_DOWN="$LIMIT_UP"
+			fi
 		fi
 	fi
 	LIMIT_SOURCE=tc
@@ -1154,9 +1184,7 @@ limit_read_state() {
 }
 
 limit_live_tbf() {
-	local dev=$1 tcbin
-	tcbin=$(tc_bin) || return 1
-	"$tcbin" qdisc show dev "$dev" root 2>/dev/null | grep -q tbf
+	limit_tc_qdisc_line "$1" root | grep -q tbf
 }
 
 limit_current() {
@@ -1237,11 +1265,11 @@ limit_query() {
 }
 
 limit_show() {
-	local dev=$1 tcbin root_line ingress_line cur
-	tcbin=$(tc_bin) || die "没有 tc（请安装 iproute2）"
+	local dev=$1 root_line ingress_line cur
+	tc_bin >/dev/null || die "没有 tc（请安装 iproute2）"
 	cur=$(limit_status_text "$dev")
-	root_line=$("$tcbin" qdisc show dev "$dev" root 2>/dev/null | head -1 || true)
-	ingress_line=$("$tcbin" qdisc show dev "$dev" ingress 2>/dev/null | head -1 || true)
+	root_line=$(limit_tc_qdisc_line "$dev" root || true)
+	ingress_line=$(limit_tc_qdisc_line "$dev" ingress || true)
 	echo "限速（$dev）：${cur:-无}"
 	[[ -n "${LIMIT_SOURCE:-}" ]] && echo "  来源    : $LIMIT_SOURCE"
 	echo "  tc root   : ${root_line:-（无）}"
