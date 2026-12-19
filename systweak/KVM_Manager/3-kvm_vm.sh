@@ -23,6 +23,9 @@ usage() {
   destroy              强制断电（需确认）
   status               显示状态
   autostart on|off     设置开机自启
+  config [VM]          查看并修改内存、CPU（需关机）
+  memory [VM] <GiB>    改内存
+  cpu [VM] <数量>      改 CPU
 
 示例:
   ${VM_SCRIPT_NAME}                          # 交互菜单
@@ -131,10 +134,10 @@ cmd_status() {
     ')
     display_uri=$(kvm_virsh domdisplay "$domain" 2>/dev/null || echo "-")
     kvm_heading "虚拟机: $domain"
-    echo "  状态:     $state"
-    echo "  自启动:   ${autostart:-?}"
-    echo "  显示:     ${display_uri}"
-    echo "  连接:     ${KVM_VIRSH_URI:-默认}"
+    kvm_kv "状态:" "$state" state
+    kvm_kv "自启动:" "${autostart:-?}" onoff
+    kvm_kv "显示:" "${display_uri}" path
+    kvm_kv "连接:" "${KVM_VIRSH_URI:-默认}" path
 }
 
 cmd_autostart() {
@@ -152,6 +155,97 @@ cmd_autostart() {
         *)
             kvm_die "autostart 参数应为 on 或 off，收到: $mode"
             ;;
+    esac
+}
+
+kvm_vm_current_cpu() {
+    kvm_virsh dominfo "$1" 2>/dev/null | awk '
+        /CPU/ && !/时间/ && !/time/ && !done {
+            if (match($0, /[0-9]+/)) {
+                print substr($0, RSTART, RLENGTH)
+                done=1
+            }
+        }
+    ' || true
+}
+
+kvm_vm_current_mem_kib() {
+    kvm_virsh dominfo "$1" 2>/dev/null | awk '
+        /Max memory|最大内存/ && !done {
+            if (match($0, /[0-9]+/)) {
+                print substr($0, RSTART, RLENGTH)
+                done=1
+            }
+        }
+    ' || true
+}
+
+cmd_config_show() {
+    local domain="$1" cpu mem
+    cpu=$(kvm_vm_current_cpu "$domain")
+    mem=$(kvm_vm_current_mem_kib "$domain")
+    kvm_heading "虚拟机配置: $domain"
+    kvm_kv "CPU:" "${cpu:-?}" value
+    kvm_kv "内存:" "$(kvm_format_kib "${mem:-0}")" value
+    kvm_kv "自启:" "$(kvm_virsh dominfo "$domain" 2>/dev/null | awk '/Autostart|自动启动/ && !done { print $NF; done=1 }' || true)" onoff
+    echo
+    kvm_info "网卡: 该机菜单 n；共享: 10/11；开关机自启: a"
+}
+
+cmd_set_memory() {
+    local domain="$1" mem_gb="$2" mem_kib
+    kvm_require_shutoff "$domain"
+    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || kvm_die "内存须为正整数 GiB"
+    mem_kib=$((mem_gb * 1024 * 1024))
+    local old_kib
+    old_kib=$(kvm_vm_current_mem_kib "$domain")
+    if [ "${old_kib:-0}" -lt "$mem_kib" ]; then
+        kvm_virsh setmaxmem "$domain" "$mem_kib" --config
+        kvm_virsh setmem "$domain" "$mem_kib" --config
+    else
+        kvm_virsh setmem "$domain" "$mem_kib" --config
+        kvm_virsh setmaxmem "$domain" "$mem_kib" --config
+    fi
+    kvm_ok "内存已改为 ${mem_gb} GiB，下次启动生效"
+}
+
+cmd_set_cpu() {
+    local domain="$1" vcpus="$2" old
+    kvm_require_shutoff "$domain"
+    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || kvm_die "CPU 数量须为正整数"
+    old=$(kvm_vm_current_cpu "$domain")
+    if [ "${old:-0}" -lt "$vcpus" ]; then
+        kvm_virsh setvcpus "$domain" "$vcpus" --maximum --config
+        kvm_virsh setvcpus "$domain" "$vcpus" --config
+    else
+        kvm_virsh setvcpus "$domain" "$vcpus" --config
+        kvm_virsh setvcpus "$domain" "$vcpus" --maximum --config
+    fi
+    kvm_ok "CPU 已改为 ${vcpus}，下次启动生效"
+}
+
+cmd_config() {
+    local domain="$1"
+    local choice mem_gb vcpus
+    cmd_config_show "$domain"
+    [ -t 0 ] || return 0
+    echo
+    kvm_print_menu_1col "1) 改内存" "2) 改 CPU" "q) 返回"
+    echo -n "请选择: "
+    read -r choice || true
+    case "$choice" in
+        1)
+            echo -n "内存 GiB: "
+            read -r mem_gb || true
+            cmd_set_memory "$domain" "$mem_gb"
+            ;;
+        2)
+            echo -n "CPU 数量: "
+            read -r vcpus || true
+            cmd_set_cpu "$domain" "$vcpus"
+            ;;
+        ""|q|Q) return 0 ;;
+        *) kvm_warn "无效选择: $choice" ;;
     esac
 }
 
@@ -176,16 +270,17 @@ kvm_vm_interactive() {
         clear 2>/dev/null || true
         kvm_heading "电源与控制台"
         echo
-        echo "  1) 启动并打开界面"
-        echo "  2) 启动"
-        echo "  3) 打开界面（VM 已运行时）"
-        echo "  4) 优雅关机"
-        echo "  5) 强制关机（无系统盘时用）"
-        echo "  6) 重启"
-        echo "  7) 查看状态"
-        echo "  8) 强制断电 destroy"
-        echo "  9) 开机自启动 on/off"
-        echo "  q) 返回上级"
+        kvm_print_menu_1col \
+            "1) 启动并打开界面" \
+            "2) 启动" \
+            "3) 打开界面（VM 已运行时）" \
+            "4) 优雅关机" \
+            "5) 强制关机（无系统盘时用）" \
+            "6) 重启" \
+            "7) 查看状态" \
+            "8) 强制断电 destroy" \
+            "9) 开机自启动 on/off" \
+            "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
         read -r choice || true
@@ -288,6 +383,28 @@ main() {
         reboot|destroy|status)
             domain=$(kvm_resolve_domain "${1:-}")
             kvm_vm_run "$cmd" "$domain"
+            ;;
+        config)
+            domain=$(kvm_resolve_domain "${1:-}")
+            cmd_config "$domain"
+            ;;
+        memory)
+            if [ $# -ge 2 ]; then
+                domain=$(kvm_resolve_domain "$1")
+                cmd_set_memory "$domain" "$2"
+            else
+                domain=$(kvm_resolve_domain "")
+                cmd_set_memory "$domain" "${1:-}"
+            fi
+            ;;
+        cpu)
+            if [ $# -ge 2 ]; then
+                domain=$(kvm_resolve_domain "$1")
+                cmd_set_cpu "$domain" "$2"
+            else
+                domain=$(kvm_resolve_domain "")
+                cmd_set_cpu "$domain" "${1:-}"
+            fi
             ;;
         *)
             kvm_die "未知命令: $cmd（使用 -h 查看帮助）"

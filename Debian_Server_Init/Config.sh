@@ -39,6 +39,22 @@ SET_NGINX_RES_PASSWD=nginxLogin
 SET_TIME_ZONE=/usr/share/zoneinfo/Asia/Shanghai
 # SET_TIME_ZONE=0
 
+## debconf 预填 ##
+# 具体答案不写在这里，写在清单文件里。用户要加自己的预设，直接改清单。
+# 1=读取清单预填；0=完全不预填，apt 保持原来的交互问答。Preset=1
+SET_DEBCONF_PRESEED=1
+# 清单文件。相对路径相对于本脚本根目录。Preset=debconf.preseed
+SET_DEBCONF_PRESEED_FILE="debconf.preseed"
+# 清单里没有的题：0=安装时继续弹出询问（默认）；1=用软件包默认值静默，不再询问。Preset=0
+SET_DEBCONF_SILENT_DEFAULT=0
+
+## ClamAV 病毒库 ##
+# 默认 INDEX 不装 clamav。若你把它加进 INDEX，安装脚本会立刻 freshclam 下病毒库，apt 看起来像卡住。
+# 1=部署期间先不下病毒库（默认）；0=安装时立刻下载，可能等很久
+SET_CLAMAV_DEFER_UPDATE=1
+# 部署结束后是否在后台更新病毒库。1=后台更新（默认）；0=本次完全不下，以后手动 sudo freshclam
+SET_CLAMAV_UPDATE_AT_END=1
+
 ## 检查点一 ##==
 # 是否使用DEB822 Preset=1
 SET_DEB822=1

@@ -138,6 +138,127 @@ missing_any() {
   return 1
 }
 
+# clamav 装上后会同步 freshclam 下病毒库，apt 会停很久。
+# 单独跑本脚本时先拦住启动；GNOME 部署已拦住时只沿用，不在这里恢复。
+CLAMAV_DEFER_DIR="/var/lib/systweak-clamav-defer"
+CLAMAV_POLICY="/usr/sbin/policy-rc.d"
+CLAMAV_DEFER_OWNED=0
+
+clamav_policy_is_ours() {
+  [[ -f "$CLAMAV_POLICY" ]] && grep -q 'systweak-clamav-defer' "$CLAMAV_POLICY" 2>/dev/null
+}
+
+clamav_sudo() {
+  if [[ $EUID -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    die "需要 root 或 sudo 才能暂缓 ClamAV 病毒库下载"
+  fi
+}
+
+clamav_write_policy() {
+  clamav_sudo mkdir -p "$CLAMAV_DEFER_DIR"
+  if [[ $EUID -eq 0 ]]; then
+    cat >"$CLAMAV_POLICY" <<'EOF'
+#!/bin/sh
+# systweak-clamav-defer
+# 安装期间禁止启动 ClamAV 更新和守护进程，避免 apt 卡在病毒库下载。
+unit="$1"
+action="$2"
+if [ "$1" = "--quiet" ] || [ "$1" = "-q" ]; then
+	unit="$2"
+	action="$3"
+fi
+case "$unit" in
+	clamav-freshclam|clamav-freshclam.service|clamav-freshclam-once|clamav-freshclam-once.service|clamav-freshclam-once.timer|clamav-daemon|clamav-daemon.service|clamav-daemon.socket|clamav-milter|clamav-milter.service)
+		case "$action" in
+			status|stop|force-stop) ;;
+			*) exit 101 ;;
+		esac
+		;;
+esac
+if [ -x /var/lib/systweak-clamav-defer/policy-rc.d.orig ]; then
+	exec /var/lib/systweak-clamav-defer/policy-rc.d.orig "$@"
+fi
+exit 0
+EOF
+    chmod 755 "$CLAMAV_POLICY"
+  else
+    sudo tee "$CLAMAV_POLICY" >/dev/null <<'EOF'
+#!/bin/sh
+# systweak-clamav-defer
+# 安装期间禁止启动 ClamAV 更新和守护进程，避免 apt 卡在病毒库下载。
+unit="$1"
+action="$2"
+if [ "$1" = "--quiet" ] || [ "$1" = "-q" ]; then
+	unit="$2"
+	action="$3"
+fi
+case "$unit" in
+	clamav-freshclam|clamav-freshclam.service|clamav-freshclam-once|clamav-freshclam-once.service|clamav-freshclam-once.timer|clamav-daemon|clamav-daemon.service|clamav-daemon.socket|clamav-milter|clamav-milter.service)
+		case "$action" in
+			status|stop|force-stop) ;;
+			*) exit 101 ;;
+		esac
+		;;
+esac
+if [ -x /var/lib/systweak-clamav-defer/policy-rc.d.orig ]; then
+	exec /var/lib/systweak-clamav-defer/policy-rc.d.orig "$@"
+fi
+exit 0
+EOF
+    sudo chmod 755 "$CLAMAV_POLICY"
+  fi
+}
+
+clamav_defer_begin() {
+  if [[ "${SYSTWEAK_CLAMAV_DEFER:-0}" == "1" ]] || clamav_policy_is_ours; then
+    log "ClamAV 病毒库下载已由部署脚本暂缓"
+    return 0
+  fi
+  if [[ "${SYSTWEAK_CLAMAV_DEFER_UPDATE:-1}" == "0" ]]; then
+    return 0
+  fi
+  if [[ -e "$CLAMAV_POLICY" ]]; then
+    log "备份已有 $CLAMAV_POLICY"
+    clamav_sudo mkdir -p "$CLAMAV_DEFER_DIR"
+    clamav_sudo cp -a "$CLAMAV_POLICY" "$CLAMAV_DEFER_DIR/policy-rc.d.orig"
+  fi
+  log "安装 ClamAV 时先不下病毒库，避免 apt 卡住"
+  clamav_write_policy
+  CLAMAV_DEFER_OWNED=1
+}
+
+clamav_defer_restore() {
+  [[ "$CLAMAV_DEFER_OWNED" -eq 1 ]] || return 0
+  if [[ -e "$CLAMAV_DEFER_DIR/policy-rc.d.orig" ]]; then
+    clamav_sudo mv "$CLAMAV_DEFER_DIR/policy-rc.d.orig" "$CLAMAV_POLICY"
+    clamav_sudo chmod 755 "$CLAMAV_POLICY" 2>/dev/null || true
+  elif clamav_policy_is_ours; then
+    clamav_sudo rm -f "$CLAMAV_POLICY"
+  fi
+  clamav_sudo rm -rf "$CLAMAV_DEFER_DIR"
+  CLAMAV_DEFER_OWNED=0
+}
+
+clamav_update_bg() {
+  command -v freshclam >/dev/null 2>&1 || return 0
+  log "后台更新 ClamAV 病毒库"
+  clamav_sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  clamav_sudo systemctl start --no-block clamav-freshclam-once.timer >/dev/null 2>&1 || true
+  clamav_sudo systemctl start --no-block clamav-freshclam-once.service >/dev/null 2>&1 || true
+  clamav_sudo systemctl start --no-block clamav-freshclam.service >/dev/null 2>&1 || true
+  clamav_sudo systemctl start --no-block clamav-daemon.service >/dev/null 2>&1 || true
+}
+
+clamav_defer_finish() {
+  [[ "$CLAMAV_DEFER_OWNED" -eq 1 ]] || return 0
+  clamav_defer_restore
+  clamav_update_bg
+}
+
 # 整批失败就改成逐个装。某个发行版没有的包跳过，不让整次安装停掉。
 apt_install_list() {
   local -a pkgs=("$@") need=() failed=()
@@ -965,7 +1086,13 @@ main() {
     fi
     apt_install_list "${APT_CORE[@]}"
     apt_install_list "${APT_SOFT[@]}"
-    [[ "$WITH_NAUTILUS" -eq 1 ]] && apt_install_list "${APT_NAUTILUS[@]}"
+    if [[ "$WITH_NAUTILUS" -eq 1 ]]; then
+      clamav_defer_begin
+      trap 'clamav_defer_restore' EXIT
+      apt_install_list "${APT_NAUTILUS[@]}"
+      trap - EXIT
+      clamav_defer_finish
+    fi
     if [[ "$APT_PY_EXTRA" -eq 1 ]]; then
       apt_install_list "${APT_PY[@]}"
       [[ "$WITH_IMAGEGPS" -eq 1 ]] && apt_install_list "${APT_IMAGEGPS[@]}"

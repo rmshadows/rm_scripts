@@ -50,6 +50,7 @@ netswitch --limit all off
 # 只限一块
 netswitch --limit eth0 1mbps
 netswitch --limit wlan0 500kbps
+netswitch --limit eth0 1mbps -y    # 不再问是否确认
 netswitch --limit eth0 off
 
 # 查看
@@ -151,3 +152,4 @@ netcli
 - 通过正在上网的那块网卡 SSH 时，断网 / 改路由可能把自己踢掉；CLI 写操作会再确认。
 - `netswitch --undo` 只撤销**最近一次**开关类操作（含 `all` / `--only` / `--primary`），不含限速。
 - 限速免密已在 `sudo ./deploy.sh install` 时装好。
+- `netswitch --limit 网卡 速率 -y` 可跳过限速确认。

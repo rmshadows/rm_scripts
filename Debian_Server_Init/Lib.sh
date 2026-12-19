@@ -68,6 +68,8 @@ onSigint() {
 
 # 正常退出需要执行的
 onExit() {
+	# 先恢复 policy-rc.d，再撤掉临时免密 sudo，否则中断后 ClamAV 服务会一直被拦住
+	deploy_clamav_defer_restore
 	cancelTempSudoer
 }
 
@@ -224,6 +226,16 @@ deploy_prepare_interactive() {
 		prompt -w "请直接在终端运行：bash Debian_13_Server_Setup.sh（不要再套一层管道或无 -t 的 ssh）"
 		return 1
 	fi
+	# 只有 Config 打开「默认选项静默」时，主流程才 noninteractive
+	if deploy_debconf_silent_default && [ "${DEPLOY_APT_FORCE_INTERACTIVE:-0}" -eq 0 ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		export DEBIAN_PRIORITY="${DEBIAN_PRIORITY:-high}"
+		export APT_LISTCHANGES_FRONTEND=none
+		export APT_LISTBUGS_FRONTEND=none
+		export TERM="${TERM:-xterm-256color}"
+		return 0
+	fi
+	# 有 TTY 时禁止 noninteractive，否则缺答案的题会静默乱选
 	if [ -z "${DEBIAN_FRONTEND:-}" ] || [ "${DEBIAN_FRONTEND}" = "noninteractive" ]; then
 		if command -v whiptail >/dev/null 2>&1 || command -v dialog >/dev/null 2>&1; then
 			export DEBIAN_FRONTEND=dialog
@@ -231,8 +243,290 @@ deploy_prepare_interactive() {
 			export DEBIAN_FRONTEND=readline
 		fi
 	fi
+	unset APT_LISTCHANGES_FRONTEND APT_LISTBUGS_FRONTEND
 	export TERM="${TERM:-xterm-256color}"
 	return 0
+}
+
+deploy_debconf_preseed_on() {
+	[ "${SET_DEBCONF_PRESEED:-1}" -eq 1 ]
+}
+
+deploy_debconf_silent_default() {
+	deploy_debconf_preseed_on && [ "${SET_DEBCONF_SILENT_DEFAULT:-0}" -eq 1 ]
+}
+
+deploy_debconf_set() {
+	local owner="$1"
+	local question="$2"
+	local type="$3"
+	local value="$4"
+	printf '%s %s %s %s\n' "$owner" "$question" "$type" "$value" | sudo debconf-set-selections
+}
+
+deploy_pkg_installed() {
+	local status
+	status=$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)
+	[[ "$status" == *"install ok installed"* ]]
+}
+
+deploy_debconf_preseed_path() {
+	local f="${SET_DEBCONF_PRESEED_FILE:-debconf.preseed}"
+	if [[ "$f" != /* ]]; then
+		f="${DEPLOY_SCRIPT_ROOT:-.}/$f"
+	fi
+	printf '%s' "$f"
+}
+
+deploy_debconf_preseed_files() {
+	local main localf
+	main=$(deploy_debconf_preseed_path)
+	printf '%s\n' "$main"
+	localf="${main}.local"
+	if [ -f "$localf" ]; then
+		printf '%s\n' "$localf"
+	fi
+}
+
+deploy_debconf_preseed_owners() {
+	local f
+	while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		awk '!/^[[:space:]]*#/ && NF >= 4 { print $1 }' "$f"
+	done < <(deploy_debconf_preseed_files) | awk 'NF && !seen[$0]++'
+}
+
+deploy_debconf_apply_file() {
+	local f="$1"
+	if [ ! -f "$f" ]; then
+		prompt -e "找不到 debconf 预填清单：$f"
+		return 1
+	fi
+	if ! debconf-set-selections -c "$f"; then
+		prompt -e "预填清单格式不对：$f"
+		prompt -w "每行应为：软件包名 问题名 类型 答案"
+		return 1
+	fi
+	prompt -x "读取预填清单：$f"
+	awk '!/^[[:space:]]*#/ && NF >= 4 { print }' "$f" | while IFS= read -r line; do
+		prompt -k "  " "$line"
+	done
+	sudo debconf-set-selections "$f"
+}
+
+deploy_debconf_keep_existing_seen() {
+	local line owner question type value
+	while IFS=$'\t' read -r owner question type value; do
+		[ -n "$question" ] || continue
+		deploy_debconf_set "$owner" "$question" "$type" "$value"
+	done < <(python3 - <<'PY'
+from pathlib import Path
+
+def blocks(path):
+    text = Path(path).read_text(errors="replace")
+    cur = []
+    for line in text.splitlines():
+        if line.strip() == "":
+            if cur:
+                yield cur
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        yield cur
+
+types = {}
+owners = {}
+for b in blocks("/var/cache/debconf/templates.dat"):
+    name = typ = owner = None
+    for ln in b:
+        if ln.startswith("Name: "):
+            name = ln[6:]
+        elif ln.startswith("Type: "):
+            typ = ln[6:]
+        elif ln.startswith("Owners: "):
+            owner = ln[8:].split(",")[0].strip()
+            if "/" in owner:
+                owner = owner.split("/", 1)[0]
+    if name and typ:
+        types[name] = typ
+        if owner:
+            owners[name] = owner
+
+for b in blocks("/var/cache/debconf/config.dat"):
+    name = value = flags = owner = None
+    for ln in b:
+        if ln.startswith("Name: "):
+            name = ln[6:]
+        elif ln.startswith("Value: "):
+            value = ln[7:]
+        elif ln.startswith("Flags: "):
+            flags = ln[7:]
+        elif ln.startswith("Owners: "):
+            owner = ln[8:].split(",")[0].strip()
+    if not name or value is None:
+        continue
+    if flags and "seen" in flags.split():
+        continue
+    typ = types.get(name)
+    if not typ or typ in ("error", "title", "text", "note"):
+        continue
+    own = owners.get(name) or owner
+    if not own:
+        continue
+    print(f"{own}\t{name}\t{typ}\t{value}")
+PY
+)
+}
+
+# 第一次 apt 之前调用。读取预填清单写入 debconf。
+# 清单里的题会被标成已回答，后面不再问。
+# 清单没有的题：默认继续弹窗；只有 SET_DEBCONF_SILENT_DEFAULT=1 才静默用默认值。
+deploy_preseed_debconf() {
+	local f owner owners_file reconf_frontend
+
+	if ! deploy_debconf_preseed_on; then
+		prompt -m "debconf 预填已关闭，apt 保持交互问答"
+		return 0
+	fi
+
+	prompt -x "预填 debconf：读取清单。清单里的题不再询问"
+	while IFS= read -r f; do
+		deploy_debconf_apply_file "$f" || return 1
+	done < <(deploy_debconf_preseed_files)
+
+	if deploy_debconf_silent_default; then
+		prompt -x "已开启默认选项静默：清单没有的题也标成已回答，后面用软件包默认值"
+		deploy_debconf_keep_existing_seen
+		reconf_frontend=noninteractive
+	else
+		prompt -x "未开启默认选项静默：清单没有的题，安装时继续弹出询问"
+		reconf_frontend=dialog
+		if ! command -v whiptail >/dev/null 2>&1 && ! command -v dialog >/dev/null 2>&1; then
+			reconf_frontend=readline
+		fi
+	fi
+
+	owners_file=$(mktemp)
+	deploy_debconf_preseed_owners >"$owners_file"
+	while IFS= read -r owner; do
+		[ -n "$owner" ] || continue
+		if deploy_pkg_installed "$owner"; then
+			prompt -x "按预填重新配置 $owner"
+			# dpkg-reconfigure 默认会把已经回答过的题再问一遍。
+			# --unseen-only：清单里已预填的题不再弹出；没预填的题仍按默认优先级询问。
+			if deploy_debconf_silent_default; then
+				sudo env DEBIAN_FRONTEND="$reconf_frontend" dpkg-reconfigure "$owner"
+			else
+				sudo env DEBIAN_FRONTEND="$reconf_frontend" \
+					dpkg-reconfigure --unseen-only --default-priority "$owner"
+			fi
+		fi
+	done <"$owners_file"
+	rm -f "$owners_file"
+
+	if deploy_debconf_silent_default; then
+		export DEBIAN_FRONTEND=noninteractive
+		prompt -s "debconf 预填完成，后续主流程 apt 将静默执行"
+	else
+		export DEBIAN_FRONTEND="$reconf_frontend"
+		prompt -s "debconf 预填完成。清单没有的题，后续 apt 仍会询问"
+	fi
+}
+
+# ClamAV 安装后 postinst 会同步跑 freshclam。病毒库很大，apt 会停在 Setting up。
+DEPLOY_CLAMAV_DEFER_DIR="/var/lib/systweak-clamav-defer"
+DEPLOY_CLAMAV_POLICY="/usr/sbin/policy-rc.d"
+
+deploy_clamav_defer_on() {
+	[ "${SET_CLAMAV_DEFER_UPDATE:-1}" -eq 1 ]
+}
+
+deploy_clamav_policy_is_ours() {
+	[ -f "$DEPLOY_CLAMAV_POLICY" ] && grep -q 'systweak-clamav-defer' "$DEPLOY_CLAMAV_POLICY" 2>/dev/null
+}
+
+deploy_clamav_write_policy() {
+	sudo mkdir -p "$DEPLOY_CLAMAV_DEFER_DIR"
+	sudo tee "$DEPLOY_CLAMAV_POLICY" >/dev/null <<'EOF'
+#!/bin/sh
+# systweak-clamav-defer
+# 部署期间禁止启动 ClamAV 更新和守护进程，避免 apt 卡在病毒库下载。
+unit="$1"
+action="$2"
+if [ "$1" = "--quiet" ] || [ "$1" = "-q" ]; then
+	unit="$2"
+	action="$3"
+fi
+case "$unit" in
+	clamav-freshclam|clamav-freshclam.service|clamav-freshclam-once|clamav-freshclam-once.service|clamav-freshclam-once.timer|clamav-daemon|clamav-daemon.service|clamav-daemon.socket|clamav-milter|clamav-milter.service)
+		case "$action" in
+			status|stop|force-stop) ;;
+			*) exit 101 ;;
+		esac
+		;;
+esac
+if [ -x /var/lib/systweak-clamav-defer/policy-rc.d.orig ]; then
+	exec /var/lib/systweak-clamav-defer/policy-rc.d.orig "$@"
+fi
+exit 0
+EOF
+	sudo chmod 755 "$DEPLOY_CLAMAV_POLICY"
+}
+
+deploy_clamav_defer_begin() {
+	if ! deploy_clamav_defer_on; then
+		prompt -m "ClamAV 病毒库按软件包默认：安装时立刻下载"
+		return 0
+	fi
+	if deploy_clamav_policy_is_ours; then
+		export SYSTWEAK_CLAMAV_DEFER=1
+		prompt -m "ClamAV 病毒库下载已暂缓"
+		return 0
+	fi
+	if [ -e "$DEPLOY_CLAMAV_POLICY" ]; then
+		prompt -x "备份已有 $DEPLOY_CLAMAV_POLICY"
+		sudo mkdir -p "$DEPLOY_CLAMAV_DEFER_DIR"
+		sudo cp -a "$DEPLOY_CLAMAV_POLICY" "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig"
+	fi
+	prompt -x "部署期间暂缓 ClamAV 病毒库下载，避免 apt 卡住"
+	deploy_clamav_write_policy
+	export SYSTWEAK_CLAMAV_DEFER=1
+}
+
+deploy_clamav_defer_restore() {
+	if ! deploy_clamav_policy_is_ours && [ ! -e "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" ]; then
+		return 0
+	fi
+	if [ -e "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" ]; then
+		sudo mv "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" "$DEPLOY_CLAMAV_POLICY"
+		sudo chmod 755 "$DEPLOY_CLAMAV_POLICY" 2>/dev/null || true
+	elif deploy_clamav_policy_is_ours; then
+		sudo rm -f "$DEPLOY_CLAMAV_POLICY"
+	fi
+	sudo rm -rf "$DEPLOY_CLAMAV_DEFER_DIR"
+	unset SYSTWEAK_CLAMAV_DEFER
+}
+
+deploy_clamav_update_bg() {
+	if [ "${SET_CLAMAV_UPDATE_AT_END:-1}" -ne 1 ]; then
+		prompt -m "本次不更新 ClamAV 病毒库。以后可运行：sudo freshclam"
+		return 0
+	fi
+	if ! command -v freshclam >/dev/null 2>&1; then
+		return 0
+	fi
+	prompt -x "后台更新 ClamAV 病毒库（不挡住部署结束）"
+	sudo systemctl daemon-reload >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam-once.timer >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam-once.service >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam.service >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-daemon.service >/dev/null 2>&1 || true
+}
+
+deploy_clamav_defer_finish() {
+	deploy_clamav_defer_restore
+	deploy_clamav_update_bg
 }
 
 # 执行apt命令 注意，检查点一后才能使用这个方法
@@ -250,10 +544,18 @@ doApt() {
 		fi
 	fi
 	if [ "$1" = "install" ] || [ "$1" = "remove" ] || [ "$1" = "purge" ] || [ "$1" = "dist-upgrade" ] || [ "$1" = "upgrade" ] || [ "$1" = "full-upgrade" ]; then
-		deploy_prepare_interactive || prompt -w "无 TTY，debconf 问答可能无法操作"
+		if deploy_is_ci; then
+			deploy_prepare_interactive || true
+		elif deploy_debconf_silent_default && [ "${DEPLOY_APT_FORCE_INTERACTIVE:-0}" -eq 0 ]; then
+			export DEBIAN_FRONTEND=noninteractive
+			export APT_LISTCHANGES_FRONTEND=none
+			export APT_LISTBUGS_FRONTEND=none
+		else
+			deploy_prepare_interactive || prompt -w "无 TTY，debconf 问答可能无法操作"
+		fi
 	fi
 	# sudo 默认 env_reset，不把 DEBIAN_FRONTEND 传下去则对话框出不来
-	local _sudo=(sudo --preserve-env=DEBIAN_FRONTEND,DEBCONF_FRONTEND,TERM,LANG,LC_ALL,LANGUAGE,DISPLAY)
+	local _sudo=(sudo --preserve-env=DEBIAN_FRONTEND,DEBCONF_FRONTEND,DEBIAN_PRIORITY,APT_LISTCHANGES_FRONTEND,APT_LISTBUGS_FRONTEND,TERM,LANG,LC_ALL,LANGUAGE,DISPLAY)
 	if [ "$1" = "install" ] || [ "$1" = "remove" ] || [ "$1" = "purge" ] || [ "$1" = "dist-upgrade" ] || [ "$1" = "upgrade" ] || [ "$1" = "full-upgrade" ]; then
 		if [ "$SET_APT_RUN_WITHOUT_ASKING" -eq 0 ]; then
 			"${_sudo[@]}" apt "$@"

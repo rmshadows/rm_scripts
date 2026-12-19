@@ -1,11 +1,12 @@
 # Debian13_Server.sh
 
->Current Version: 0.1.10
+>Current Version: 0.1.12
 
 ## 目录结构
 
 - `0`、`1`等数字文件夹：0表示固定运行的脚本。1，2，3分别对应检查的一、二、三等，里面可能有子配置文件`cfg.sh`，同时还有一个`setup.sh`是运行的脚本。
 - `Config.sh`是总配置，`Config_Templates`是配置模板。
+- `debconf.preseed` 是 debconf 预填清单。用户要加自己的预设，改这份文件，或另建 `debconf.preseed.local`。
 - `Debian_13_Server_Setup.sh`，程序入口，主要运行的脚本。
 - `GlobalVariables.sh`，全局变量，需要填写密码。
 - `Lib.sh`脚本函数库。
@@ -24,7 +25,7 @@
 4. 补充需要的资源(比如一些个人个性化配置)
 5. 用 **root** 运行`Debian_13_Server_Setup.sh`（首次必须 `y` 确认）
 
-`SET_APT_TO_INSTALL_LATER` 是黑名单：只从**当前 INDEX** 挑出的包放到脚本末尾再装（如你把 apt-listbugs 写进 INDEX 3）。不在 INDEX 里的不会强行装。INDEX 2 = INDEX 1 + `4/cfg.sh` 里的增量。
+`SET_APT_TO_INSTALL_LATER` 是黑名单：只从**当前 INDEX** 挑出的包放到脚本末尾再装（如你把 apt-listbugs 写进 INDEX 3）。不在 INDEX 里的不会强行装。INDEX 2 = INDEX 1 + `4/cfg.sh` 里的增量。默认开启 debconf 预填：答案写在 `debconf.preseed` 清单里；清单没有的题默认继续询问。
 
 ### 失败后续跑
 
@@ -34,6 +35,10 @@
 - `SET_DEPLOY_RESET=1`：清除进度，强制从头运行
 - `SET_DEPLOY_SKIP_CONFIRM=1`（默认）：**仅续跑**时跳过「是否开始」；首次部署仍必须输入 `y`
 - `SET_DEPLOY_FULL_LOG=0`（默认）：不套 `script`，直接用真实终端（debconf / pager 可交互）。设为 `1` 才全文录像（`script -f`）
+- `SET_DEBCONF_PRESEED=1`（默认）：第一次 apt 前读取 `debconf.preseed`（若有 `debconf.preseed.local` 再读它）。清单里的题不再询问
+- `SET_DEBCONF_SILENT_DEFAULT=0`（默认）：清单没有的题，安装时继续弹出询问。设为 `1` 才用软件包默认值静默
+- 清单格式来自 Debian 官方 `debconf-set-selections`：`软件包名 问题名 类型 答案`
+- `SET_CLAMAV_DEFER_UPDATE=1`（默认）：若装了 clamav，部署期间不让 freshclam 卡住 apt。`SET_CLAMAV_UPDATE_AT_END=1`（默认）结束时后台更新病毒库
 
 `SET_APT_RUN_WITHOUT_ASKING=1` 时，`apt modernize-sources` 会带 `-y`，不会再停在 `Rewrite sources? [Y/n]`。检查点脚本在当前终端 `source`，不再用管道/`tee` 包一层（否则会像要按回车才能继续）。
 
@@ -196,6 +201,13 @@
 - `### archive` ——旧函数存档
 
 ## 更新日志
+
+- 2026.12.19——0.1.12
+  - 预填后重新配置已安装包时改用 `dpkg-reconfigure --unseen-only --default-priority`，避免已回答的题再弹一次
+
+- 2026.12.19——0.1.11
+  - 默认 debconf 预填：答案放在 `debconf.preseed` 清单，用户可追加；清单没有的题默认继续询问，`SET_DEBCONF_SILENT_DEFAULT=1` 才静默用默认值
+  - 若 INDEX 装了 clamav，部署期间暂缓病毒库下载，避免 apt 停在 freshclam；结束后默认后台更新
 
 - 2026.09.13——0.1.10
   - 检查点六新增 fail2ban SSH 爆破防护：未装则安装，写入 /etc/fail2ban/jail.local（覆盖前 backupFile），backend=systemd 走 journald（Debian 13 默认无 rsyslog/auth.log 也可用），`fail2ban-client -t` 校验后 enable --now + reload；保留密码登录

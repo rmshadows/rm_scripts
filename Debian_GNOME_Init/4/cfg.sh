@@ -8,10 +8,11 @@ GNOME 扩展包说明见 4/README.md
 
 # 稍后安装黑名单：从当前 INDEX 里挑出这些包，脚本结束再装（格式同 INDEX）。
 # 若某包写在黑名单但不在当前 INDEX，也会稍后安装。
+# clamav 不要放这里：检查点三装 Office 依赖时已经会装上，黑名单挡不住病毒库下载。
+# 部署期间是否暂缓 freshclam，看 Config.sh 的 SET_CLAMAV_DEFER_UPDATE。
 SET_APT_TO_INSTALL_LATER="
 - apt-listbugs——apt显示bug信息。注意：阻碍自动安装，请过后手动安装
 - apt-listchanges——apt显示更改。注意：阻碍自动安装，请过后手动安装
-- wireshark——wireshark。注意：阻碍自动安装，请过后手动安装
 "
 
 # 与 INDEX_3 相同用途；建议直接改 APT_TO_INSTALL_INDEX_3
@@ -100,6 +101,7 @@ APT_TO_INSTALL_INDEX_1="
 - vim——经典终端文本编辑器（Vim）。
 - vlc——功能强大的多媒体播放器。
 - wget——非交互式网络下载工具。
+- wireshark——图形化抓包。普通用户能否抓包由 debconf.preseed 清单预填。
 - xdotool——X窗口自动化/脚本模拟输入工具。
 - xsel——操作X剪贴板的命令行工具。
 - zenity——通过命令行弹出GTK+对话框（脚本交互）。
@@ -201,6 +203,7 @@ APT_TO_INSTALL_INDEX_2="
 - vim——经典终端文本编辑器（Vim）。
 - vlc——功能强大的多媒体播放器。
 - wget——非交互式网络下载工具。
+- wireshark——图形化抓包。普通用户能否抓包由 debconf.preseed 清单预填。
 - xdotool——X窗口自动化/脚本模拟输入工具。
 - xsel——操作X剪贴板的命令行工具。
 - yt-dlp——youtube-dl的高维护分支，视频下载利器。

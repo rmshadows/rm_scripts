@@ -1,11 +1,12 @@
 # Debian_13_GNOME.sh
 
->Current Version: 0.1.4
+>Current Version: 0.1.7
 
 ## 目录结构
 
 - `0`、`1`等数字文件夹：0表示固定运行的脚本。1，2，3分别对应检查的一、二、三等，里面可能有子配置文件`cfg.sh`，同时还有一个`setup.sh`是运行的脚本。
 - `Config.sh`是总配置，`Config_Templates`是配置模板。
+- `debconf.preseed` 是 debconf 预填清单。用户要加自己的预设，改这份文件，或另建 `debconf.preseed.local`。
 - `Debian_13_Bookworm_GNOME_Setup.sh`，程序入口，主要运行的脚本。
 - `GlobalVariables.sh`，全局变量。root 密码在 `Config.sh` 开头的 `ROOT_PASSWD`。
 - `Lib.sh`脚本函数库。
@@ -17,11 +18,11 @@
 适用：Debian 13 GNOME
 
 1. 检查是否符合脚本系统要求（Debian 13 GNOME，**普通用户**，不要 root）
-2. 配置好`Config.sh`以及数字目录下的`cfg.sh`（如有必要）
+2. 配置好`Config.sh`、`debconf.preseed`以及数字目录下的`cfg.sh`（如有必要）
 3. 补充需要的资源(比如一些个人个性化配置)
 4. 在 GNOME 终端运行`Debian_13_GNOME_Setup.sh`。直接跑也可以，**首次必须输入 y**；脚本会先警告（sudo 免密、zsh、raspi-firmware 等）并做必要检查（TTY、缺 ROOT_PASSWD 时先要 root 密码）。直接回车 = 取消。
 
-白霜拼音词库在仓库 `5/RIME_FROST/`（精简离线包，部署时本地拷贝，不访问 GitHub）。`SET_APT_TO_INSTALL_LATER` 是黑名单：从当前 INDEX 挑出的包放到脚本末尾再装（如 apt-listbugs）。
+白霜拼音词库在仓库 `5/RIME_FROST/`（精简离线包，部署时本地拷贝，不访问 GitHub）。`SET_APT_TO_INSTALL_LATER` 是黑名单：从当前 INDEX 挑出的包放到脚本末尾再装（如 apt-listbugs）。默认开启 debconf 预填：答案写在 `debconf.preseed` 清单里；清单没有的题默认继续询问。ClamAV 在检查点三就会随 Office 依赖装上，放到黑名单挡不住病毒库下载；默认 `SET_CLAMAV_DEFER_UPDATE=1`，部署期间先不下库，结束后再后台更新。默认 `SET_TRIM_L10N=1`：升级前只留英文和当前 locale 语言包。
 
 ### 失败后续跑
 
@@ -30,7 +31,13 @@
 - `SET_DEPLOY_RESUME=1`（默认）：启用续跑，跳过已完成步骤
 - `SET_DEPLOY_RESET=1`：清除进度，强制从头运行
 - `SET_DEPLOY_SKIP_CONFIRM=1`（默认）：**仅续跑**时跳过「是否开始」；首次部署仍必须输入 `y`
-- `SET_DEPLOY_FULL_LOG=0`（默认）：不套 `script`，直接用真实终端（wireshark / 显示管理器等 debconf 可交互）。设为 `1` 才全文录像（`script -f`）
+- `SET_DEPLOY_FULL_LOG=0`（默认）：不套 `script`，直接用真实终端。设为 `1` 才全文录像（`script -f`）
+- `SET_DEBCONF_PRESEED=1`（默认）：第一次 apt 前读取 `debconf.preseed`（若有 `debconf.preseed.local` 再读它）。清单里的题不再询问
+- `SET_DEBCONF_SILENT_DEFAULT=0`（默认）：清单没有的题，安装时继续弹出询问。设为 `1` 才用软件包默认值静默
+- 清单格式来自 Debian 官方 `debconf-set-selections`：`软件包名 问题名 类型 答案`。例如 `wireshark-common wireshark-common/install-setuid boolean false`
+- `SET_CLAMAV_DEFER_UPDATE=1`（默认）：部署期间不让 freshclam 卡住 apt。`SET_CLAMAV_UPDATE_AT_END=1`（默认）结束时后台更新病毒库；设为 `0` 则本次完全不下，以后手动 `sudo freshclam`
+- `SET_DEPLOY_KEEP_AWAKE=1`（默认）：部署全程抑制空闲息屏/锁屏。正常结束、Ctrl+C、中途退出都会撤掉，不改长期 GNOME 设置。设为 `0` 则不干预
+- `SET_TRIM_L10N=1`（默认）：语言包只保留英文和当前 locale（如 `zh_CN` 留 en + 简体中文），其余卸载。检查点一升级前就会做，并写入 `/etc/apt/preferences.d/debian-gnome-init-l10n`，避免以后升级再装回几十个 `libreoffice-help-*` / `*-l10n-*`。`SET_TRIM_L10N=0` 关闭。额外语言写在 `SET_TRIM_L10N_EXTRA`
 
 ## 脚本运行流程
 
@@ -230,7 +237,8 @@
 
 - `backupFile ()`——备份配置文件。先检查是否有bak结尾的备份文件，没有则创建，有则另外覆盖一个newbak文件。$1 :文件名
 
-- `doApt ()`——执行 apt。本机第一次部署会提示 unattended-upgrade 可能占锁（之后写入 `.deploy_apt_hint`，续跑不再提示）
+- `doApt ()`——执行 apt。本机第一次部署会提示 unattended-upgrade 可能占锁（之后写入 `.deploy_apt_hint`，续跑不再提示）。只有 `SET_DEBCONF_SILENT_DEFAULT=1` 时主流程才静默；清单没有的题默认继续询问
+- `deploy_preseed_debconf ()`——第一次 apt 前读取 `debconf.preseed` 清单写入答案。用户追加的预设也从这份清单读取
 
 - `addFolder ()`——新建文件夹。只能有一个参数$1
 
@@ -250,13 +258,25 @@
 
 完整包名与描述以 `4/cfg.sh` 为准，不要在本文件维护第二份。
 
-- **INDEX 1 轻量**（`Config.sh` 默认）：网络 debug（aircrack / nmap / hydra / tcpdump / wireshark 稍后装 等）、编程工具（build-essential / gcc / cmake / headers）、日常终端与文件、**仅 VLC**、7 个在用扩展 + `gnome-shell-extension-prefs`
+- **INDEX 1 轻量**（`Config.sh` 默认）：网络 debug（aircrack / nmap / hydra / tcpdump / wireshark 等）、编程工具（build-essential / gcc / cmake / headers）、日常终端与文件、**仅 VLC**、7 个在用扩展 + `gnome-shell-extension-prefs`
 - **INDEX 2 日用影音**：INDEX 1 + GIMP / Kdenlive / OBS / HandBrake / drawing / yt-dlp / gnucash / clamav / httrack / 刻录扩展 / grub-customizer / pavucontrol
 - **INDEX 3 自定义**：默认空，把需要的行拷进 `APT_TO_INSTALL_INDEX_3`
 
 GNOME 扩展对照表见 `4/README.md`。
 
 ## 更新日志
+
+- 2026.12.19——0.1.7
+  - 默认精简多语言包：只留英文和当前 locale 语言，其余卸载；检查点一升级前执行，并 pin 住，避免以后 `full-upgrade` 再解压一长串 LibreOffice 帮助和 l10n。`SET_TRIM_L10N=0` 可关
+
+- 2026.12.19——0.1.6
+  - 部署期间暂缓 ClamAV 病毒库下载，避免检查点三装 clamav 时 apt 停在 freshclam；结束后默认后台更新。`SET_CLAMAV_UPDATE_AT_END=0` 则本次完全不下
+  - 部署期间默认抑制空闲息屏/锁屏，结束或 Ctrl+C 后恢复；`SET_DEPLOY_KEEP_AWAKE=0` 可关掉
+  - 预填后重新配置已安装包时改用 `dpkg-reconfigure --unseen-only --default-priority`，避免 console-setup 等已回答的题再弹一次
+
+- 2026.12.19——0.1.5
+  - 默认 debconf 预填：答案放在 `debconf.preseed` 清单，用户可追加；清单没有的题默认继续询问，`SET_DEBCONF_SILENT_DEFAULT=1` 才静默用默认值
+  - Wireshark 预填为普通用户不能抓包，改回主流程安装；黑名单只留 apt-listbugs / apt-listchanges，末尾仍交互安装
 
 - 2026.09.13——0.1.4
   - 检查点六新增 fail2ban SSH 爆破防护（实现与 Server 版一致，桌面版放宽：120 分钟内失败 10 次封 1 小时）

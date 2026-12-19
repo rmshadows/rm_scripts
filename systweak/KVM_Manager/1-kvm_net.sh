@@ -90,7 +90,7 @@ cmd_net_stop() {
         return 0
     fi
     kvm_info "停止虚拟网络: $net"
-    kvm_virsh net-destroy "$net"
+    kvm_virsh net-destroy "$net" >/dev/null
     kvm_ok "已停止: $net"
 }
 
@@ -125,17 +125,17 @@ cmd_show() {
         kvm_warn "未找到网卡配置"
         return
     fi
-    echo "  类型:   $type"
+    kvm_kv "类型:" "$type" value
     if [ "$type" = "network" ]; then
-        echo "  模式:   NAT / 虚拟网络"
-        echo "  网络:   ${net:-?}"
+        kvm_kv "模式:" "NAT / 虚拟网络" value
+        kvm_kv "网络:" "${net:-?}"
     elif [ "$type" = "bridge" ]; then
-        echo "  模式:   桥接"
-        echo "  网桥:   ${br:-?}"
+        kvm_kv "模式:" "桥接" value
+        kvm_kv "网桥:" "${br:-?}"
     else
-        echo "  模式:   $type"
+        kvm_kv "模式:" "$type" value
     fi
-    echo "  MAC:    ${mac:-?}"
+    kvm_kv "MAC:" "${mac:-?}" path
     if kvm_domain_is_running "$domain"; then
         echo
         kvm_virsh domifaddr "$domain" 2>/dev/null || true
@@ -151,10 +151,14 @@ cmd_switch() {
     [ -n "${mac:-}" ] || kvm_die "无法读取网卡 MAC"
 
     kvm_heading "切换网卡: $domain"
-    echo "  当前: type=$type network=${net:-} bridge=${br:-} mac=$mac"
+    printf "  "; kvm_label "当前:"; printf " type="; kvm_paint "$_C_WHITE" "$type"
+    printf " network="; kvm_name "${net:-}"
+    printf " bridge="; kvm_name "${br:-}"
+    printf " mac="; kvm_path "$mac"; printf "\n"
     echo
-    echo "  1) NAT（libvirt 虚拟网络 default）"
-    echo "  2) 桥接（宿主机网桥）"
+    kvm_print_menu_1col \
+        "1) NAT（libvirt 虚拟网络 default）" \
+        "2) 桥接（宿主机网桥）"
     echo -n "请选择 [1/2]: "
     read -r choice
 
@@ -198,14 +202,15 @@ menu_interactive() {
         clear 2>/dev/null || true
         kvm_heading "网络管理"
         echo
-        echo "  1) 列出虚拟网络（default 等）"
-        echo "  2) 列出宿主机网桥"
-        echo "  3) 查看某 VM 网卡"
-        echo "  4) 切换 NAT / 桥接（需 VM 已关机）"
-        echo "  5) 启动虚拟网络"
-        echo "  6) 停止虚拟网络"
-        echo "  7) 虚拟网络开机自启"
-        echo "  q) 返回上级"
+        kvm_print_menu_1col \
+            "1) 列出虚拟网络（default 等）" \
+            "2) 列出宿主机网桥" \
+            "3) 查看某 VM 网卡" \
+            "4) 切换 NAT / 桥接（需 VM 已关机）" \
+            "5) 启动虚拟网络" \
+            "6) 停止虚拟网络" \
+            "7) 虚拟网络开机自启" \
+            "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
         read -r choice || true

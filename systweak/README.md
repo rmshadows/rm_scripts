@@ -56,6 +56,7 @@
 | `net/cli/` | 命令行管理有线/无线（原 CliNetwork）。入口 `net.sh`，安装后是 `netcli`。菜单里也能进 hostdns / netswitch / routeedit / netaid | 中（写操作前确认。即时生效失败时不断开网卡） |
 | `net/deploy.sh` | 一起安装、更新或卸掉 `netswitch`、`routeedit`、`netaid`、`hostdns` 和命令行网卡工具。只复制命令 | 好（卸命令；不删配置，不改当前路由。开机套用还在时先不卸 routeedit） |
 | `brightness/brightness-setup.sh` | 部署/卸载亮度调节。`--apply` 装到 `~/.local` 并写入 Ctrl+Super+左/右；`--undo` 卸快捷键和副本；`--reconfigure` 重走向导 | 好（卸快捷键、安装副本和配置；被覆盖的按键按备份恢复） |
+| `KVM_Manager/` | Bash + virsh 管 KVM。`sudo ./deploy.sh` 安装/更新；卸掉不碰虚拟机。管理员 `sudo kvm-manager`，办公 `kvm-guide`。磁盘可 **移动** 或 **复制成副本** 到别的盘；其他路径上的 qcow2 用首页 `d` 按原路径登记后再打开，见目录内 README | 好（卸命令；配置备份到 `~/.config/systweak/`；VM 不动） |
 | `git-github-proxy.sh` | GitHub：平时直连；失败时按仓库地址走 SOCKS（HTTPS）或 SSH 代理（可在上层目录指定子文件夹） | 好（删 SSH 配置块） |
 | `_template.sh` | 新脚本模板 | — |
 

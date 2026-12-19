@@ -5,7 +5,7 @@ export DEPLOY_SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DEPLOY_SCRIPT_ROOT" || exit 1
 
 :<<!说明
-Version：0.1.3
+Version：0.1.7
 预设参数（在这里修改预设参数, 谢谢）
 注意：如果没有注释，默认0 为否 1 为是。
 if [ "$" -eq 1 ];then
@@ -27,7 +27,7 @@ if [[ "$ELOG_FILE" != /* ]]; then
 	ELOG_FILE="$DEPLOY_SCRIPT_ROOT/$ELOG_FILE"
 fi
 
-# 默认直连真实终端。全文录像会套一层 PTY，debconf/ncurses 可能画不出或按键延迟。
+# 默认直连真实终端。全文录像会套一层 PTY，黑名单 pager / 缺答案补问可能画不出或按键延迟。
 if [ "${SET_DEPLOY_FULL_LOG:-0}" -eq 1 ] && [ -z "${DEPLOY_UNDER_SCRIPT:-}" ] && deploy_tty_ok && command -v script >/dev/null 2>&1; then
 	export DEPLOY_UNDER_SCRIPT=1
 	exec script -q -e -a -f -c "bash \"$DEPLOY_SCRIPT_ROOT/Debian_13_GNOME_Setup.sh\"" "$DEPLOY_SCRIPT_ROOT/${ELOG_FILE:-setup.log}"

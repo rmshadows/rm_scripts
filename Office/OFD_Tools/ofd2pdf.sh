@@ -2,9 +2,10 @@
 # ofd2pdf —— 公文 OFD 转 PDF（包装 zc310/ofd 的 ofd-converter）
 #
 # 用法：
+#   ./ofd2pdf.sh                          # 默认：本脚本同目录（含下级）全部 .ofd
 #   ./ofd2pdf.sh 公文.ofd
 #   ./ofd2pdf.sh a.ofd b.ofd -o 输出目录/
-#   ./ofd2pdf.sh ./某目录/                 # 转目录下全部 .ofd
+#   ./ofd2pdf.sh ./某目录/                 # 转该目录下全部 .ofd
 #   ./ofd2pdf.sh --setup                   # 只下载/检查转换器
 #   ./ofd2pdf.sh --help
 #
@@ -30,6 +31,7 @@ usage() {
 	cat <<EOF
 用法：ofd2pdf.sh [选项] <文件.ofd|目录>…
 
+  ./ofd2pdf.sh                    默认：脚本同目录（递归）全部 .ofd
   ./ofd2pdf.sh 公文.ofd
   ./ofd2pdf.sh a.ofd b.ofd -o 输出目录/
   ./ofd2pdf.sh ./公文包/
@@ -37,6 +39,7 @@ usage() {
   ./ofd2pdf.sh --force-download 强制重新下载转换器
   ./ofd2pdf.sh --help
 
+不带文件/目录参数时，递归转换「本脚本所在目录」下的 .ofd。
 默认：PDF 写在源文件同目录、同名换扩展名（公文.ofd → 公文.pdf）。
 -o 可指定输出文件（仅一个输入时）或输出目录（多个输入时）。
 
@@ -70,7 +73,7 @@ manual_hint() {
   4. 把 $BIN_NAME 拷到本脚本同目录：
       $HERE/
   5. chmod +x $HERE/$BIN_NAME
-  6. 再运行：./ofd2pdf.sh 你的文件.ofd
+	  6. 再运行：./ofd2pdf.sh
 
 也可以把本脚本拷到已有 $BIN_NAME 的目录里，在同一目录调用。
 EOF
@@ -206,7 +209,10 @@ main() {
 		exit 0
 	fi
 
-	[[ ${#args[@]} -gt 0 ]] || { usage; exit 1; }
+	if [[ ${#args[@]} -eq 0 ]]; then
+		args=("$HERE")
+		echo "未指定文件，默认扫描：$HERE（含子目录）"
+	fi
 
 	collect_inputs "${args[@]}"
 	conv=$(resolve_converter "$force_dl")

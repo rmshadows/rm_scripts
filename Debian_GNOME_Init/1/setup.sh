@@ -187,16 +187,21 @@ elif [ "$SET_ENABLE_UNATTENDED_UPGRADE" -eq 2 ]; then
     fi
 fi
 
-# 更新系统
+# 更新系统。先精简语言包，避免 full-upgrade 解压几十个 libreoffice-help / l10n
 if [ "$SET_APT_UPGRADE" -eq 0 ]; then
     prompt -x "仅更新仓库索引"
     doApt update
+    deploy_trim_l10n
 elif [ "$SET_APT_UPGRADE" -eq 1 ]; then
     prompt -x "更新整个系统中"
-    doApt update && doApt full-upgrade
+    doApt update
+    deploy_trim_l10n
+    doApt full-upgrade
 elif [ "$SET_APT_UPGRADE" -eq 2 ]; then
     prompt -x "仅更新软件"
-    doApt update && doApt upgrade
+    doApt update
+    deploy_trim_l10n
+    doApt upgrade
 fi
 
 # 检查APT状态
@@ -216,6 +221,8 @@ elif [ "$SET_APT_UPGRADE" -eq 2 ]; then
     prompt -x "仅更新软件"
     doApt update && doApt upgrade
 fi
+# 后面装软件前再扫一次，pin 仍在
+deploy_trim_l10n
 
 # 检查APT状态
 if [ "$?" -ne 0 ]; then

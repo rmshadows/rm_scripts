@@ -114,9 +114,9 @@ if [ "$SET_NAUTILUS_MENU" -eq 1 ]; then
     if [ -n "$office_init" ] && [ -f "$office_init" ]; then
         prompt -x "委托 $office_init"
         if [ "$(id -un)" = "$CURRENT_USER" ]; then
-            bash "$office_init" --yes
+            SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes
         else
-            sudo -H -u "$CURRENT_USER" bash "$office_init" --yes
+            sudo -H -u "$CURRENT_USER" env SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes
         fi
     else
         prompt -x "未启用 Office，安装基础包"

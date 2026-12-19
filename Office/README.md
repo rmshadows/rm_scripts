@@ -23,6 +23,8 @@ Github：https://github.com/rmshadows/
   * `./0-Off-init.sh --venv-auto`：静默改用当前终端（venv 的 `VIRTUAL_ENV`，conda 的 `CONDA_PREFIX`）。
   * `./0-Off-init.sh --venv-fixed ~/myenv`：静默改用这个目录。
 
+  装 `clamav` 时会先拦住 freshclam，避免 apt 停在病毒库下载。装完后在后台更新。GNOME 部署期间由部署脚本统一暂缓，本脚本不会提前恢复。
+
 ### 安装以后改哪里
 
 | 要改的 | 去哪改 |
@@ -76,7 +78,7 @@ Github：https://github.com/rmshadows/
 
 * **Office2txt.sh**：Word/Excel 批量转纯文本（保目录结构）。`./Office2txt.sh [目录|文件]` → `office_mirror/`；日志在 `office_mirror/_logs/`；缺依赖会提示安装（不自动 sudo）。
 
-* **OFD\_Tools/**：公文 OFD 转 PDF（包装 `ofd-converter`）。`./ofd2pdf.sh 公文.ofd`；缺转换器会自动下载，网络不通见目录内 README 手动放置。
+* **OFD\_Tools/**：公文 OFD 转 PDF（包装 `ofd-converter`）。`./ofd2pdf.sh` 默认递归转本目录全部 `.ofd`；缺转换器会自动下载，网络不通见目录内 README 手动放置。
 
 * **PDF\_Tools/**：PDF 合并、拆分、提取等工具集合目录。
 

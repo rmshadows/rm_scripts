@@ -8,6 +8,7 @@ INDEX 2 在 setup.sh 里会拼上 INDEX 1，本文件 INDEX_2 只写增量。
 注释
 
 # 稍后安装黑名单：只从当前 INDEX 挑出，脚本结束再装。不在 INDEX 里的不会强行装。
+# clamav 若写进 INDEX，不要靠黑名单挡病毒库下载；看 Config.sh 的 SET_CLAMAV_DEFER_UPDATE。
 SET_APT_TO_INSTALL_LATER="
 - apt-listbugs——apt显示bug信息。注意：阻碍自动安装，请过后手动安装
 - apt-listchanges——apt显示更改。注意：阻碍自动安装，请过后手动安装

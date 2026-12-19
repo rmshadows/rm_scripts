@@ -12,6 +12,15 @@
 deploy_print_preflight
 deploy_confirm_start $'\e[1;31m 已阅读以上警告？输入 y 开始部署（将改系统）。直接回车取消 [y/N]\e[0m'
 
+# 第一次 apt 之前预填 debconf，主流程升级/装包不再中途弹窗
+if ! deploy_preseed_debconf; then
+	prompt -e "debconf 预填失败"
+	exit 1
+fi
+
+# 若 INDEX 里有 clamav，先拦住 freshclam，避免 apt 停在病毒库下载
+deploy_clamav_defer_begin
+
 # 先于 apt/建用户：防止部署中途 SSH 空闲被云防火墙踢掉
 deploy_apply_ssh_keepalive
 # UFW 若已启用：先放行 SSH / 即将启用的 80、443，再装 nginx，避免服务起来却进不来

@@ -51,13 +51,21 @@ cmd_list() {
     local -a snaps=()
     mapfile -t snaps < <(kvm_snapshot_names "$domain")
     if [ "${#snaps[@]}" -eq 0 ]; then
-        echo "  （无快照）"
-        echo
-        kvm_info "创建时可加描述: ${SNAP_SCRIPT_NAME} create $domain 名称 --desc \"说明文字\""
+        kvm_hint "  （无快照）"; printf "\n"
         return
     fi
 
-    printf "  %-22s  %-26s  %-6s  %-8s  %s\n" "名称" "生成时间" "当前" "上级" "描述"
+    printf "  "
+    kvm_label "$(printf '%-22s' "名称")"
+    printf "  "
+    kvm_label "$(printf '%-26s' "生成时间")"
+    printf "  "
+    kvm_label "$(printf '%-6s' "当前")"
+    printf "  "
+    kvm_label "$(printf '%-8s' "上级")"
+    printf "  "
+    kvm_label "描述"
+    printf "\n"
     printf "  %s\n" "$(printf '%.0s-' {1..88})"
 
     local snap when cur parent desc desc_show
@@ -77,7 +85,25 @@ cmd_list() {
             desc_show="$desc"
             [ "${#desc_show}" -gt 36 ] && desc_show="${desc_show:0:33}..."
         fi
-        printf "  %-22s  %-26s  %-6s  %-8s  %s\n" "$snap" "$when" "$cur" "$parent" "$desc_show"
+        printf "  "
+        kvm_name "$(printf '%-22s' "$snap")"
+        printf "  "
+        kvm_hint "$(printf '%-26s' "$when")"
+        printf "  "
+        if [ "$cur" = "*" ]; then
+            kvm_onoff_paint "$(printf '%-6s' "$cur")"
+        else
+            kvm_hint "$(printf '%-6s' "$cur")"
+        fi
+        printf "  "
+        kvm_hint "$(printf '%-8s' "$parent")"
+        printf "  "
+        if [ "$desc_show" = "（无）" ]; then
+            kvm_hint "$desc_show"
+        else
+            kvm_paint "$_C_WHITE" "$desc_show"
+        fi
+        printf "\n"
     done
 
     echo
@@ -101,7 +127,7 @@ cmd_info() {
     kvm_heading "快照详情: $domain / $snap"
     echo
     if [ -n "$desc" ]; then
-        echo "  描述:     $desc"
+        kvm_kv "描述:" "$desc" value
         echo
     fi
     kvm_virsh snapshot-info "$domain" "$snap"
@@ -128,7 +154,9 @@ cmd_create() {
 
     [ -n "$snap" ] || snap=$(kvm_snapshot_default_name)
     kvm_snapshot_validate_name "$snap"
-    kvm_snapshot_exists "$domain" "$snap" && kvm_die "快照已存在: $snap"
+    if kvm_snapshot_exists "$domain" "$snap"; then
+        kvm_die "快照已存在: $snap"
+    fi
 
     kvm_snapshot_check_disks "$domain"
 
@@ -219,12 +247,13 @@ kvm_snap_interactive() {
         clear 2>/dev/null || true
         kvm_heading "快照管理"
         echo
-        echo "  1) 列出快照"
-        echo "  2) 创建快照"
-        echo "  3) 恢复快照（建议先关机）"
-        echo "  4) 删除快照"
-        echo "  5) 快照详情"
-        echo "  q) 返回上级"
+        kvm_print_menu_1col \
+            "1) 列出快照" \
+            "2) 创建快照" \
+            "3) 恢复快照（建议先关机）" \
+            "4) 删除快照" \
+            "5) 快照详情" \
+            "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
         read -r choice || true

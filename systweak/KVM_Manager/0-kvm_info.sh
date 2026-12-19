@@ -48,15 +48,42 @@ show_vm_brief() {
     xml_path=$(kvm_domain_xml_path "$name")
     primary_disk=$(kvm_domain_primary_disk "$name")
     [ -n "$primary_disk" ] || primary_disk="（无磁盘）"
-    printf "  %-28s  %-12s  CPU:%-3s  内存:%-10s  %s\n" "$name" "$state" "${cpu:-?}" "$mem_h" "$uuid"
-    printf "    定义: %s\n" "$xml_path"
-    printf "    磁盘: %s\n" "$primary_disk"
+    printf "  "
+    kvm_name "$(printf '%-28s' "$name")"
+    printf "  "
+    kvm_state_paint "$(printf '%-12s' "$state")"
+    printf "  CPU:"
+    kvm_paint "$_C_WHITE" "$(printf '%-3s' "${cpu:-?}")"
+    printf "  内存:"
+    kvm_paint "$_C_WHITE" "$(printf '%-10s' "$mem_h")"
+    printf "  "
+    kvm_hint "$uuid"
+    printf "\n"
+    printf "    "
+    kvm_label "定义:"
+    printf " "
+    kvm_path "$xml_path"
+    printf "\n    "
+    kvm_label "磁盘:"
+    printf " "
+    kvm_path "$primary_disk"
+    printf "\n"
 }
 
 show_vm_list() {
     kvm_heading "虚拟机列表"
     kvm_info "连接: ${KVM_VIRSH_URI:-默认}"
-    printf "  %-28s  %-12s  %-7s  %-10s  %s\n" "名称" "状态" "CPU" "内存" "UUID"
+    printf "  "
+    kvm_label "$(printf '%-28s' "名称")"
+    printf "  "
+    kvm_label "$(printf '%-12s' "状态")"
+    printf "  "
+    kvm_label "$(printf '%-7s' "CPU")"
+    printf "  "
+    kvm_label "$(printf '%-10s' "内存")"
+    printf "  "
+    kvm_label "UUID"
+    printf "\n"
     printf "  %s\n" "$(printf '%.0s-' {1..80})"
     local name
     while IFS= read -r name; do
@@ -79,31 +106,31 @@ show_location_info() {
     local xml_path disk path
     kvm_heading "位置"
     xml_path=$(kvm_domain_xml_path "$name")
-    echo "  定义 XML:  $xml_path"
+    printf "  "; kvm_label "定义 XML:"; printf "  "; kvm_path "$xml_path"; printf "\n"
     if [ -f "$xml_path" ]; then
-        echo "            （存在）"
+        printf "            "; kvm_onoff_paint "（存在）"; printf "\n"
     else
         kvm_warn "定义文件当前不可读: $xml_path"
     fi
-    echo "  磁盘镜像:"
+    printf "  "; kvm_label "磁盘镜像:"; printf "\n"
     local found=0
     while IFS= read -r disk; do
         [ -n "$disk" ] || continue
         found=1
         if [[ "$disk" == \[volume:* ]]; then
-            printf "    - %s\n" "$disk"
+            printf "    - "; kvm_path "$disk"; printf "\n"
         elif [ -e "$disk" ]; then
-            printf "    - %s\n" "$disk"
+            printf "    - "; kvm_path "$disk"; printf "\n"
         else
-            printf "    - %s （文件不存在）\n" "$disk"
+            printf "    - "; kvm_path "$disk"; printf " "; kvm_paint "$_C_RED" "（文件不存在）"; printf "\n"
         fi
     done < <(kvm_domain_disk_paths "$name")
     if [ "$found" -eq 0 ]; then
-        echo "    （无磁盘设备）"
+        kvm_hint "    （无磁盘设备）"; printf "\n"
     fi
     path=$(kvm_domain_primary_disk "$name")
     if [ -n "$path" ] && [[ "$path" != \[volume:* ]]; then
-        echo "  数据目录:  $(dirname "$path")/"
+        printf "  "; kvm_label "数据目录:"; printf "  "; kvm_path "$(dirname "$path")/"; printf "\n"
     fi
 }
 
@@ -128,7 +155,7 @@ show_snapshots() {
     local lines
     lines=$(echo "$out" | tail -n +3 | sed '/^$/d' | wc -l)
     if [ "${lines:-0}" -eq 0 ]; then
-        echo "  （无快照）"
+        kvm_hint "  （无快照）"; printf "\n"
     else
         echo "$out"
     fi
@@ -169,10 +196,11 @@ menu_interactive() {
         clear 2>/dev/null || true
         kvm_heading "查看虚拟机"
         echo
-        echo "  1) 列出全部虚拟机"
-        echo "  2) 查看某台详情"
-        echo "  3) 详情 + 快照列表"
-        echo "  q) 返回上级"
+        kvm_print_menu_1col \
+            "1) 列出全部虚拟机" \
+            "2) 查看某台详情" \
+            "3) 详情 + 快照列表" \
+            "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
         read -r choice || true

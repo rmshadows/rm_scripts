@@ -113,6 +113,11 @@ if [ "$SET_APT_INSTALL" -eq 1 ]; then
 			done
 		fi
 	fi
+	# INDEX 3 可能没写 wireshark；预填后它不再进黑名单，主流程补装
+	if ! deploy_pkg_installed wireshark; then
+		prompt -x "安装 wireshark（抓包权限按 debconf.preseed 清单）"
+		doApt install wireshark
+	fi
 fi
 
 # 安装Python3

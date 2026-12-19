@@ -213,7 +213,16 @@ gui_share() {
         gui_err "「${name}」还开着。请先在主窗口里关闭它，再共享文件夹。"
         return 0
     fi
-    path=$(zenity --file-selection --directory --title="选择要共享的文件夹") || return 0
+    local default_dir status_text
+    default_dir=$(kvm_default_share_dir)
+    kvm_ensure_share_dir "$default_dir"
+    status_text=$("$SCRIPT_DIR/4-kvm_share.sh" status "$name" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
+    if ! zenity --question --title="当前配置" --width=560 \
+        --ok-label="继续设置" --cancel-label="返回" \
+        --text="${status_text}\n\n先看上面有没有配过。要继续添加共享文件夹吗？"; then
+        return 0
+    fi
+    path=$(zenity --file-selection --directory --title="选择要共享的文件夹" --filename="${default_dir}/") || return 0
     if [ ! -d "$path" ]; then
         gui_err "没有选到文件夹。"
         return 0
@@ -226,6 +235,11 @@ gui_share() {
     if "$SCRIPT_DIR/4-kvm_share.sh" add "$name" "$path" "$tag" >"$out" 2>&1; then
         zenity --text-info --title="请到虚拟机里面执行这些命令" \
             --width=680 --height=460 --filename="$out" || true
+        if zenity --question --title="虚拟机" --width=460 \
+            --text="要现在启动虚拟机，并尝试自动挂载共享文件夹吗？\n这需要虚拟机里已经安装 qemu-guest-agent。"; then
+            "$SCRIPT_DIR/4-kvm_share.sh" setup --start "$name" >>"$out" 2>&1 || true
+            zenity --text-info --title="自动配置结果" --width=680 --height=360 --filename="$out" || true
+        fi
     else
         gui_err "$(sed 's/\x1b\[[0-9;]*m//g' "$out")"
     fi

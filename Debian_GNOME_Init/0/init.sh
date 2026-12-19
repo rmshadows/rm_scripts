@@ -66,6 +66,9 @@ deploy_print_preflight
 deploy_gnome_prepare
 deploy_confirm_start $'\e[1;31m 已阅读以上警告、并看过 Config.sh？输入 y 开始部署。直接回车取消 [y/N]\e[0m'
 
+# 确认开始后再抑制息屏，避免确认阶段改会话行为
+deploy_keep_awake_begin
+
 # 如果没有sudo免密码，临时加入。
 # 这里之后才能使用quitThis
 # 这里之后才能使用quitThis
@@ -74,3 +77,12 @@ if [ "$IS_SUDO_NOPASSWD" -ne 1 ]; then
     beTempSudoer
     TEMPORARILY_SUDOER=1
 fi
+
+# 第一次 apt 之前预填 debconf，主流程升级/装包不再中途弹窗
+if ! deploy_preseed_debconf; then
+	prompt -e "debconf 预填失败"
+	quitThis
+fi
+
+# 检查点三就会装 clamav。先拦住 freshclam，避免 apt 停在病毒库下载。
+deploy_clamav_defer_begin

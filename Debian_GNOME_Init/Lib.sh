@@ -58,6 +58,8 @@ prompt() {
 
 # 如果用户按下Ctrl+c
 trap "onSigint" SIGINT
+# 正常结束、失败退出都要撤掉息屏抑制。函数未启动时是空操作
+trap "deploy_keep_awake_restore" EXIT
 
 # 程序中断处理方法,包含正常退出该执行的代码
 onSigint() {
@@ -66,8 +68,81 @@ onSigint() {
 	exit 1
 }
 
+# 部署期间抑制空闲息屏。后台包装进程盯着主脚本，主脚本没了抑制也会停。
+DEPLOY_KEEP_AWAKE_PID=""
+
+deploy_keep_awake_on() {
+	[ "${SET_DEPLOY_KEEP_AWAKE:-1}" -eq 1 ]
+}
+
+deploy_keep_awake_restore() {
+	local pid="${DEPLOY_KEEP_AWAKE_PID:-}"
+	[ -n "$pid" ] || return 0
+	DEPLOY_KEEP_AWAKE_PID=""
+	if kill -0 "$pid" 2>/dev/null; then
+		kill "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	fi
+}
+
+deploy_keep_awake_begin() {
+	local parent inhibitor_cmd
+
+	if ! deploy_keep_awake_on; then
+		prompt -m "部署期间不抑制息屏，按系统原来的空闲设置"
+		return 0
+	fi
+	if [ -n "${DEPLOY_KEEP_AWAKE_PID:-}" ] && kill -0 "$DEPLOY_KEEP_AWAKE_PID" 2>/dev/null; then
+		prompt -m "部署期间已抑制息屏"
+		return 0
+	fi
+	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+		prompt -w "没有图形会话，跳过抑制息屏"
+		return 0
+	fi
+	if command -v gnome-session-inhibit >/dev/null 2>&1; then
+		inhibitor_cmd=gnome
+	elif command -v systemd-inhibit >/dev/null 2>&1; then
+		inhibitor_cmd=systemd
+	else
+		prompt -w "没有 gnome-session-inhibit / systemd-inhibit，无法抑制息屏"
+		return 0
+	fi
+
+	parent=$$
+	prompt -x "部署期间保持屏幕不熄灭。结束或 Ctrl+C 后恢复"
+	(
+		ipid=""
+		cleanup_inhibitor() {
+			if [ -n "$ipid" ]; then
+				kill "$ipid" 2>/dev/null || true
+				wait "$ipid" 2>/dev/null || true
+			fi
+		}
+		trap cleanup_inhibitor EXIT INT TERM
+		if [ "$inhibitor_cmd" = gnome ]; then
+			gnome-session-inhibit --app-id debian-gnome-init \
+				--reason "Debian GNOME 部署进行中" \
+				--inhibit idle --inhibit-only &
+		else
+			systemd-inhibit --what=idle --who="Debian GNOME Init" \
+				--why="部署进行中，保持屏幕不熄灭" \
+				--mode=block sleep infinity &
+		fi
+		ipid=$!
+		while kill -0 "$parent" 2>/dev/null; do
+			kill -0 "$ipid" 2>/dev/null || exit 0
+			sleep 2
+		done
+	) >/dev/null 2>&1 &
+	DEPLOY_KEEP_AWAKE_PID=$!
+}
+
 # 正常退出需要执行的
 onExit() {
+	deploy_keep_awake_restore
+	# 先恢复 policy-rc.d，再撤掉临时免密 sudo，否则中断后 ClamAV 服务会一直被拦住
+	deploy_clamav_defer_restore
 	cancelTempSudoer
 }
 
@@ -238,7 +313,7 @@ deploy_apt_disable_third_party() {
 	done
 }
 
-# 交互式安装（wireshark / 显示管理器 / apt-listchanges 等）必须连真实 TTY。
+# 交互式安装（显示管理器 / apt-listchanges 等）必须连真实 TTY。
 # 管道、tee、未 flush 的 script 都会让界面画不出来、按键进不去。
 deploy_tty_ok() {
 	[ -t 0 ] && [ -t 1 ] && [ -t 2 ]
@@ -281,8 +356,19 @@ deploy_print_preflight() {
 	if [ "${SET_SUDOER_NOPASSWD:-0}" -eq 1 ]; then
 		prompt -w "Config：SET_SUDOER_NOPASSWD=1，将把当前用户设为 sudo 免密。"
 	fi
+	if [ "${SET_DEBCONF_PRESEED:-1}" -eq 1 ]; then
+		prompt -w "Config：debconf 预填开启。答案清单：${SET_DEBCONF_PRESEED_FILE:-debconf.preseed}"
+		if [ "${SET_DEBCONF_SILENT_DEFAULT:-0}" -eq 1 ]; then
+			prompt -w "清单没有的题：用软件包默认值静默。"
+		else
+			prompt -w "清单没有的题：安装时继续弹出询问。"
+		fi
+	fi
 	if [ "${SET_BASH_TO_ZSH:-0}" -eq 1 ]; then
 		prompt -w "Config：会把 Bash 换成 Zsh（含 root）。"
+	fi
+	if [ "${SET_TRIM_L10N:-1}" -eq 1 ]; then
+		prompt -w "Config：语言包只留英文和当前 locale，其余卸载，避免以后升级反复解压。"
 	fi
 	if dpkg-query -W -f='${Status}' raspi-firmware 2>/dev/null | grep -q "install ok installed"; then
 		prompt -e "检测到 raspi-firmware。Debian 12+ 系统升级经常被它搞挂。"
@@ -299,7 +385,7 @@ deploy_print_preflight() {
 # 确认前做能做的检查：TTY、root 密码（若需要）
 deploy_gnome_prepare() {
 	if ! deploy_tty_ok && ! deploy_is_resume_skip_confirm; then
-		prompt -e "没有交互终端。debconf / wireshark / 显示管理器会卡住。"
+		prompt -e "没有交互终端。确认部署、缺答案补问、黑名单稍后安装都会卡住。"
 		prompt -w "请在 GNOME 终端运行： bash Debian_13_GNOME_Setup.sh"
 		exit 1
 	fi
@@ -321,7 +407,16 @@ deploy_prepare_interactive() {
 		prompt -w "请直接在终端运行：bash Debian_13_GNOME_Setup.sh（不要再套一层管道或无 -t 的 ssh）"
 		return 1
 	fi
-	# 有 TTY 时禁止 noninteractive，否则 wireshark、gdm/sddm 选择等会静默卡住或乱选
+	# 只有 Config 打开「默认选项静默」时，主流程才 noninteractive
+	if deploy_debconf_silent_default && [ "${DEPLOY_APT_FORCE_INTERACTIVE:-0}" -eq 0 ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		export DEBIAN_PRIORITY="${DEBIAN_PRIORITY:-high}"
+		export APT_LISTCHANGES_FRONTEND=none
+		export APT_LISTBUGS_FRONTEND=none
+		export TERM="${TERM:-xterm-256color}"
+		return 0
+	fi
+	# 有 TTY 时禁止 noninteractive，否则显示管理器、黑名单 pager 等会静默卡住或乱选
 	if [ -z "${DEBIAN_FRONTEND:-}" ] || [ "${DEBIAN_FRONTEND}" = "noninteractive" ]; then
 		if command -v whiptail >/dev/null 2>&1 || command -v dialog >/dev/null 2>&1; then
 			export DEBIAN_FRONTEND=dialog
@@ -329,8 +424,532 @@ deploy_prepare_interactive() {
 			export DEBIAN_FRONTEND=readline
 		fi
 	fi
+	unset APT_LISTCHANGES_FRONTEND APT_LISTBUGS_FRONTEND
 	export TERM="${TERM:-xterm-256color}"
 	return 0
+}
+
+deploy_debconf_preseed_on() {
+	[ "${SET_DEBCONF_PRESEED:-1}" -eq 1 ]
+}
+
+deploy_debconf_silent_default() {
+	deploy_debconf_preseed_on && [ "${SET_DEBCONF_SILENT_DEFAULT:-0}" -eq 1 ]
+}
+
+# 读 debconf 当前值。包未装或从未回答时返回空。
+deploy_debconf_value() {
+	local owner="$1"
+	local question="$2"
+	sudo debconf-show "$owner" 2>/dev/null | awk -v q="$question" '
+		{
+			line = $0
+			sub(/^[*[:space:]]+/, "", line)
+			n = index(line, ":")
+			if (n == 0) next
+			name = substr(line, 1, n - 1)
+			if (name == q) {
+				print substr(line, n + 2)
+				exit
+			}
+		}
+	'
+}
+
+deploy_debconf_set() {
+	local owner="$1"
+	local question="$2"
+	local type="$3"
+	local value="$4"
+	printf '%s %s %s %s\n' "$owner" "$question" "$type" "$value" | sudo debconf-set-selections
+}
+
+deploy_pkg_installed() {
+	local status
+	status=$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)
+	[[ "$status" == *"install ok installed"* ]]
+}
+
+# ---------- 多语言包：只留英文和当前 locale ----------
+DEPLOY_L10N_PIN="/etc/apt/preferences.d/debian-gnome-init-l10n"
+
+deploy_l10n_norm() {
+	local s="${1,,}"
+	s="${s%%.*}"
+	s="${s%%@*}"
+	s="${s//_/-}"
+	case "$s" in
+		zh|zh-cn|zh-sg|zh-hans|zhcn) s="zh-cn" ;;
+		zh-tw|zhtw|zh-hant) s="zh-tw" ;;
+		zh-hk|zhhk) s="zh-hk" ;;
+		c|posix|c-utf-8) s="" ;;
+	esac
+	printf '%s' "$s"
+}
+
+# 当前要保留的 locale 语言代码（不含英文；英文一律保留）
+deploy_l10n_keep_codes() {
+	local raw="" line key val code
+	local -a raws=()
+	raws+=("${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}")
+	if [ -n "${LANGUAGE:-}" ]; then
+		IFS=': ' read -ra _l10n_langs <<<"$LANGUAGE"
+		raws+=("${_l10n_langs[@]}")
+	fi
+	if [ -r /etc/default/locale ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				\#*|"") continue ;;
+			esac
+			key="${line%%=*}"
+			val="${line#*=}"
+			val="${val%\"}"
+			val="${val#\"}"
+			case "$key" in
+				LANG|LANGUAGE|LC_ALL|LC_MESSAGES)
+					IFS=': ' read -ra _l10n_langs <<<"$val"
+					raws+=("${_l10n_langs[@]}")
+					;;
+			esac
+		done </etc/default/locale
+	fi
+	if [ -n "${SET_TRIM_L10N_EXTRA:-}" ]; then
+		# shellcheck disable=SC2086
+		raws+=(${SET_TRIM_L10N_EXTRA})
+	fi
+	for raw in "${raws[@]+"${raws[@]}"}"; do
+		code=$(deploy_l10n_norm "$raw")
+		[ -n "$code" ] || continue
+		case "$code" in
+			en|en-*) continue ;;
+		esac
+		printf '%s\n' "$code"
+		# zh-cn 同时认 manpages-zh 这种短代码；其它语言也认主码，如 de-de -> de
+		case "$code" in
+			zh-cn) printf '%s\n' "zh" "zh-hans" ;;
+			zh-tw|zh-hk) ;;
+			*-*) printf '%s\n' "${code%%-*}" ;;
+		esac
+	done | awk 'NF && !seen[$0]++'
+}
+
+deploy_l10n_lang_kept() {
+	local lang="$1" code
+	lang=$(deploy_l10n_norm "$lang")
+	[ -n "$lang" ] || return 1
+	case "$lang" in
+		en|en-*) return 0 ;;
+	esac
+	if [ -z "${DEPLOY_L10N_KEEP_CACHE+x}" ]; then
+		DEPLOY_L10N_KEEP_CACHE=$(deploy_l10n_keep_codes)
+	fi
+	while IFS= read -r code; do
+		[ -n "$code" ] || continue
+		# 短代码 zh 只匹配自身，避免把 zh-tw 算进简体
+		if [ "$lang" = "$code" ]; then
+			return 0
+		fi
+		if [ "${#code}" -gt 2 ] && [[ "$lang" == "$code"-* ]]; then
+			return 0
+		fi
+		# de 匹配 de-at / de-de-frami；zh 不走这条，免得繁体被留下
+		if [ "$code" != "zh" ] && [ "${#code}" -le 3 ] && [[ "$lang" == "$code"-* ]]; then
+			return 0
+		fi
+	done <<<"$DEPLOY_L10N_KEEP_CACHE"
+	return 1
+}
+
+# 若是语言包，打印其语言代码；否则失败
+deploy_l10n_pkg_lang() {
+	local pkg="$1" lang=""
+	case "$pkg" in
+		hunspell|hunspell-dictionary|hyphen-show|mythes|aspell|aspell-doc|\
+		manpages|manpages-dev|manpages-posix|manpages-posix-dev|\
+		libreoffice-help-common|*-l10n-common)
+			return 1
+			;;
+		*-l10n-all)
+			printf '%s' "all"
+			return 0
+			;;
+		*-l10n-*)
+			lang="${pkg##*-l10n-}"
+			;;
+		libreoffice-help-*)
+			lang="${pkg#libreoffice-help-}"
+			;;
+		gimp-help-*)
+			lang="${pkg#gimp-help-}"
+			;;
+		hunspell-dictionary-*)
+			lang="${pkg#hunspell-dictionary-}"
+			;;
+		hunspell-*)
+			lang="${pkg#hunspell-}"
+			;;
+		hyphen-*)
+			lang="${pkg#hyphen-}"
+			;;
+		mythes-*)
+			lang="${pkg#mythes-}"
+			;;
+		aspell-*)
+			lang="${pkg#aspell-}"
+			;;
+		manpages-*-dev)
+			lang="${pkg#manpages-}"
+			lang="${lang%-dev}"
+			;;
+		manpages-*)
+			lang="${pkg#manpages-}"
+			;;
+		*)
+			return 1
+			;;
+	esac
+	[ -n "$lang" ] || return 1
+	# 语言代码一般是 en / zh-cn / de-de-frami 这种
+	[[ "$lang" =~ ^[a-z]{2,3}([+-][a-z0-9]+)*$ ]] || return 1
+	printf '%s' "$lang"
+}
+
+deploy_l10n_list_unwanted() {
+	local pkg lang
+	while IFS= read -r pkg; do
+		[ -n "$pkg" ] || continue
+		lang=$(deploy_l10n_pkg_lang "$pkg") || continue
+		if [ "$lang" = "all" ] || ! deploy_l10n_lang_kept "$lang"; then
+			printf '%s\n' "$pkg"
+		fi
+	done
+}
+
+deploy_l10n_write_pin() {
+	local tmp pkg
+	tmp=$(mktemp)
+	{
+		echo "# Generated by Debian_GNOME_Init. Keep English + locale language packs."
+		echo "# Disable with SET_TRIM_L10N=0 and remove this file."
+		apt-cache pkgnames 2>/dev/null | deploy_l10n_list_unwanted | sort -u | while IFS= read -r pkg; do
+			[ -n "$pkg" ] || continue
+			printf 'Package: %s\nPin: release *\nPin-Priority: -1\n\n' "$pkg"
+		done
+	} >"$tmp"
+	sudo install -m 644 "$tmp" "$DEPLOY_L10N_PIN"
+	rm -f "$tmp"
+}
+
+deploy_l10n_clear_pin() {
+	if [ -f "$DEPLOY_L10N_PIN" ]; then
+		sudo rm -f "$DEPLOY_L10N_PIN"
+		prompt -m "已去掉语言包 apt pin：$DEPLOY_L10N_PIN"
+	fi
+}
+
+# 卸载非英文、非当前 locale 的语言包，并 pin 住避免下次升级装回来
+deploy_trim_l10n() {
+	local pkg lang
+	local -a remove=()
+	local -a batch=()
+	local keep_show n i
+
+	if [ "${SET_TRIM_L10N:-1}" -ne 1 ]; then
+		prompt -m "SET_TRIM_L10N=0：不精简语言包。"
+		deploy_l10n_clear_pin
+		return 0
+	fi
+
+	unset DEPLOY_L10N_KEEP_CACHE
+	keep_show=$(deploy_l10n_keep_codes | tr '\n' ' ')
+	DEPLOY_L10N_KEEP_CACHE=$(deploy_l10n_keep_codes)
+	prompt -x "精简语言包：保留英文 + ${keep_show:-当前 locale}"
+
+	while IFS= read -r pkg; do
+		[ -n "$pkg" ] || continue
+		deploy_pkg_installed "$pkg" || continue
+		remove+=("$pkg")
+	done < <(dpkg-query -W -f='${Package}\n' 2>/dev/null | deploy_l10n_list_unwanted | sort -u)
+
+	deploy_l10n_write_pin
+	prompt -m "已写入 apt pin，以后升级不会再拉回这些语言包。"
+
+	n=${#remove[@]}
+	if [ "$n" -eq 0 ]; then
+		prompt -m "没有需要卸载的多余语言包。"
+		return 0
+	fi
+
+	prompt -m "将卸载 ${n} 个多余语言包（保留英文和 locale）。"
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		batch=("${remove[@]:i:80}")
+		doApt purge "${batch[@]}"
+		i=$((i + 80))
+	done
+	prompt -s "语言包已精简。"
+}
+
+deploy_debconf_preseed_path() {
+	local f="${SET_DEBCONF_PRESEED_FILE:-debconf.preseed}"
+	if [[ "$f" != /* ]]; then
+		f="${DEPLOY_SCRIPT_ROOT:-.}/$f"
+	fi
+	printf '%s' "$f"
+}
+
+deploy_debconf_preseed_files() {
+	local main localf
+	main=$(deploy_debconf_preseed_path)
+	printf '%s\n' "$main"
+	localf="${main}.local"
+	if [ -f "$localf" ]; then
+		printf '%s\n' "$localf"
+	fi
+}
+
+# 清单里点名的软件包
+deploy_debconf_preseed_owners() {
+	local f
+	while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		awk '!/^[[:space:]]*#/ && NF >= 4 { print $1 }' "$f"
+	done < <(deploy_debconf_preseed_files) | awk 'NF && !seen[$0]++'
+}
+
+deploy_debconf_apply_file() {
+	local f="$1"
+	if [ ! -f "$f" ]; then
+		prompt -e "找不到 debconf 预填清单：$f"
+		return 1
+	fi
+	if ! debconf-set-selections -c "$f"; then
+		prompt -e "预填清单格式不对：$f"
+		prompt -w "每行应为：软件包名 问题名 类型 答案"
+		return 1
+	fi
+	prompt -x "读取预填清单：$f"
+	awk '!/^[[:space:]]*#/ && NF >= 4 { print }' "$f" | while IFS= read -r line; do
+		prompt -k "  " "$line"
+	done
+	sudo debconf-set-selections "$f"
+}
+
+# 已有答案但还没标成已回答的，保持原值并标 seen，避免升级再问。
+deploy_debconf_keep_existing_seen() {
+	local line owner question type value
+	while IFS=$'\t' read -r owner question type value; do
+		[ -n "$question" ] || continue
+		deploy_debconf_set "$owner" "$question" "$type" "$value"
+	done < <(python3 - <<'PY'
+from pathlib import Path
+
+def blocks(path):
+    text = Path(path).read_text(errors="replace")
+    cur = []
+    for line in text.splitlines():
+        if line.strip() == "":
+            if cur:
+                yield cur
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        yield cur
+
+types = {}
+owners = {}
+for b in blocks("/var/cache/debconf/templates.dat"):
+    name = typ = owner = None
+    for ln in b:
+        if ln.startswith("Name: "):
+            name = ln[6:]
+        elif ln.startswith("Type: "):
+            typ = ln[6:]
+        elif ln.startswith("Owners: "):
+            owner = ln[8:].split(",")[0].strip()
+            if "/" in owner:
+                owner = owner.split("/", 1)[0]
+    if name and typ:
+        types[name] = typ
+        if owner:
+            owners[name] = owner
+
+for b in blocks("/var/cache/debconf/config.dat"):
+    name = value = flags = owner = None
+    for ln in b:
+        if ln.startswith("Name: "):
+            name = ln[6:]
+        elif ln.startswith("Value: "):
+            value = ln[7:]
+        elif ln.startswith("Flags: "):
+            flags = ln[7:]
+        elif ln.startswith("Owners: "):
+            owner = ln[8:].split(",")[0].strip()
+    if not name or value is None:
+        continue
+    if flags and "seen" in flags.split():
+        continue
+    typ = types.get(name)
+    if not typ or typ in ("error", "title", "text", "note"):
+        continue
+    own = owners.get(name) or owner
+    if not own:
+        continue
+    print(f"{own}\t{name}\t{typ}\t{value}")
+PY
+)
+}
+
+# 第一次 apt 之前调用。读取预填清单写入 debconf。
+# 清单里的题会被标成已回答，后面不再问。
+# 清单没有的题：默认继续弹窗；只有 SET_DEBCONF_SILENT_DEFAULT=1 才静默用默认值。
+deploy_preseed_debconf() {
+	local f owner owners_file reconf_frontend
+
+	if ! deploy_debconf_preseed_on; then
+		prompt -m "debconf 预填已关闭，apt 保持交互问答"
+		return 0
+	fi
+
+	prompt -x "预填 debconf：读取清单。清单里的题不再询问"
+	while IFS= read -r f; do
+		deploy_debconf_apply_file "$f" || return 1
+	done < <(deploy_debconf_preseed_files)
+
+	if deploy_debconf_silent_default; then
+		prompt -x "已开启默认选项静默：清单没有的题也标成已回答，后面用软件包默认值"
+		deploy_debconf_keep_existing_seen
+		reconf_frontend=noninteractive
+	else
+		prompt -x "未开启默认选项静默：清单没有的题，安装时继续弹出询问"
+		reconf_frontend=dialog
+		if ! command -v whiptail >/dev/null 2>&1 && ! command -v dialog >/dev/null 2>&1; then
+			reconf_frontend=readline
+		fi
+	fi
+
+	owners_file=$(mktemp)
+	deploy_debconf_preseed_owners >"$owners_file"
+	while IFS= read -r owner; do
+		[ -n "$owner" ] || continue
+		if deploy_pkg_installed "$owner"; then
+			prompt -x "按预填重新配置 $owner"
+			# dpkg-reconfigure 默认会把已经回答过的题再问一遍。
+			# --unseen-only：清单里已预填的题不再弹出；没预填的题仍按默认优先级询问。
+			if deploy_debconf_silent_default; then
+				sudo env DEBIAN_FRONTEND="$reconf_frontend" dpkg-reconfigure "$owner"
+			else
+				sudo env DEBIAN_FRONTEND="$reconf_frontend" \
+					dpkg-reconfigure --unseen-only --default-priority "$owner"
+			fi
+		fi
+	done <"$owners_file"
+	rm -f "$owners_file"
+
+	if deploy_debconf_silent_default; then
+		export DEBIAN_FRONTEND=noninteractive
+		prompt -s "debconf 预填完成，后续主流程 apt 将静默执行"
+	else
+		export DEBIAN_FRONTEND="$reconf_frontend"
+		prompt -s "debconf 预填完成。清单没有的题，后续 apt 仍会询问"
+	fi
+}
+
+# ClamAV 安装后 postinst 会同步跑 freshclam。病毒库很大，apt 会停在 Setting up。
+# 部署期间用 policy-rc.d 拦住 clamav-freshclam / clamav-daemon 启动。
+DEPLOY_CLAMAV_DEFER_DIR="/var/lib/systweak-clamav-defer"
+DEPLOY_CLAMAV_POLICY="/usr/sbin/policy-rc.d"
+
+deploy_clamav_defer_on() {
+	[ "${SET_CLAMAV_DEFER_UPDATE:-1}" -eq 1 ]
+}
+
+deploy_clamav_policy_is_ours() {
+	[ -f "$DEPLOY_CLAMAV_POLICY" ] && grep -q 'systweak-clamav-defer' "$DEPLOY_CLAMAV_POLICY" 2>/dev/null
+}
+
+deploy_clamav_write_policy() {
+	sudo mkdir -p "$DEPLOY_CLAMAV_DEFER_DIR"
+	sudo tee "$DEPLOY_CLAMAV_POLICY" >/dev/null <<'EOF'
+#!/bin/sh
+# systweak-clamav-defer
+# 部署期间禁止启动 ClamAV 更新和守护进程，避免 apt 卡在病毒库下载。
+unit="$1"
+action="$2"
+if [ "$1" = "--quiet" ] || [ "$1" = "-q" ]; then
+	unit="$2"
+	action="$3"
+fi
+case "$unit" in
+	clamav-freshclam|clamav-freshclam.service|clamav-freshclam-once|clamav-freshclam-once.service|clamav-freshclam-once.timer|clamav-daemon|clamav-daemon.service|clamav-daemon.socket|clamav-milter|clamav-milter.service)
+		case "$action" in
+			status|stop|force-stop) ;;
+			*) exit 101 ;;
+		esac
+		;;
+esac
+if [ -x /var/lib/systweak-clamav-defer/policy-rc.d.orig ]; then
+	exec /var/lib/systweak-clamav-defer/policy-rc.d.orig "$@"
+fi
+exit 0
+EOF
+	sudo chmod 755 "$DEPLOY_CLAMAV_POLICY"
+}
+
+deploy_clamav_defer_begin() {
+	if ! deploy_clamav_defer_on; then
+		prompt -m "ClamAV 病毒库按软件包默认：安装时立刻下载"
+		return 0
+	fi
+	if deploy_clamav_policy_is_ours; then
+		export SYSTWEAK_CLAMAV_DEFER=1
+		prompt -m "ClamAV 病毒库下载已暂缓"
+		return 0
+	fi
+	if [ -e "$DEPLOY_CLAMAV_POLICY" ]; then
+		prompt -x "备份已有 $DEPLOY_CLAMAV_POLICY"
+		sudo mkdir -p "$DEPLOY_CLAMAV_DEFER_DIR"
+		sudo cp -a "$DEPLOY_CLAMAV_POLICY" "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig"
+	fi
+	prompt -x "部署期间暂缓 ClamAV 病毒库下载，避免 apt 卡住"
+	deploy_clamav_write_policy
+	export SYSTWEAK_CLAMAV_DEFER=1
+}
+
+deploy_clamav_defer_restore() {
+	if ! deploy_clamav_policy_is_ours && [ ! -e "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" ]; then
+		return 0
+	fi
+	if [ -e "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" ]; then
+		sudo mv "$DEPLOY_CLAMAV_DEFER_DIR/policy-rc.d.orig" "$DEPLOY_CLAMAV_POLICY"
+		sudo chmod 755 "$DEPLOY_CLAMAV_POLICY" 2>/dev/null || true
+	elif deploy_clamav_policy_is_ours; then
+		sudo rm -f "$DEPLOY_CLAMAV_POLICY"
+	fi
+	sudo rm -rf "$DEPLOY_CLAMAV_DEFER_DIR"
+	unset SYSTWEAK_CLAMAV_DEFER
+}
+
+deploy_clamav_update_bg() {
+	if [ "${SET_CLAMAV_UPDATE_AT_END:-1}" -ne 1 ]; then
+		prompt -m "本次不更新 ClamAV 病毒库。以后可运行：sudo freshclam"
+		return 0
+	fi
+	if ! command -v freshclam >/dev/null 2>&1; then
+		return 0
+	fi
+	prompt -x "后台更新 ClamAV 病毒库（不挡住部署结束）"
+	sudo systemctl daemon-reload >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam-once.timer >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam-once.service >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-freshclam.service >/dev/null 2>&1 || true
+	sudo systemctl start --no-block clamav-daemon.service >/dev/null 2>&1 || true
+}
+
+deploy_clamav_defer_finish() {
+	deploy_clamav_defer_restore
+	deploy_clamav_update_bg
 }
 
 # 执行apt命令 注意，检查点一后才能使用这个方法
@@ -347,12 +966,18 @@ doApt() {
 			echo 1 >"$_apt_hint" 2>/dev/null || true
 		fi
 	fi
-	# 安装/升级会弹出 debconf（wireshark dumpcap、显示管理器、键盘布局等），必须在 TTY 上跑
+	# 清单没有的题默认继续询问；只有打开静默默认时主流程才 noninteractive
 	if [ "$1" = "install" ] || [ "$1" = "remove" ] || [ "$1" = "purge" ] || [ "$1" = "dist-upgrade" ] || [ "$1" = "upgrade" ] || [ "$1" = "full-upgrade" ]; then
-		deploy_prepare_interactive || prompt -w "无 TTY，debconf 问答可能无法操作"
+		if deploy_debconf_silent_default && [ "${DEPLOY_APT_FORCE_INTERACTIVE:-0}" -eq 0 ]; then
+			export DEBIAN_FRONTEND=noninteractive
+			export APT_LISTCHANGES_FRONTEND=none
+			export APT_LISTBUGS_FRONTEND=none
+		else
+			deploy_prepare_interactive || prompt -w "无 TTY，debconf 问答可能无法操作"
+		fi
 	fi
 	# sudo 默认 env_reset，不把 DEBIAN_FRONTEND 传下去则对话框出不来
-	local _sudo=(sudo --preserve-env=DEBIAN_FRONTEND,DEBCONF_FRONTEND,TERM,LANG,LC_ALL,LANGUAGE,DISPLAY)
+	local _sudo=(sudo --preserve-env=DEBIAN_FRONTEND,DEBCONF_FRONTEND,DEBIAN_PRIORITY,APT_LISTCHANGES_FRONTEND,APT_LISTBUGS_FRONTEND,TERM,LANG,LC_ALL,LANGUAGE,DISPLAY)
 	if [ "$1" = "install" ] || [ "$1" = "remove" ] || [ "$1" = "purge" ] || [ "$1" = "dist-upgrade" ] || [ "$1" = "upgrade" ] || [ "$1" = "full-upgrade" ]; then
 		if [ "$SET_APT_RUN_WITHOUT_ASKING" -eq 0 ]; then
 			"${_sudo[@]}" apt "$@"
@@ -494,7 +1119,7 @@ do_job() {
 	log_message "日志：任务开始 - $job_key" "$log_file"
 
 	# 当前 shell + 真实 TTY 中 source，不经过管道/tee。
-	# wireshark、显示管理器、apt-listchanges 等都靠 debconf/ncurses，必须 isatty。
+	# 黑名单 apt-listchanges 等仍靠 pager/ncurses，必须 isatty。
 	source "$script"
 	_job_rc=$?
 	# 真正失败应走 quitThis（exit 1）。这里不把「脚本最后一条命令」的非零当成整步失败。

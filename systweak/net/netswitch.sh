@@ -26,7 +26,7 @@
 #   netswitch --wifi-connect 网卡 SSID [--hidden]
 #                                     连接。密码放环境变量 NETSWITCH_WIFI_PASSWORD
 #   sudo netswitch --undo
-#   sudo netswitch --limit 网卡 [速率 [下行]]  限速；off 取消
+#   sudo netswitch --limit 网卡 [速率 [下行]] [-y]  限速；off 取消。-y 不再询问
 #   netswitch --install               装到 ~/.local/bin/netswitch
 #   netswitch --uninstall
 #   netswitch --help
@@ -103,6 +103,7 @@ ensure_root() {
 	if have sudo && sudo -n true 2>/dev/null; then
 		exec sudo -n -E \
 			env NETSWITCH_HOME="$home" NETSWITCH_REEXEC=1 \
+			NETSWITCH_ASSUME_YES="${NETSWITCH_ASSUME_YES:-0}" \
 			DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
 			XAUTHORITY="${XAUTHORITY:-}" \
 			DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
@@ -208,7 +209,7 @@ usage() {
   netswitch --wifi-connect 网卡 SSID [--hidden]
   sudo netswitch --undo
   sudo netswitch --factory-reset    清限速+优先级+routeedit
-  sudo netswitch --limit 网卡 [速率 [下行] | off]
+  sudo netswitch --limit 网卡 [速率 [下行] | off] [-y]
   netswitch --install               装到 ~/.local/bin
   netswitch --uninstall
   netswitch --help
@@ -3130,7 +3131,17 @@ dispatch_ui() {
 }
 
 main() {
-	local arg=${1:-}
+	local arg
+	local -a kept=()
+	local a
+	for a in "$@"; do
+		case "$a" in
+			-y|--yes) NETSWITCH_ASSUME_YES=1; export NETSWITCH_ASSUME_YES ;;
+			*) kept+=("$a") ;;
+		esac
+	done
+	set -- "${kept[@]}"
+	arg=${1:-}
 	case "$arg" in
 		-h|--help|help)
 			usage

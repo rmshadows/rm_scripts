@@ -46,7 +46,7 @@
 
 21. watchDirectoryChange.sh —— 监视目录文件更改
 
-22. KVM_Manager/ —— 用 Bash + virsh 管理 KVM。`kvm.sh` 是管理员的终端功能菜单；`kvm-guide.sh` 是给办公人员的桌面窗口（打开、关闭、从光盘新建、共享文件夹）。见目录内 README
+22. KVM_Manager/ —— **已移到** `systweak/KVM_Manager/`。用 Bash + virsh 管理 KVM；`sudo ./deploy.sh` 安装后用 `sudo kvm-manager` / `kvm-guide`。见该目录 README
 
 23. 命令行网络工具已移到 `systweak/net/cli/`。日常运行那里的 `./net.sh`（安装后是 `netcli`）。主机名和马上生效的 DNS 用 `systweak/net/hostdns.sh`。
 

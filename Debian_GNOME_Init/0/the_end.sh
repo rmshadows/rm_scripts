@@ -93,3 +93,6 @@ if [ "$SET_USER_HOME" -eq 1 ];then
     sudo chown $CURRENT_USER -hR /home/$CURRENT_USER
     sudo chmod 700 /home/$CURRENT_USER
 fi
+
+# 恢复服务启动策略；默认在后台补下病毒库
+deploy_clamav_defer_finish

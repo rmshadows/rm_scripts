@@ -260,15 +260,31 @@ if [ "$SET_DISABLE_THIRD_PARTY_REPO" -eq 1 ]; then
     deploy_apt_disable_third_party
 fi
 
+# LibreOffice / 浏览器装完后再收一次语言包，避免中途又被推荐装回来
+deploy_trim_l10n
+
 # 稍后安装黑名单：必须在本文件所有其它 apt 之后（否则 listchanges 会打断 Chrome 等）
 if [ "$SET_APT_INSTALL" -eq 1 ]; then
+	# 续跑若跳过了检查点四，later_task 可能是空的，这里按黑名单重建
+	if [ ${#later_task[@]} -eq 0 ]; then
+		source "$DEPLOY_SCRIPT_ROOT/4/cfg.sh"
+		later_list=$SET_APT_TO_INSTALL_LATER
+		later_list=$(echo "$later_list" | sed 's/- /\n/g' | tr -d [:blank:] | sed '1d' | sed 's/\n/ /g')
+		later_list=($later_list)
+		later_task=()
+		for each in "${later_list[@]}"; do
+			index=$(expr index "$each" —)
+			name=${each:0:($index - 1)}
+			[ -n "$name" ] && later_task+=("$name")
+		done
+	fi
 	if [ ${#later_task[@]} -eq 0 ]; then
 		prompt -m "稍后安装列表为空，跳过。"
 	else
 		num=1
 		for var in "${later_task[@]}"; do
 			prompt -m "正在安装稍后列表第 $num 个软件包: $var（可交互）"
-			doApt install "$var"
+			DEPLOY_APT_FORCE_INTERACTIVE=1 doApt install "$var"
 			num=$((num + 1))
 		done
 	fi

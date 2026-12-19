@@ -14,6 +14,36 @@ SET_APT_SOURCE=3
 # 出自检查点四。SSH 开机自启。0=禁用
 SET_ENABLE_SSH=0
 
+## debconf 预填 ##
+# 具体答案不写在这里，写在清单文件里。用户要加自己的预设，直接改清单。
+# 1=读取清单预填；0=完全不预填，apt 保持原来的交互问答。Preset=1
+SET_DEBCONF_PRESEED=1
+# 清单文件。相对路径相对于本脚本根目录。Preset=debconf.preseed
+SET_DEBCONF_PRESEED_FILE="debconf.preseed"
+# 清单里没有的题：0=安装时继续弹出询问（默认）；1=用软件包默认值静默，不再询问。Preset=0
+SET_DEBCONF_SILENT_DEFAULT=0
+
+## ClamAV 病毒库 ##
+# 检查点三装 Office 依赖时就会装 clamav。安装脚本会立刻 freshclam 下病毒库，apt 看起来像卡住。
+# 放到稍后安装名单挡不住：检查点三已经装过。这里只暂缓下载，软件照常装上。
+# 1=部署期间先不下病毒库（默认）；0=安装时立刻下载，可能等很久
+SET_CLAMAV_DEFER_UPDATE=1
+# 部署结束后是否在后台更新病毒库。1=后台更新（默认）；0=本次完全不下，以后手动 sudo freshclam
+SET_CLAMAV_UPDATE_AT_END=1
+
+## 部署期间屏幕 ##
+# 1=部署全程抑制空闲息屏/锁屏（默认）；0=不干预，按系统原来的电源设置
+# 正常结束、Ctrl+C、中途退出都会撤掉抑制，不改长期 GNOME 设置
+SET_DEPLOY_KEEP_AWAKE=1
+
+## 多语言包 ##
+# 1=只保留英文和当前 locale 语言（例如 zh_CN 就留 en + zh-cn），其余语言包卸载（默认）
+#    并写入 apt pin，避免以后 full-upgrade 再把几十个 libreoffice-help / l10n 装回来
+# 0=不动语言包
+SET_TRIM_L10N=1
+# 额外保留的语言代码，空格分隔。英文和 locale 已自动保留。例: "ja zh-tw"
+SET_TRIM_L10N_EXTRA=""
+
 ## 检查点一 ##==
 # 是否使用DEB822 Preset=1
 SET_DEB822=1
@@ -21,6 +51,7 @@ SET_DEB822=1
 #==== 自定义源请在检查的1文件夹中定义!
 # 更新与安装是否不过问 Preset:1
 SET_APT_RUN_WITHOUT_ASKING=1
+# debconf 预填开关在文件开头；具体答案在 debconf.preseed 清单
 # 是否禁用unattended-upgrades.service 0:不做处理 1:启用 2:禁用  Preset=0
 SET_ENABLE_UNATTENDED_UPGRADE=0
 # 是否在安装软件前更新整个系统 0:just apt update 1:apt dist-upgrade 2:apt upgrade   Preset:1
@@ -244,7 +275,7 @@ SET_DEPLOY_RESUME=1
 SET_DEPLOY_RESET=0
 # 续跑时跳过「是否开始」确认（首次仍必须输入 y） Preset:1
 SET_DEPLOY_SKIP_CONFIRM=1
-# 全文终端录像（script -f）。默认 0：直接用真实终端，wireshark/显示管理器/pager 可交互。需要完整日志再设 1
+# 全文终端录像（script -f）。默认 0：直接用真实终端。黑名单稍后安装仍可能要交互。需要完整日志再设 1
 SET_DEPLOY_FULL_LOG=0
 
 

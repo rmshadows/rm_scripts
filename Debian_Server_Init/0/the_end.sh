@@ -97,3 +97,6 @@ if [ "$SET_USER_HOME" -eq 1 ]; then
         sudo setfacl -R -m u:www-data:rx /home/$CURRENT_USER/apache2
     fi
 fi
+
+# 恢复服务启动策略；默认在后台补下病毒库
+deploy_clamav_defer_finish

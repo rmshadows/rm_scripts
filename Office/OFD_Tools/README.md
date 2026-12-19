@@ -8,13 +8,15 @@
 cd Office/OFD_Tools
 chmod +x ofd2pdf.sh
 
+./ofd2pdf.sh                    # 默认：本目录（递归）全部 .ofd
 ./ofd2pdf.sh 公文.ofd
 ./ofd2pdf.sh a.ofd b.ofd -o ./pdf出/
-./ofd2pdf.sh ./某目录/          # 递归转目录里全部 .ofd
+./ofd2pdf.sh ./某目录/          # 递归转该目录里全部 .ofd
 ./ofd2pdf.sh --setup            # 只下载/检查转换器
 ```
 
-默认：PDF 写在源文件旁边，同名改扩展名（`公文.ofd` → `公文.pdf`）。
+不带参数直接运行：递归转换 **本脚本同目录** 下的全部 `.ofd`（含子文件夹）。  
+PDF 默认写在源文件旁边，同名改扩展名（`公文.ofd` → `公文.pdf`）。
 
 首次运行若本目录没有 `ofd-converter`，会自动从 GitHub 下载当前脚本锁定的版本（见 `ofd2pdf.sh` 里的 `OFD_CONVERTER_VERSION`）。
 
@@ -28,7 +30,7 @@ chmod +x ofd2pdf.sh
 4. 二选一（效果相同）：
    - 把 **`ofd-converter` 拷到本脚本同目录**（`Office/OFD_Tools/`），并 `chmod +x ofd-converter`
    - 或把 **`ofd2pdf.sh` 拷到已有 `ofd-converter` 的目录**，在同一目录里调用
-5. 再跑：`./ofd2pdf.sh 你的文件.ofd`
+5. 再跑：`./ofd2pdf.sh`（默认扫本目录里的 `.ofd`）
 
 固定版本直链示例（与脚本默认 `v0.3.0` 一致，升级时以发布页为准）：
 

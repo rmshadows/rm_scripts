@@ -3,20 +3,140 @@
 
 set -euo pipefail
 
-KVM_MANAGER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KVM_CONFIG_FILE="${KVM_CONFIG_FILE:-$KVM_MANAGER_DIR/kvm.local.conf}"
+KVM_MANAGER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# 卸载后若只留下备份配置，仍可继续用；否则跟脚本目录走
+if [[ -z "${KVM_CONFIG_FILE:-}" ]]; then
+	if [[ -f "$KVM_MANAGER_DIR/kvm.local.conf" ]]; then
+		KVM_CONFIG_FILE="$KVM_MANAGER_DIR/kvm.local.conf"
+	elif [[ -f "${HOME}/.config/systweak/kvm.local.conf" ]]; then
+		KVM_CONFIG_FILE="${HOME}/.config/systweak/kvm.local.conf"
+	else
+		KVM_CONFIG_FILE="$KVM_MANAGER_DIR/kvm.local.conf"
+	fi
+fi
 
 # 颜色（若终端不支持可设 NO_COLOR=1）
-if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
+# 绿=运行/已配置  黄=暂停/未配置/提醒  红=关闭失败/危险操作
+# 青=序号和标签  亮白=名称  洋红=路径
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ -t 2 ]; }; then
     _C_RED='\033[31m'
     _C_GREEN='\033[32m'
     _C_YELLOW='\033[33m'
+    _C_BLUE='\033[34m'
+    _C_MAGENTA='\033[35m'
     _C_CYAN='\033[36m'
+    _C_WHITE='\033[97m'
+    _C_DIM='\033[2m'
     _C_BOLD='\033[1m'
     _C_RESET='\033[0m'
 else
-    _C_RED='' _C_GREEN='' _C_YELLOW='' _C_CYAN='' _C_BOLD='' _C_RESET=''
+    _C_RED='' _C_GREEN='' _C_YELLOW='' _C_BLUE='' _C_MAGENTA=''
+    _C_CYAN='' _C_WHITE='' _C_DIM='' _C_BOLD='' _C_RESET=''
 fi
+
+kvm_paint() {
+    local color="$1"
+    shift
+    printf '%b%s%b' "$color" "$*" "$_C_RESET"
+}
+
+kvm_trim() {
+    local s="${1:-}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+kvm_state_paint() {
+    local raw="${1:-?}"
+    local state
+    state=$(kvm_trim "$raw")
+    case "$state" in
+        running|运行|运行中) kvm_paint "$_C_GREEN" "$raw" ;;
+        paused|暂停) kvm_paint "$_C_YELLOW" "$raw" ;;
+        "shut off"|shutoff|关闭|closed) kvm_paint "$_C_DIM" "$raw" ;;
+        crashed|崩溃) kvm_paint "$_C_RED" "$raw" ;;
+        *) kvm_paint "$_C_YELLOW" "$raw" ;;
+    esac
+}
+
+kvm_onoff_paint() {
+    local raw="$1"
+    local key
+    key=$(kvm_trim "$raw")
+    case "$key" in
+        开|yes|enable|启用|on|活动|已配置|有|\*) kvm_paint "$_C_GREEN" "$raw" ;;
+        关|no|disable|禁用|off|未启动|未配置|无|不可连接) kvm_paint "$_C_YELLOW" "$raw" ;;
+        *)
+            if [[ "$key" == *"可连接"* ]]; then
+                kvm_paint "$_C_GREEN" "$raw"
+            else
+                kvm_paint "$_C_WHITE" "$raw"
+            fi
+            ;;
+    esac
+}
+
+kvm_idx() { kvm_paint "$_C_CYAN" "$1"; }
+kvm_name() { kvm_paint "${_C_BOLD}${_C_WHITE}" "$1"; }
+kvm_path() { kvm_paint "$_C_MAGENTA" "$1"; }
+kvm_label() { kvm_paint "$_C_CYAN" "$1"; }
+kvm_hint() { kvm_paint "$_C_DIM" "$1"; }
+
+# 单列菜单行：键青色，强制断电/destroy 用红色
+kvm_menu_item() {
+    local text="$1"
+    local key rest
+    if [[ "$text" =~ ^[[:space:]]*([0-9A-Za-z]+)\)[[:space:]]*(.*)$ ]]; then
+        key="${BASH_REMATCH[1]})"
+        rest="${BASH_REMATCH[2]}"
+        if [[ "${BASH_REMATCH[1]}" == [fF] || "$rest" == *强制断电* || "$rest" == *destroy* ]]; then
+            printf "  %s %s\n" "$(kvm_paint "$_C_RED" "$key")" "$rest"
+        else
+            printf "  %s %s\n" "$(kvm_idx "$key")" "$rest"
+        fi
+    else
+        printf "  %s\n" "$text"
+    fi
+}
+
+kvm_print_menu_1col() {
+    local item
+    for item in "$@"; do
+        kvm_menu_item "$item"
+    done
+}
+
+# 标签 + 值。kind: name path state onoff hint warn value
+kvm_kv() {
+    local label="$1" value="$2" kind="${3:-name}"
+    printf "  "
+    kvm_label "$(printf '%-10s' "$label")"
+    printf "  "
+    case "$kind" in
+        path) kvm_path "$value" ;;
+        state) kvm_state_paint "$value" ;;
+        onoff) kvm_onoff_paint "$value" ;;
+        hint) kvm_hint "$value" ;;
+        warn) kvm_paint "$_C_YELLOW" "$value" ;;
+        value) kvm_paint "$_C_WHITE" "$value" ;;
+        *) kvm_name "$value" ;;
+    esac
+    printf "\n"
+}
+
+kvm_print_pool_row() {
+    local name="$1" path="$2" cap="$3" avail="$4"
+    printf "  "
+    kvm_name "$(printf '%-12s' "$name")"
+    printf "  "
+    kvm_path "$(printf '%-32s' "$path")"
+    printf "  "
+    kvm_paint "$_C_WHITE" "$(printf '%10s' "${cap:-?}")"
+    printf "  "
+    kvm_paint "$_C_GREEN" "$(printf '%10s' "${avail:-?}")"
+    printf "\n"
+}
 
 kvm_die() {
     echo -e "${_C_RED}错误:${_C_RESET} $*" >&2
@@ -36,7 +156,7 @@ kvm_ok() {
 }
 
 kvm_heading() {
-    echo -e "${_C_BOLD}=== $* ===${_C_RESET}"
+    echo -e "${_C_BOLD}${_C_CYAN}=== $* ===${_C_RESET}"
 }
 
 # 读取 kvm.local.conf（环境变量 KVM_VIRSH_URI 优先，不覆盖）
@@ -95,12 +215,20 @@ kvm_config_wizard() {
 
     kvm_heading "KVM Manager 配置"
     echo
-    echo "请选择 libvirt 连接（决定 virsh 访问哪套虚拟机）："
+    kvm_info "请选择 libvirt 连接（决定 virsh 访问哪套虚拟机）："
     echo
-    printf "  1) qemu:///system   系统级 VM     [%s]\n" "${sys_note:-不可连接}"
-    printf "  2) qemu:///session  用户会话 VM   [%s]\n" "${session_note:-不可连接}"
-    echo "  3) 自定义 URI"
-    echo "  4) 使用 virsh 当前默认"
+    printf "  %s " "$(kvm_idx '1)')"
+    kvm_path "qemu:///system"
+    printf "   系统级 VM     ["
+    kvm_onoff_paint "${sys_note:-不可连接}"
+    printf "]\n"
+    printf "  %s " "$(kvm_idx '2)')"
+    kvm_path "qemu:///session"
+    printf "  用户会话 VM   ["
+    kvm_onoff_paint "${session_note:-不可连接}"
+    printf "]\n"
+    kvm_menu_item "3) 自定义 URI"
+    kvm_menu_item "4) 使用 virsh 当前默认"
     echo
 
     if [[ "${sys_note:-}" == *"可连接"* ]] && [[ "${sys_note:-}" != *"0 台"* ]]; then
@@ -260,7 +388,13 @@ kvm_resolve_domain() {
         else
             disk_hint="-"
         fi
-        printf "  %2d) %-22s [%s]  %s\n" "$i" "$d" "$state" "$disk_hint" >&2
+        printf "  %s) " "$(kvm_idx "$(printf '%2d' "$i")")" >&2
+        kvm_name "$d" >&2
+        printf "  [" >&2
+        kvm_state_paint "$state" >&2
+        printf "]  " >&2
+        kvm_path "$disk_hint" >&2
+        printf "\n" >&2
         ((i++)) || true
     done
     echo -n "请输入序号或名称（空回车取消）: " >&2
@@ -362,7 +496,7 @@ kvm_confirm() {
     if [ ! -t 0 ]; then
         kvm_die "非交互环境，已取消: $prompt"
     fi
-    echo -n "$prompt [y/N]: " >&2
+    echo -ne "${_C_YELLOW}${prompt} [y/N]: ${_C_RESET}" >&2
     read -r ans || true
     [[ "$ans" =~ ^[Yy]$ ]]
 }
@@ -387,14 +521,14 @@ kvm_domain_virt_networks() {
 kvm_net_is_active() {
     local net="$1" state
     # net-list 更可靠（net-info 在中文环境下用全角冒号）
-    state=$(kvm_virsh net-list 2>/dev/null | awk -v n="$net" '$1 == n { print $2; exit }')
+    state=$(kvm_virsh net-list 2>/dev/null | awk -v n="$net" '$1 == n && !done { print $2; done=1 }') || true
     if [ -n "$state" ]; then
         [[ "$state" == "active" || "$state" == "活动" || "$state" == "running" || "$state" == "运行" ]]
         return
     fi
     state=$(kvm_virsh net-info "$net" 2>/dev/null | awk '
         /Active|活跃/ {
-            if (match($0, /(yes|no|是|否)/)) { print substr($0, RSTART, RLENGTH); exit }
+            if (match($0, /(yes|no|是|否)/) && !done) { print substr($0, RSTART, RLENGTH); done=1 }
         }
     ')
     [[ "$state" == "yes" || "$state" == "是" ]]
@@ -478,13 +612,11 @@ kvm_print_domain_location() {
     local xml disk
     xml=$(kvm_domain_xml_path "$name")
     disk=$(kvm_domain_primary_disk "$name")
-    echo "  定义 XML:  $xml"
-    if [ -n "$disk" ] && [[ "$disk" != \[volume:* ]]; then
-        echo "  磁盘:      $disk"
-    elif [ -n "$disk" ]; then
-        echo "  磁盘:      $disk"
+    printf "  "; kvm_label "定义 XML:"; printf "  "; kvm_path "$xml"; printf "\n"
+    if [ -n "$disk" ]; then
+        printf "  "; kvm_label "磁盘:"; printf "      "; kvm_path "$disk"; printf "\n"
     else
-        echo "  磁盘:      （无）"
+        printf "  "; kvm_label "磁盘:"; printf "      "; kvm_hint "（无）"; printf "\n"
     fi
 }
 
@@ -722,7 +854,16 @@ kvm_resolve_snapshot() {
         else
             desc_show=""
         fi
-        printf "  %2d) %s%s%s\n" "$i" "$s" "$cur" "$desc_show" >&2
+        printf "  %s) " "$(kvm_idx "$(printf '%2d' "$i")")" >&2
+        kvm_name "$s" >&2
+        if [ -n "$cur" ]; then
+            printf " " >&2
+            kvm_paint "$_C_GREEN" "$cur" >&2
+        fi
+        if [ -n "$desc_show" ]; then
+            kvm_hint "$desc_show" >&2
+        fi
+        printf "\n" >&2
         ((i++)) || true
     done
     echo -n "请输入序号或名称（空回车取消）: " >&2
@@ -832,14 +973,22 @@ kvm_pool_pick() {
     for p in "${pools[@]}"; do
         path=$(kvm_pool_path "$p")
         avail=$(kvm_pool_capacity_gib "$p" avail)
+        printf "  %s) " "$(kvm_idx "$(printf '%2d' "$i")")" >&2
+        kvm_name "$(printf '%-12s' "$p")" >&2
+        printf "  " >&2
+        kvm_path "$(printf '%-28s' "$path")" >&2
+        printf "  可用:" >&2
+        kvm_paint "$_C_GREEN" "${avail:-?}" >&2
+        printf " GiB  [" >&2
         if kvm_pool_is_active "$p"; then
-            printf "  %2d) %-12s  %-28s  可用:%s GiB  [活动]\n" "$i" "$p" "$path" "${avail:-?}" >&2
+            kvm_onoff_paint "活动" >&2
         else
-            printf "  %2d) %-12s  %-28s  可用:%s GiB  [未启动]\n" "$i" "$p" "$path" "${avail:-?}" >&2
+            kvm_onoff_paint "未启动" >&2
         fi
+        printf "]\n" >&2
         ((i++)) || true
     done
-    echo "  n) 新建存储池（移动硬盘等目录）" >&2
+    printf "  %s 新建存储池（移动硬盘等目录）\n" "$(kvm_idx 'n)')" >&2
     echo -n "请选择 [1-${#pools[@]}/n]（空回车取消）: " >&2
     read -r choice || true
     if [ -z "$choice" ]; then
@@ -882,6 +1031,115 @@ kvm_disk_fix_permissions() {
     if getent group libvirt-qemu &>/dev/null; then
         sudo chgrp libvirt-qemu "$disk" 2>/dev/null || true
         sudo chmod 660 "$disk" 2>/dev/null || true
+    fi
+}
+
+kvm_realpath() {
+    local path="$1"
+    readlink -f -- "$path" 2>/dev/null || printf '%s\n' "$path"
+}
+
+# 哪台虚拟机正在用这块盘。找到则打印域名并返回 0。
+kvm_domain_using_disk() {
+    local want domain path rp
+    want=$(kvm_realpath "$1")
+    while IFS= read -r domain; do
+        [ -n "$domain" ] || continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            [[ "$path" == \[volume:* ]] && continue
+            rp=$(kvm_realpath "$path")
+            if [ "$rp" = "$want" ]; then
+                printf '%s\n' "$domain"
+                return 0
+            fi
+        done < <(kvm_domain_disk_paths "$domain")
+    done < <(kvm_list_domains)
+    return 1
+}
+
+# 存储池目录里、尚未挂到任何虚拟机的 qcow2。每行一个绝对路径。
+kvm_list_unregistered_qcow2() {
+    local pool dir path rp
+    local -A used=()
+    while IFS= read -r domain; do
+        [ -n "$domain" ] || continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            [[ "$path" == \[volume:* ]] && continue
+            used["$(kvm_realpath "$path")"]=1
+        done < <(kvm_domain_disk_paths "$domain")
+    done < <(kvm_list_domains)
+
+    while IFS= read -r pool; do
+        [ -n "$pool" ] || continue
+        dir=$(kvm_pool_path "$pool")
+        [ -d "$dir" ] || continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            rp=$(kvm_realpath "$path")
+            [ -n "${used[$rp]:-}" ] && continue
+            printf '%s\n' "$rp"
+        done < <(find "$dir" -maxdepth 1 -type f -name '*.qcow2' 2>/dev/null | sort)
+    done < <(kvm_pool_names)
+}
+
+kvm_disk_require_native_fs() {
+    local dir="$1" fstype
+    fstype=$(findmnt -no FSTYPE -T "$dir" 2>/dev/null || true)
+    case "$fstype" in
+        ext4|ext3|xfs|btrfs) ;;
+        "") kvm_die "无法判断文件系统: $dir" ;;
+        *) kvm_die "目标是 ${fstype}。正在运行的 qcow2 请放在 ext4、xfs 或 btrfs 上" ;;
+    esac
+}
+
+# sudo 运行时取原来的桌面用户，避免把 ~/VM_Share 建到 /root
+kvm_desktop_user() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+    else
+        id -un
+    fi
+}
+
+kvm_desktop_home() {
+    local user home
+    user=$(kvm_desktop_user)
+    home=$(getent passwd "$user" | cut -d: -f6)
+    if [ -n "$home" ]; then
+        printf '%s\n' "$home"
+    else
+        printf '%s\n' "$HOME"
+    fi
+}
+
+kvm_default_share_dir() {
+    printf '%s\n' "$(kvm_desktop_home)/VM_Share"
+}
+
+kvm_expand_host_path() {
+    local path="$1" home
+    home=$(kvm_desktop_home)
+    case "$path" in
+        "~") path="$home" ;;
+        "~/"*) path="${home}/${path#~/}" ;;
+    esac
+    printf '%s\n' "$path"
+}
+
+# 确保默认共享目录存在，并让桌面用户拥有它
+kvm_ensure_share_dir() {
+    local dir="${1:-}" user
+    [ -n "$dir" ] || dir=$(kvm_default_share_dir)
+    user=$(kvm_desktop_user)
+    if [ ! -d "$dir" ]; then
+        mkdir -p "$dir"
+        kvm_info "已创建共享目录: $dir"
+        if [ "$(id -u)" -eq 0 ] && [ -n "$user" ] && [ "$user" != "root" ]; then
+            chown "$user:$user" "$dir" 2>/dev/null || true
+        fi
+        chmod 775 "$dir" 2>/dev/null || true
     fi
 }
 

@@ -1,0 +1,50 @@
+# debconf 预填清单。部署开始、第一次 apt 之前读取。
+# 格式来自 Debian 官方命令 debconf-set-selections，一行一条：
+#   软件包名  问题名  类型  答案
+# 写入后该题会标成已回答，安装时不再弹出。清单里没有的题默认仍会询问。
+# 以 # 开头的是注释。空行忽略。
+# 你要加自己的预设，直接在本文件末尾追加，或另建 debconf.preseed.local（同样格式，后读入，可覆盖同名问题）。
+#
+# 查某个包有哪些问题：
+#   sudo debconf-show 软件包名
+#   或看 /var/lib/dpkg/info/软件包名.templates
+
+# console-setup：文字控制台字符集 / 编码 / 字体 / 字号
+console-setup console-setup/codeset47 select Guess optimal character set
+console-setup console-setup/codesetcode string guess
+console-setup console-setup/charmap47 select UTF-8
+console-setup console-setup/fontface47 select Fixed
+console-setup console-setup/fontsize string 8x16
+console-setup console-setup/fontsize-text47 select 8x16
+console-setup console-setup/fontsize-fb47 select 8x16
+
+# keyboard-configuration：用语言无关的 code，避免中英文界面选项文字不一致
+# 默认中文键盘。若你用美式键盘，把 cn 改成 us
+keyboard-configuration keyboard-configuration/modelcode string pc105
+keyboard-configuration keyboard-configuration/layoutcode string cn
+keyboard-configuration keyboard-configuration/variantcode string
+keyboard-configuration keyboard-configuration/xkb-keymap select cn
+keyboard-configuration keyboard-configuration/ctrl_alt_bksp boolean false
+
+# locales：与 Config.sh 的 SET_LOCALES 对齐。检查点三仍会按 SET_LOCALES 生成缺失项
+locales locales/locales_to_be_generated multiselect en_US.UTF-8 UTF-8, zh_CN.UTF-8 UTF-8
+locales locales/default_environment_locale select en_US.UTF-8
+
+# tzdata：默认上海。其他时区改 Areas 和对应 Zones
+tzdata tzdata/Areas select Asia
+tzdata tzdata/Zones/Asia select Shanghai
+
+# libc6：库升级时自动重启服务，避免 full-upgrade 中途停下来问
+libc6 libraries/restart-without-asking boolean true
+
+# openssh-server：脚本会安装。保持 Debian 常见默认
+openssh-server openssh-server/permit-root-login boolean true
+openssh-server openssh-server/password-authentication boolean true
+
+# ca-certificates / man-db
+ca-certificates ca-certificates/trust_new_crts select yes
+man-db man-db/install-setuid boolean false
+
+# ucf：升级时若改过配置文件，默认保留当前文件，避免卡在三路对比
+ucf ucf/changeprompt select keep_current
+ucf ucf/changeprompt_threeway select keep_current
