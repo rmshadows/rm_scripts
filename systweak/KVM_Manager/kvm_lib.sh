@@ -47,6 +47,47 @@ kvm_trim() {
     printf '%s' "$s"
 }
 
+# 去掉回车、首尾空白，并把全角字母数字收成半角。
+# 输入法开着时，菜单里的 5 可能变成 ５，回车也可能带上 \r，看起来像选了却无效。
+kvm_normalize_input() {
+    local s="${1-}"
+    s="${s//$'\r'/}"
+    if command -v python3 >/dev/null 2>&1; then
+        s=$(python3 -c '
+import sys
+s = sys.argv[1]
+out = []
+for ch in s:
+    o = ord(ch)
+    if o == 0x3000:
+        out.append(" ")
+    elif 0xFF01 <= o <= 0xFF5E:
+        out.append(chr(o - 0xFEE0))
+    else:
+        out.append(ch)
+sys.stdout.write("".join(out))
+' "$s")
+    fi
+    kvm_trim "$s"
+}
+
+kvm_read_line() {
+    local _kvm_rl_dest="$1"
+    local _kvm_rl_buf=""
+    IFS= read -r _kvm_rl_buf || true
+    printf -v "$_kvm_rl_dest" '%s' "$(kvm_normalize_input "$_kvm_rl_buf")"
+}
+
+kvm_read_choice() {
+    local _kvm_rc_dest="$1"
+    local _kvm_rc_buf=""
+    kvm_read_line _kvm_rc_buf
+    if [[ "$_kvm_rc_buf" =~ ^[A-Za-z]$ ]]; then
+        _kvm_rc_buf="${_kvm_rc_buf,}"
+    fi
+    printf -v "$_kvm_rc_dest" '%s' "$_kvm_rc_buf"
+}
+
 kvm_state_paint() {
     local raw="${1:-?}"
     local state
@@ -240,7 +281,7 @@ kvm_config_wizard() {
     fi
 
     echo -n "请输入序号 [默认 ${default_uri_note}]: "
-    read -r choice
+    kvm_read_choice choice
     choice="${choice:-$default_uri_note}"
 
     local selected_uri=""
@@ -398,7 +439,7 @@ kvm_resolve_domain() {
         ((i++)) || true
     done
     echo -n "请输入序号或名称（空回车取消）: " >&2
-    read -r choice || true
+    kvm_read_line choice
     if [ -z "$choice" ]; then
         kvm_warn "已取消" >&2
         return 1
@@ -497,7 +538,7 @@ kvm_confirm() {
         kvm_die "非交互环境，已取消: $prompt"
     fi
     echo -ne "${_C_YELLOW}${prompt} [y/N]: ${_C_RESET}" >&2
-    read -r ans || true
+    kvm_read_line ans
     [[ "$ans" =~ ^[Yy]$ ]]
 }
 
@@ -729,10 +770,11 @@ kvm_snapshot_description() {
     kvm_virsh snapshot-dumpxml "$domain" "$snap" 2>/dev/null | sed -n 's/.*<description>\(.*\)<\/description>.*/\1/p' | head -1
 }
 
-# 是否当前快照
+# 是否当前快照。用 --name，避免中文 snapshot-info 的全角冒号在 LC_ALL=C 下匹配失败。
 kvm_snapshot_is_current() {
-    local domain="$1" snap="$2"
-    kvm_virsh snapshot-info "$domain" "$snap" 2>/dev/null | grep -qE '(Current:[[:space:]]+yes|当前[：:][[:space:]]*是)'
+    local domain="$1" snap="$2" cur
+    cur=$(kvm_virsh snapshot-current "$domain" --name 2>/dev/null || true)
+    [ -n "$cur" ] && [ "$cur" = "$snap" ]
 }
 
 # 快照创建时间（来自 snapshot-list 行）
@@ -794,9 +836,17 @@ kvm_snapshot_check_disks() {
             ((missing++)) || true
             continue
         fi
-        fmt=$(qemu-img info "$path" 2>/dev/null | awk -F: '/file format/ { gsub(/^[ \t]+/, "", $2); print $2; exit }')
-        if [ "$fmt" != "qcow2" ]; then
-            kvm_warn "磁盘格式「${fmt:-未知}」可能不支持 libvirt 在线快照: $path"
+        # 运行中的 qcow2 会被 qemu 独占写锁。-U/--force-share 才能读到格式。
+        # 旧命令失败时 stderr 被丢掉，set -e 会让创建快照直接退出，菜单看起来像没反应。
+        fmt=$(qemu-img info -U "$path" 2>/dev/null | awk -F: '/file format/ { gsub(/^[ \t]+/, "", $2); print $2; exit }' || true)
+        if [ -z "$fmt" ]; then
+            fmt=$(qemu-img info "$path" 2>/dev/null | awk -F: '/file format/ { gsub(/^[ \t]+/, "", $2); print $2; exit }' || true)
+        fi
+        if [ -z "$fmt" ]; then
+            kvm_warn "无法读取磁盘格式: $path"
+            ((unsupported++)) || true
+        elif [ "$fmt" != "qcow2" ]; then
+            kvm_warn "磁盘格式「${fmt}」可能不支持 libvirt 在线快照: $path"
             ((unsupported++)) || true
         fi
     done < <(kvm_domain_disk_paths "$domain")
@@ -867,7 +917,7 @@ kvm_resolve_snapshot() {
         ((i++)) || true
     done
     echo -n "请输入序号或名称（空回车取消）: " >&2
-    read -r choice || true
+    kvm_read_line choice
     if [ -z "$choice" ]; then
         kvm_warn "已取消" >&2
         return 1
@@ -990,7 +1040,7 @@ kvm_pool_pick() {
     done
     printf "  %s 新建存储池（移动硬盘等目录）\n" "$(kvm_idx 'n)')" >&2
     echo -n "请选择 [1-${#pools[@]}/n]（空回车取消）: " >&2
-    read -r choice || true
+    kvm_read_choice choice
     if [ -z "$choice" ]; then
         kvm_warn "已取消" >&2
         return 1
@@ -1141,6 +1191,61 @@ kvm_ensure_share_dir() {
         fi
         chmod 775 "$dir" 2>/dev/null || true
     fi
+}
+
+# 通过 qemu-guest-agent 在 Guest 里执行命令。成功时打印标准输出。
+# 退出码：命令自身的退出码；连不上 agent 时为 2。
+kvm_guest_exec() {
+    local domain="$1"
+    shift
+    python3 - "$domain" "${KVM_VIRSH_URI:-qemu:///system}" "$@" <<'PY'
+import json, subprocess, sys, time, base64
+
+domain, uri = sys.argv[1], sys.argv[2]
+argv = sys.argv[3:]
+
+def agent(payload, timeout=15):
+    cmd = ["virsh", "-c", uri, "qemu-agent-command", domain, json.dumps(payload), "--timeout", str(timeout)]
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+    return json.loads(out)
+
+try:
+    agent({"execute": "guest-ping"}, timeout=5)
+except Exception as exc:
+    sys.stderr.write(str(exc) + "\n")
+    sys.exit(2)
+
+payload = {
+    "execute": "guest-exec",
+    "arguments": {
+        "path": argv[0],
+        "arg": argv[1:],
+        "capture-output": True,
+    },
+}
+started = agent(payload, timeout=10)
+pid = started.get("return", {}).get("pid")
+if pid is None:
+    sys.stderr.write("guest-exec 没有返回 pid\n")
+    sys.exit(1)
+
+deadline = time.time() + 40
+while time.time() < deadline:
+    status = agent({"execute": "guest-exec-status", "arguments": {"pid": pid}}, timeout=10)
+    info = status.get("return", {})
+    if info.get("exited"):
+        out_b64 = info.get("out-data") or ""
+        err_b64 = info.get("err-data") or ""
+        if out_b64:
+            sys.stdout.write(base64.b64decode(out_b64).decode("utf-8", "replace"))
+        if err_b64:
+            sys.stderr.write(base64.b64decode(err_b64).decode("utf-8", "replace"))
+        sys.exit(int(info.get("exitcode") or 0))
+    time.sleep(0.4)
+
+sys.stderr.write("Guest 命令超时\n")
+sys.exit(1)
+PY
 }
 
 # ---------- 交互菜单 ----------

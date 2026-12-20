@@ -1,6 +1,6 @@
 # Debian13_Server.sh
 
->Current Version: 0.1.12
+>Current Version: 0.1.13
 
 ## 目录结构
 
@@ -39,6 +39,7 @@
 - `SET_DEBCONF_SILENT_DEFAULT=0`（默认）：清单没有的题，安装时继续弹出询问。设为 `1` 才用软件包默认值静默
 - 清单格式来自 Debian 官方 `debconf-set-selections`：`软件包名 问题名 类型 答案`
 - `SET_CLAMAV_DEFER_UPDATE=1`（默认）：若装了 clamav，部署期间不让 freshclam 卡住 apt。`SET_CLAMAV_UPDATE_AT_END=1`（默认）结束时后台更新病毒库
+- `SET_APPLY_LOCALE=1`（默认）：部署开始、检查点三和结束时把系统语言写成 `SET_SYSTEM_LOCALE`（默认 `en_US.UTF-8`），并生成 `SET_LOCALES` 里的 locale（默认同时保留 `zh_CN.UTF-8`）。会改 `/etc/locale.gen` 和 `/etc/default/locale`。只预填 debconf 不够。`SET_APPLY_LOCALE=0` 或 `SET_LOCALES=0` 关闭
 
 `SET_APT_RUN_WITHOUT_ASKING=1` 时，`apt modernize-sources` 会带 `-y`，不会再停在 `Rewrite sources? [Y/n]`。检查点脚本在当前终端 `source`，不再用管道/`tee` 包一层（否则会像要按回车才能继续）。
 
@@ -201,6 +202,9 @@
 - `### archive` ——旧函数存档
 
 ## 更新日志
+
+- 2026.12.20——0.1.13
+  - 部署开始、检查点三和结束时真正写入系统语言。只预填 debconf、或只在 `locale -a` 已有目标 locale 时跳过，都会让 `locale.gen` 继续全是注释；locales 重新配置后默认语言可能被清掉，登录环境落到 `C.UTF-8`。`SET_APPLY_LOCALE=0` 可关
 
 - 2026.12.19——0.1.12
   - 预填后重新配置已安装包时改用 `dpkg-reconfigure --unseen-only --default-priority`，避免已回答的题再弹一次

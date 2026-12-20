@@ -204,7 +204,7 @@ kvm_disk_pick_migrate_mode() {
     kvm_menu_item "1) 移动        盘到新位置，原 VM 改用新路径，删源文件" >&2
     kvm_menu_item "2) 复制成副本  新位置生成副本和新 VM，原 VM、原盘不动" >&2
     echo -n "请选择 [1/2]（空回车取消）: " >&2
-    read -r choice || true
+    kvm_read_choice choice
     case "$choice" in
         1) echo move ;;
         2) echo copy ;;
@@ -593,7 +593,7 @@ menu_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         case "$choice" in

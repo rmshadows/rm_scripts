@@ -103,9 +103,15 @@ SET_GRUB_NETCARD_NAMING=0
 # Set hostname(设置HostName) Preset=0
 SET_HOST_NAME="${SET_HOST_NAME:-0}"
 # Set locales(If you do not need this, just set 0) (设置语言支持，不需要请设置为0) Preset="en_US.UTF-8 UTF-8"
+# 只预填不够。locales 重新配置会按 /etc/locale.gen 未注释行覆盖选择。
 SET_LOCALES="en_US.UTF-8 UTF-8
 zh_CN.UTF-8 UTF-8
 "
+# 1=部署时真正生成上面的 locale，并写入系统默认语言（默认）
+# 0=不改语言
+SET_APPLY_LOCALE=1
+# 默认语言。服务器登录环境用这个。预填也是 en_US.UTF-8
+SET_SYSTEM_LOCALE="en_US.UTF-8"
 # 时区在文件开头「常用项」SET_TIME_ZONE
 # Set tty1 auto-login (设置TTY1自动登录) Preset=1
 SET_TTY_AUTOLOGIN=1

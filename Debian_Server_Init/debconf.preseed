@@ -26,7 +26,8 @@ keyboard-configuration keyboard-configuration/variantcode string
 keyboard-configuration keyboard-configuration/xkb-keymap select cn
 keyboard-configuration keyboard-configuration/ctrl_alt_bksp boolean false
 
-# locales：与 Config.sh 的 SET_LOCALES 对齐。检查点三仍会按 SET_LOCALES 生成缺失项
+# locales：与 Config.sh 的 SET_LOCALES、SET_SYSTEM_LOCALE 对齐。
+# 只预填不够。部署开始、检查点三和结束时会改 locale.gen，并写入 LANG。
 locales locales/locales_to_be_generated multiselect en_US.UTF-8 UTF-8, zh_CN.UTF-8 UTF-8
 locales locales/default_environment_locale select en_US.UTF-8
 

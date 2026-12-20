@@ -84,5 +84,9 @@ if ! deploy_preseed_debconf; then
 	quitThis
 fi
 
+# 预填挡不住 locales 重新配置：config 会按 locale.gen 把选择改回去。
+# 这里直接生成并写入语言，后面精简语言包才能认出中文。
+deploy_apply_locale
+
 # 检查点三就会装 clamav。先拦住 freshclam，避免 apt 停在病毒库下载。
 deploy_clamav_defer_begin

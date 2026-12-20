@@ -18,8 +18,11 @@ kvm_brief_pause() {
 }
 
 kvm_run() {
-    # 子脚本失败不踢出菜单
-    "$@" || true
+    # 子脚本失败不踢出菜单，但要把失败说出来
+    if ! "$@"; then
+        kvm_warn "失败: 上一步没有完成"
+        return 0
+    fi
 }
 
 # 两列菜单，按竖向编号：先填满左列，再填右列。
@@ -117,7 +120,7 @@ kvm_pick_net() {
         ((i++)) || true
     done
     echo -n "选网络序号: " >&2
-    read -r choice || true
+    kvm_read_line choice
     if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#nets[@]}" ]; then
         printf '%s\n' "${nets[$((choice - 1))]}"
         return 0
@@ -193,27 +196,27 @@ kvm_main_menu() {
         printf "  %s 退出\n" "$(kvm_idx 'q)')"
         echo
         echo -n "选虚拟机序号，或 n/d/p/w/c/q: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         case "$choice" in
-            q|Q|quit|exit) exit 0 ;;
+            q|quit|exit) exit 0 ;;
             "") continue ;;
-            n|N)
+            n)
                 kvm_run "$SCRIPT_DIR/6-kvm_create.sh" wizard
                 kvm_brief_pause
                 ;;
-            d|D)
+            d)
                 kvm_run "$SCRIPT_DIR/6-kvm_create.sh" register
                 kvm_brief_pause
                 ;;
-            p|P)
+            p)
                 kvm_pool_menu
                 ;;
-            w|W)
+            w)
                 kvm_net_menu
                 ;;
-            c|C)
+            c)
                 export KVM_FORCE_SETUP=1
                 kvm_run "$SCRIPT_DIR/0-kvm_info.sh" --setup
                 unset KVM_FORCE_SETUP
@@ -249,7 +252,7 @@ kvm_pool_menu() {
             "q) 返回"
         echo
         echo -n "请选择: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
         case "$choice" in
             1) kvm_run "$SCRIPT_DIR/2-kvm_disk.sh" pool create; kvm_brief_pause ;;
@@ -266,7 +269,7 @@ kvm_pool_menu() {
                 kvm_brief_pause
                 ;;
             6) kvm_run "$SCRIPT_DIR/6-kvm_create.sh" register; kvm_brief_pause ;;
-            ""|q|Q) return 0 ;;
+            ""|q) return 0 ;;
             *)
                 kvm_warn "无效选择: $choice"
                 sleep 1
@@ -314,7 +317,7 @@ kvm_net_menu() {
             "q) 返回"
         echo
         echo -n "请选择: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
         case "$choice" in
             1)
@@ -345,7 +348,7 @@ kvm_net_menu() {
                 kvm_run "$SCRIPT_DIR/1-kvm_net.sh" switch "$domain"
                 kvm_brief_pause
                 ;;
-            ""|q|Q) return 0 ;;
+            ""|q) return 0 ;;
             *)
                 kvm_warn "无效选择: $choice"
                 sleep 1
@@ -357,9 +360,9 @@ kvm_net_menu() {
 kvm_vm_create_snap() {
     local domain="$1" snap desc
     echo -n "快照名称 [回车=自动]: "
-    read -r snap || true
+    kvm_read_line snap
     echo -n "描述（可选）: "
-    read -r desc || true
+    kvm_read_line desc
     if [ -n "$snap" ] && [ -n "$desc" ]; then
         kvm_run "$SCRIPT_DIR/5-kvm_snapshot.sh" create "$domain" "$snap" --desc "$desc"
     elif [ -n "$snap" ]; then
@@ -382,10 +385,10 @@ kvm_vm_add_share() {
     fi
     default_dir=$(kvm_default_share_dir)
     echo -n "宿主机目录 [$default_dir]: "
-    read -r host_path || true
+    kvm_read_line host_path
     host_path="${host_path:-$default_dir}"
     echo -n "标签 [Share]: "
-    read -r guest_tag || true
+    kvm_read_line guest_tag
     guest_tag="${guest_tag:-Share}"
     kvm_run "$SCRIPT_DIR/4-kvm_share.sh" add "$domain" "$host_path" "$guest_tag"
     echo
@@ -405,7 +408,7 @@ kvm_vm_remove_share() {
         return 0
     fi
     echo -n "要移除的标签: "
-    read -r guest_tag || true
+    kvm_read_line guest_tag
     [ -n "$guest_tag" ] || return 0
     kvm_run "$SCRIPT_DIR/4-kvm_share.sh" remove "$domain" "$guest_tag"
 }
@@ -466,7 +469,7 @@ kvm_vm_menu() {
             "q) 返回列表"
         echo
         echo -n "请选择: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         case "$choice" in
@@ -481,29 +484,29 @@ kvm_vm_menu() {
             9) kvm_run "$SCRIPT_DIR/2-kvm_disk.sh" migrate --copy "$domain"; kvm_brief_pause ;;
             10) kvm_vm_add_share "$domain"; kvm_brief_pause ;;
             11) kvm_vm_remove_share "$domain"; kvm_brief_pause ;;
-            f|F) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" destroy "$domain"; kvm_brief_pause ;;
-            a|A) kvm_vm_toggle_autostart "$domain"; kvm_brief_pause ;;
-            n|N)
+            f) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" destroy "$domain"; kvm_brief_pause ;;
+            a) kvm_vm_toggle_autostart "$domain"; kvm_brief_pause ;;
+            n)
                 kvm_run "$SCRIPT_DIR/1-kvm_net.sh" show "$domain"
                 kvm_run "$SCRIPT_DIR/1-kvm_net.sh" switch "$domain"
                 kvm_brief_pause
                 ;;
-            e|E) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" config "$domain"; kvm_brief_pause ;;
-            u|U)
+            e) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" config "$domain"; kvm_brief_pause ;;
+            u)
                 kvm_run "$SCRIPT_DIR/4-kvm_share.sh" status "$domain"
                 echo
                 kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup "$domain"
                 kvm_brief_pause
                 ;;
-            v|V) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" console "$domain"; kvm_brief_pause ;;
-            g|G)
+            v) kvm_run "$SCRIPT_DIR/3-kvm_vm.sh" console "$domain"; kvm_brief_pause ;;
+            g)
                 kvm_run "$SCRIPT_DIR/4-kvm_share.sh" status "$domain"
                 echo
                 kvm_run "$SCRIPT_DIR/4-kvm_share.sh" guide "$domain"
                 kvm_brief_pause
                 ;;
-            s|S) kvm_run "$SCRIPT_DIR/4-kvm_share.sh" spice "$domain"; kvm_brief_pause ;;
-            ""|q|Q) return 0 ;;
+            s) kvm_run "$SCRIPT_DIR/4-kvm_share.sh" spice "$domain"; kvm_brief_pause ;;
+            ""|q) return 0 ;;
             *)
                 kvm_warn "无效选择: $choice"
                 sleep 1

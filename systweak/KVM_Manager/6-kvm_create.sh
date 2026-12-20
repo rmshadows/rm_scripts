@@ -298,7 +298,7 @@ wizard_register() {
         done
         echo
         echo -n "选序号，或输入完整路径（空回车取消）: "
-        read -r choice || true
+        kvm_read_choice choice
         if [ -z "$choice" ]; then
             kvm_warn "已取消"
             return 0
@@ -335,7 +335,7 @@ wizard_register() {
     vm_name=$(kvm_register_default_name "$disk")
     while true; do
         echo -n "虚拟机名称 [$vm_name]: "
-        read -r choice || true
+        kvm_read_choice choice
         choice="${choice:-$vm_name}"
         if ! [[ "$choice" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
             kvm_warn "名称须以字母数字开头，仅允许字母数字及 ._-"
@@ -375,11 +375,11 @@ wizard_register() {
     kvm_print_domain_location "$vm_name"
     echo
     echo -n "现在打开这台虚拟机? [Y/n]: "
-    read -r choice || true
+    kvm_read_choice choice
     if [[ ! "$choice" =~ ^[Nn]$ ]]; then
         do_start=1
         echo -n "启动后打开 virt-viewer? [Y/n]: "
-        read -r choice || true
+        kvm_read_choice choice
         [[ ! "$choice" =~ ^[Nn]$ ]] && do_view=1
     fi
     if [ "$do_start" -eq 1 ]; then
@@ -435,7 +435,7 @@ wizard_create() {
     local mode="" iso_path="" import_src=""
     while true; do
         echo -n "请选择 [1/2/3]: "
-        read -r mode || true
+        kvm_read_choice mode
         case "$mode" in
             1)
                 echo -n "ISO 路径: "
@@ -568,7 +568,7 @@ menu_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         case "$choice" in

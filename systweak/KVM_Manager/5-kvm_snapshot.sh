@@ -24,7 +24,7 @@ usage() {
 
 create 选项:
   --desc TEXT     描述
-  --live          运行中 VM 创建在线快照（需 qcow2）
+  --live          虚拟机运行中也创建。内部快照会短暂暂停，不把 --live 传给 virsh。结束时打印成功或失败
   --quiesce       借助 guest-agent 静默文件系统（需 VM 内安装 agent）
 
 revert 选项:
@@ -139,6 +139,80 @@ cmd_info() {
     kvm_virsh snapshot-dumpxml "$domain" "$snap" 2>/dev/null | head -25 || true
 }
 
+# 运行中内部快照要保存内存状态。Guest 挂着 9p/virtiofs 时 libvirt 会拒绝迁移。
+# 创建前暂时卸载，结束后再挂上。记录 SOURCE|TARGET|FSTYPE。
+SNAP_SHARE_DOMAIN=""
+SNAP_SHARE_MOUNTS=()
+
+kvm_snapshot_guest_share_mounts() {
+    local domain="$1"
+    kvm_guest_exec "$domain" /bin/awk '$3 == "9p" || $3 == "virtiofs" { print $1 "|" $2 "|" $3 }' /proc/mounts
+}
+
+kvm_snapshot_restore_shares() {
+    local domain="${SNAP_SHARE_DOMAIN:-}"
+    local line src target fstype tries
+    [ -n "$domain" ] || return 0
+    [ "${#SNAP_SHARE_MOUNTS[@]}" -gt 0 ] || return 0
+
+    for line in "${SNAP_SHARE_MOUNTS[@]}"; do
+        [ -n "$line" ] || continue
+        IFS='|' read -r src target fstype <<< "$line"
+        [ -n "$target" ] || continue
+        tries=0
+        while [ "$tries" -lt 8 ]; do
+            if kvm_guest_exec "$domain" /bin/mountpoint -q "$target" >/dev/null 2>&1; then
+                break
+            fi
+            if kvm_guest_exec "$domain" /bin/mount "$target" >/dev/null 2>&1; then
+                break
+            fi
+            if [ -n "$src" ] && [ -n "$fstype" ] && \
+                kvm_guest_exec "$domain" /bin/mount -t "$fstype" "$src" "$target" >/dev/null 2>&1; then
+                break
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+        if ! kvm_guest_exec "$domain" /bin/mountpoint -q "$target" >/dev/null 2>&1; then
+            kvm_warn "共享目录未能重新挂上: $target 。可在虚拟机里执行 mount $target"
+        fi
+    done
+    SNAP_SHARE_DOMAIN=""
+    SNAP_SHARE_MOUNTS=()
+}
+
+kvm_snapshot_prepare_running() {
+    local domain="$1"
+    local mounts line src target fstype
+    SNAP_SHARE_DOMAIN=""
+    SNAP_SHARE_MOUNTS=()
+
+    if ! mounts=$(kvm_snapshot_guest_share_mounts "$domain" 2>/dev/null); then
+        if kvm_virsh dumpxml "$domain" 2>/dev/null | grep -q "<filesystem "; then
+            kvm_warn "虚拟机配了共享目录，但连不上 guest agent，无法暂时卸载。"
+            kvm_warn "共享仍挂着时，运行中的内部快照会失败。请安装 qemu-guest-agent，或先关机。"
+        fi
+        return 0
+    fi
+
+    [ -n "$mounts" ] || return 0
+
+    kvm_warn "共享目录正挂在虚拟机里。创建快照前会暂时卸载，完成后重新挂上。"
+    SNAP_SHARE_DOMAIN="$domain"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        IFS='|' read -r src target fstype <<< "$line"
+        [ -n "$target" ] || continue
+        kvm_info "暂时卸载: $target"
+        if ! kvm_guest_exec "$domain" /bin/umount "$target"; then
+            kvm_snapshot_restore_shares
+            kvm_die "无法卸载 $target 。请先在虚拟机里关掉占用该目录的程序，或先关机再创建快照"
+        fi
+        SNAP_SHARE_MOUNTS+=("$line")
+    done <<< "$mounts"
+}
+
 cmd_create() {
     local domain="$1" snap="$2" desc="" live=0 quiesce=0
 
@@ -163,27 +237,32 @@ cmd_create() {
     local -a virsh_args=(snapshot-create-as "$domain" "$snap")
     [ -n "$desc" ] && virsh_args+=(--description "$desc")
 
+    # qcow2 内部快照不能带 virsh --live。运行中应直接做系统快照，虚拟机会短暂暂停。
     if kvm_domain_is_running "$domain"; then
-        if [ "$live" -eq 1 ]; then
-            virsh_args+=(--live --atomic)
-            [ "$quiesce" -eq 1 ] && virsh_args+=(--quiesce)
-            kvm_warn "在线快照: $domain（运行中）"
+        if [ "$live" -eq 1 ] || [ -t 0 ]; then
+            kvm_warn "虚拟机正在运行，创建快照时会短暂暂停: $domain"
         else
-            kvm_warn "虚拟机正在运行。离线快照更一致，建议先关机或使用 --live"
-            if [ -t 0 ]; then
-                kvm_confirm "仍创建在线快照 (--live)?" || kvm_die "已取消"
-                virsh_args+=(--live --atomic)
-            else
-                kvm_die "运行中 VM 请使用 --live，或先关机"
-            fi
+            kvm_die "运行中 VM 请加 --live，或先关机"
         fi
+        [ "$quiesce" -eq 1 ] && virsh_args+=(--quiesce)
+        trap 'kvm_snapshot_restore_shares' EXIT
+        kvm_snapshot_prepare_running "$domain"
     else
         [ "$quiesce" -eq 1 ] && kvm_warn "VM 已关机，--quiesce 无效"
     fi
 
     kvm_info "创建快照: $snap"
-    kvm_virsh "${virsh_args[@]}"
-    kvm_ok "已创建: $snap"
+    if ! kvm_virsh "${virsh_args[@]}"; then
+        kvm_snapshot_restore_shares
+        trap - EXIT
+        kvm_die "失败: 快照没有创建: $snap"
+    fi
+    kvm_snapshot_restore_shares
+    trap - EXIT
+    if ! kvm_snapshot_exists "$domain" "$snap"; then
+        kvm_die "失败: 命令结束了，但列表里没有这个快照: $snap"
+    fi
+    kvm_ok "成功: 已创建快照 $snap"
     echo
     cmd_list "$domain"
 }
@@ -214,8 +293,10 @@ cmd_revert() {
     [ "$force" -eq 1 ] && virsh_args+=(--force)
 
     kvm_info "恢复快照: $snap"
-    kvm_virsh "${virsh_args[@]}"
-    kvm_ok "已恢复到: $snap"
+    if ! kvm_virsh "${virsh_args[@]}"; then
+        kvm_die "失败: 没有恢复到快照 $snap"
+    fi
+    kvm_ok "成功: 已恢复到快照 $snap"
 }
 
 cmd_delete() {
@@ -235,8 +316,13 @@ cmd_delete() {
     local -a virsh_args=(snapshot-delete "$domain" "$snap")
     [ "$children" -eq 1 ] && virsh_args+=(--children)
 
-    kvm_virsh "${virsh_args[@]}"
-    kvm_ok "已删除: $snap"
+    if ! kvm_virsh "${virsh_args[@]}"; then
+        kvm_die "失败: 快照没有删除: $snap"
+    fi
+    if kvm_snapshot_exists "$domain" "$snap"; then
+        kvm_die "失败: 删除命令结束了，但快照还在: $snap"
+    fi
+    kvm_ok "成功: 已删除快照 $snap"
     echo
     cmd_list "$domain"
 }
@@ -256,7 +342,7 @@ kvm_snap_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         local cmd domain snap desc
@@ -266,7 +352,7 @@ kvm_snap_interactive() {
             3) cmd=revert ;;
             4) cmd=delete ;;
             5) cmd=info ;;
-            ""|q|Q) break ;;
+            ""|q) break ;;
             *)
                 kvm_warn "无效选择: $choice"
                 sleep 1
@@ -282,9 +368,9 @@ kvm_snap_interactive() {
                 ;;
             create)
                 echo -n "快照名称 [回车=自动生成]: "
-                read -r snap
+                kvm_read_line snap
                 echo -n "描述（可选）: "
-                read -r desc
+                kvm_read_line desc
                 if [ -n "$desc" ]; then
                     cmd_create "$domain" "$snap" --desc "$desc"
                 else

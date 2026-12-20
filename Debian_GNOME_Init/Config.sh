@@ -36,6 +36,15 @@ SET_CLAMAV_UPDATE_AT_END=1
 # 正常结束、Ctrl+C、中途退出都会撤掉抑制，不改长期 GNOME 设置
 SET_DEPLOY_KEEP_AWAKE=1
 
+## 系统语言 ##
+# 1=部署时真正生成 locale，并写入系统默认语言和当前用户的桌面语言（默认）
+# 0=不改语言。只预填 debconf 不够，装了 locales-all 时重新配置可能把 LANG 清掉
+SET_APPLY_LOCALE=1
+# 默认语言。GNOME 登录界面和桌面用这个
+SET_SYSTEM_LOCALE="zh_CN.UTF-8"
+# 同时保留的 locale，空格分隔。英文给英文界面和格式用
+SET_SYSTEM_LOCALE_EXTRA="en_US.UTF-8"
+
 ## 多语言包 ##
 # 1=只保留英文和当前 locale 语言（例如 zh_CN 就留 en + zh-cn），其余语言包卸载（默认）
 #    并写入 apt pin，避免以后 full-upgrade 再把几十个 libreoffice-help / l10n 装回来

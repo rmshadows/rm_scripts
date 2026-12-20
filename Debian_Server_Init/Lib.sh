@@ -270,6 +270,140 @@ deploy_pkg_installed() {
 	[[ "$status" == *"install ok installed"* ]]
 }
 
+# locales 的 config 会用 /etc/locale.gen 里未注释的行覆盖预填。
+# 装了 locales-all 时 locale.gen 常常整份注释。只预填、或只看 locale -a，
+# 都不会真正改系统语言；重新配置时还可能把 LANG 清成 None。
+deploy_locale_available() {
+	local want="$1"
+	local name enc
+	name="${want%%.*}"
+	enc="${want#*.}"
+	enc="$(printf '%s' "$enc" | tr '[:upper:]' '[:lower:]' | tr -d '-')"
+	locale -a 2>/dev/null | grep -qiE "^${name}\.${enc}$"
+}
+
+deploy_locale_gen_enable() {
+	local line="$1"
+	local name esc
+	name="${line%%[[:space:]]*}"
+	esc="${name//./\\.}"
+	[ -f /etc/locale.gen ] || return 0
+	# locales-all 时 locale.gen 可能是指向 SUPPORTED 的符号链接，不要改它
+	if [ -L /etc/locale.gen ]; then
+		return 0
+	fi
+	if sudo grep -qE "^[#[:space:]]*${esc}([[:space:]]|$)" /etc/locale.gen; then
+		sudo sed -i -E "s|^#[[:space:]]*(${esc}[[:space:]])|\1|" /etc/locale.gen
+	elif ! sudo grep -qE "^${esc}([[:space:]]|$)" /etc/locale.gen; then
+		printf '%s\n' "$line" | sudo tee -a /etc/locale.gen >/dev/null
+	fi
+}
+
+deploy_locale_language_list() {
+	local lang="$1"
+	local base="${lang%%.*}"
+	base="${base%%@*}"
+	case "$base" in
+		zh_CN|zh_SG) printf 'zh_CN:zh' ;;
+		zh_TW) printf 'zh_TW:zh' ;;
+		zh_HK) printf 'zh_HK:zh' ;;
+		*) printf '%s' "$base" ;;
+	esac
+}
+
+deploy_locale_wanted_lines() {
+	local locale_line loc_name
+	local lang="${SET_SYSTEM_LOCALE:-en_US.UTF-8}"
+	if [ "${SET_LOCALES:-0}" != 0 ]; then
+		while IFS= read -r locale_line; do
+			[ -z "${locale_line// }" ] && continue
+			printf '%s\n' "$locale_line"
+		done <<< "$SET_LOCALES"
+	fi
+	loc_name="${lang%%[[:space:]]*}"
+	case "$loc_name" in
+		*.*) printf '%s %s\n' "$loc_name" "${loc_name#*.}" ;;
+		*) printf '%s UTF-8\n' "$loc_name" ;;
+	esac
+}
+
+# 真正生成 locale，并写入系统默认 LANG。服务器默认保持 en_US.UTF-8。
+deploy_apply_locale() {
+	local lang locale_line loc_name generated="" language_list
+	local -a lines=()
+	lang="${SET_SYSTEM_LOCALE:-en_US.UTF-8}"
+	language_list="$(deploy_locale_language_list "$lang")"
+
+	if [ "${SET_LOCALES:-0}" = 0 ] || [ "${SET_APPLY_LOCALE:-1}" -ne 1 ]; then
+		prompt -m "不改系统语言。"
+		return 0
+	fi
+
+	prompt -x "设置系统语言为 ${lang}"
+
+	if ! deploy_pkg_installed locales; then
+		prompt -x "安装 locales"
+		sudo apt-get install -y locales || {
+			prompt -w "未安装 locales，跳过语言设置"
+			return 0
+		}
+	fi
+
+	if [ -f /etc/locale.gen ] && [ ! -L /etc/locale.gen ]; then
+		backupFile /etc/locale.gen
+	fi
+
+	while IFS= read -r locale_line; do
+		[ -z "${locale_line// }" ] && continue
+		loc_name="${locale_line%%[[:space:]]*}"
+		case " ${lines[*]} " in
+			*" ${loc_name} "*) continue ;;
+		esac
+		lines+=("$loc_name")
+		case "$locale_line" in
+			*[[:space:]]*) ;;
+			*)
+				case "$loc_name" in
+					*.*) locale_line="$loc_name ${loc_name#*.}" ;;
+					*) locale_line="$loc_name UTF-8" ;;
+				esac
+				;;
+		esac
+		deploy_locale_gen_enable "$locale_line"
+	done < <(deploy_locale_wanted_lines)
+
+	if deploy_pkg_installed locales-all; then
+		prompt -m "已安装 locales-all，跳过 locale-gen"
+	else
+		sudo locale-gen || prompt -w "locale-gen 未完全成功"
+	fi
+
+	if ! deploy_locale_available "$lang"; then
+		prompt -w "系统里还没有 ${lang}，登录环境可能仍是原来的语言或 C.UTF-8"
+	fi
+
+	# 先改 locale.gen，再写 debconf，避免下次 locales 重新配置又读到空选择
+	generated="$(deploy_locale_wanted_lines | awk 'NF && !seen[$1]++ {
+		enc = ($1 ~ /\./) ? substr($1, index($1, ".") + 1) : "UTF-8"
+		printf "%s%s %s", (n++ ? ", " : ""), $1, enc
+	}')"
+	deploy_debconf_set locales locales/locales_to_be_generated multiselect "$generated"
+	deploy_debconf_set locales locales/default_environment_locale select "$lang"
+
+	if command -v update-locale >/dev/null 2>&1; then
+		sudo update-locale "LANG=$lang" "LANGUAGE=$language_list" || \
+			sudo update-locale "LANG=$lang" || prompt -w "update-locale 失败"
+	else
+		printf 'LANG=%s\nLANGUAGE=%s\n' "$lang" "$language_list" | sudo tee /etc/default/locale >/dev/null
+	fi
+	if command -v localectl >/dev/null 2>&1; then
+		sudo localectl set-locale "LANG=$lang" "LANGUAGE=$language_list" || \
+			sudo localectl set-locale "LANG=$lang" || prompt -w "localectl 设置语言失败"
+	fi
+
+	prompt -s "系统语言已设为 ${lang}。已经打开的登录会话要重新登录才会切换。"
+}
+
 deploy_debconf_preseed_path() {
 	local f="${SET_DEBCONF_PRESEED_FILE:-debconf.preseed}"
 	if [[ "$f" != /* ]]; then

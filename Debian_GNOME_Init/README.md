@@ -1,6 +1,6 @@
 # Debian_13_GNOME.sh
 
->Current Version: 0.1.7
+>Current Version: 0.1.8
 
 ## 目录结构
 
@@ -38,6 +38,7 @@
 - `SET_CLAMAV_DEFER_UPDATE=1`（默认）：部署期间不让 freshclam 卡住 apt。`SET_CLAMAV_UPDATE_AT_END=1`（默认）结束时后台更新病毒库；设为 `0` 则本次完全不下，以后手动 `sudo freshclam`
 - `SET_DEPLOY_KEEP_AWAKE=1`（默认）：部署全程抑制空闲息屏/锁屏。正常结束、Ctrl+C、中途退出都会撤掉，不改长期 GNOME 设置。设为 `0` 则不干预
 - `SET_TRIM_L10N=1`（默认）：语言包只保留英文和当前 locale（如 `zh_CN` 留 en + 简体中文），其余卸载。检查点一升级前就会做，并写入 `/etc/apt/preferences.d/debian-gnome-init-l10n`，避免以后升级再装回几十个 `libreoffice-help-*` / `*-l10n-*`。`SET_TRIM_L10N=0` 关闭。额外语言写在 `SET_TRIM_L10N_EXTRA`
+- `SET_APPLY_LOCALE=1`（默认）：部署开始和结束时把系统语言写成 `SET_SYSTEM_LOCALE`（默认 `zh_CN.UTF-8`），并同时保留 `SET_SYSTEM_LOCALE_EXTRA`（默认 `en_US.UTF-8`）。会改 `/etc/locale.gen`、`/etc/locale.conf` 和当前用户的桌面语言。只预填 debconf 不够。已经登录的桌面要注销再登录才会切换。`SET_APPLY_LOCALE=0` 关闭
 
 ## 脚本运行流程
 
@@ -265,6 +266,9 @@
 GNOME 扩展对照表见 `4/README.md`。
 
 ## 更新日志
+
+- 2026.12.20——0.1.8
+  - 部署开始和结束时真正写入中文 locale 和桌面语言。只预填 debconf 时，locales 重新配置会按空的 `locale.gen` 把默认语言清掉，重启后 GNOME 会停在 `C.UTF-8`。`SET_APPLY_LOCALE=0` 可关
 
 - 2026.12.19——0.1.7
   - 默认精简多语言包：只留英文和当前 locale 语言，其余卸载；检查点一升级前执行，并 pin 住，避免以后 `full-upgrade` 再解压一长串 LibreOffice 帮助和 l10n。`SET_TRIM_L10N=0` 可关

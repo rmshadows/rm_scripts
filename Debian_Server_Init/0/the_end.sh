@@ -98,5 +98,8 @@ if [ "$SET_USER_HOME" -eq 1 ]; then
     fi
 fi
 
+# 中途 full-upgrade 可能再次配置 locales，结束前再写一次
+deploy_apply_locale
+
 # 恢复服务启动策略；默认在后台补下病毒库
 deploy_clamav_defer_finish

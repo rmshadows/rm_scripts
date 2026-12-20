@@ -160,7 +160,7 @@ cmd_switch() {
         "1) NAT（libvirt 虚拟网络 default）" \
         "2) 桥接（宿主机网桥）"
     echo -n "请选择 [1/2]: "
-    read -r choice
+    kvm_read_choice choice
 
     case "$choice" in
         1)
@@ -213,7 +213,7 @@ menu_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         local domain net mode

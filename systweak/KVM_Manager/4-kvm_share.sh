@@ -596,7 +596,7 @@ menu_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         local domain host_path guest_tag default_dir

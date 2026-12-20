@@ -470,6 +470,145 @@ deploy_pkg_installed() {
 	[[ "$status" == *"install ok installed"* ]]
 }
 
+# locales 的 config 会用 /etc/locale.gen 里未注释的行覆盖预填。
+# 装了 locales-all 时 locale.gen 常常整份注释，只预填 zh_CN 不会真正改系统语言，
+# 重新配置时还可能把 LANG 清掉，GNOME 会话就退回 C.UTF-8。
+deploy_locale_available() {
+	local want="$1"
+	local name enc
+	name="${want%%.*}"
+	enc="${want#*.}"
+	enc="$(printf '%s' "$enc" | tr '[:upper:]' '[:lower:]' | tr -d '-')"
+	locale -a 2>/dev/null | grep -qiE "^${name}\.${enc}$"
+}
+
+deploy_locale_gen_enable() {
+	local line="$1"
+	local name esc
+	name="${line%%[[:space:]]*}"
+	esc="${name//./\\.}"
+	[ -f /etc/locale.gen ] || return 0
+	# locales-all 时 locale.gen 可能是指向 SUPPORTED 的符号链接，不要改它
+	if [ -L /etc/locale.gen ]; then
+		return 0
+	fi
+	if sudo grep -qE "^[#[:space:]]*${esc}([[:space:]]|$)" /etc/locale.gen; then
+		sudo sed -i -E "s|^#[[:space:]]*(${esc}[[:space:]])|\1|" /etc/locale.gen
+	elif ! sudo grep -qE "^${esc}([[:space:]]|$)" /etc/locale.gen; then
+		printf '%s\n' "$line" | sudo tee -a /etc/locale.gen >/dev/null
+	fi
+}
+
+deploy_locale_language_list() {
+	local lang="$1"
+	local base="${lang%%.*}"
+	base="${base%%@*}"
+	case "$base" in
+		zh_CN|zh_SG) printf 'zh_CN:zh' ;;
+		zh_TW) printf 'zh_TW:zh' ;;
+		zh_HK) printf 'zh_HK:zh' ;;
+		*) printf '%s' "$base" ;;
+	esac
+}
+
+deploy_accounts_set_language() {
+	local user="$1"
+	local lang="$2"
+	local f="/var/lib/AccountsService/users/$user"
+	sudo mkdir -p /var/lib/AccountsService/users
+	if [ -f "$f" ]; then
+		if sudo grep -q '^Languages=' "$f"; then
+			sudo sed -i "s|^Languages=.*|Languages=${lang};|" "$f"
+		elif sudo grep -q '^\[User\]' "$f"; then
+			sudo sed -i "/^\[User\]/a Languages=${lang};" "$f"
+		else
+			printf '\n[User]\nLanguages=%s;\n' "$lang" | sudo tee -a "$f" >/dev/null
+		fi
+	else
+		printf '[User]\nLanguages=%s;\nSystemAccount=false\n' "$lang" | sudo tee "$f" >/dev/null
+		sudo chmod 600 "$f"
+	fi
+}
+
+# 真正生成 locale、写入系统默认语言，并让当前用户下次登录进入该语言。
+deploy_apply_locale() {
+	local lang extra item line generated=""
+	local language_list uid bus
+	lang="${SET_SYSTEM_LOCALE:-zh_CN.UTF-8}"
+	extra="${SET_SYSTEM_LOCALE_EXTRA:-en_US.UTF-8}"
+	language_list="$(deploy_locale_language_list "$lang")"
+
+	if [ "${SET_APPLY_LOCALE:-1}" -ne 1 ]; then
+		prompt -m "SET_APPLY_LOCALE=0：不改系统语言。"
+		return 0
+	fi
+
+	prompt -x "设置系统语言为 ${lang}"
+
+	if ! deploy_pkg_installed locales; then
+		prompt -w "未安装 locales，跳过语言设置"
+		return 0
+	fi
+
+	for item in $extra "$lang"; do
+		[ -n "$item" ] || continue
+		case " $generated " in
+			*" $item "*) continue ;;
+		esac
+		generated="$generated $item"
+		case "$item" in
+			*.*) line="$item ${item#*.}" ;;
+			*) line="$item UTF-8" ;;
+		esac
+		deploy_locale_gen_enable "$line"
+	done
+
+	if deploy_pkg_installed locales-all; then
+		prompt -m "已安装 locales-all，跳过 locale-gen"
+	else
+		sudo locale-gen || prompt -w "locale-gen 未完全成功"
+	fi
+
+	if ! deploy_locale_available "$lang"; then
+		prompt -w "系统里还没有 ${lang}，桌面可能仍是英文或 C.UTF-8"
+	fi
+
+	# 先改 locale.gen，再写 debconf，避免下次 locales 重新配置又读到空选择
+	generated="$(printf '%s\n' $extra "$lang" | awk 'NF && !seen[$0]++ {
+		enc = ($0 ~ /\./) ? substr($0, index($0, ".") + 1) : "UTF-8"
+		printf "%s%s %s", (n++ ? ", " : ""), $0, enc
+	}')"
+	deploy_debconf_set locales locales/locales_to_be_generated multiselect "$generated"
+	deploy_debconf_set locales locales/default_environment_locale select "$lang"
+
+	if command -v update-locale >/dev/null 2>&1; then
+		sudo update-locale "LANG=$lang" "LANGUAGE=$language_list" || \
+			sudo update-locale "LANG=$lang" || prompt -w "update-locale 失败"
+	fi
+	if command -v localectl >/dev/null 2>&1; then
+		sudo localectl set-locale "LANG=$lang" "LANGUAGE=$language_list" || \
+			sudo localectl set-locale "LANG=$lang" || prompt -w "localectl 设置语言失败"
+	fi
+
+	if [ -n "${CURRENT_USER:-}" ] && [ "$CURRENT_USER" != "root" ]; then
+		deploy_accounts_set_language "$CURRENT_USER" "$lang"
+		uid="$(id -u "$CURRENT_USER" 2>/dev/null || true)"
+		bus="/run/user/${uid}/bus"
+		if [ -n "$uid" ] && [ -S "$bus" ] && command -v gsettings >/dev/null 2>&1; then
+			sudo -u "$CURRENT_USER" env \
+				XDG_RUNTIME_DIR="/run/user/$uid" \
+				DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+				gsettings set org.gnome.system.locale region "$lang" >/dev/null 2>&1 || true
+		fi
+		if [ -d "/home/$CURRENT_USER/.config" ]; then
+			printf '%s\n' "${lang%%.*}" | sudo tee "/home/$CURRENT_USER/.config/user-dirs.locale" >/dev/null
+			sudo chown "$CURRENT_USER:$CURRENT_USER" "/home/$CURRENT_USER/.config/user-dirs.locale"
+		fi
+	fi
+
+	prompt -s "系统语言已设为 ${lang}。已经登录的桌面要注销再登录才会切换。"
+}
+
 # ---------- 多语言包：只留英文和当前 locale ----------
 DEPLOY_L10N_PIN="/etc/apt/preferences.d/debian-gnome-init-l10n"
 

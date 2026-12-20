@@ -232,7 +232,7 @@ cmd_config() {
     echo
     kvm_print_menu_1col "1) 改内存" "2) 改 CPU" "q) 返回"
     echo -n "请选择: "
-    read -r choice || true
+    kvm_read_choice choice
     case "$choice" in
         1)
             echo -n "内存 GiB: "
@@ -283,7 +283,7 @@ kvm_vm_interactive() {
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
-        read -r choice || true
+        kvm_read_choice choice
         echo
 
         local cmd domain autostart_mode with_view=0 force=0

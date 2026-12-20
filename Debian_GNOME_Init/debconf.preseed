@@ -29,8 +29,9 @@ keyboard-configuration keyboard-configuration/variantcode string
 keyboard-configuration keyboard-configuration/xkb-keymap select cn
 keyboard-configuration keyboard-configuration/ctrl_alt_bksp boolean false
 
-# locales：本脚本面向中文 GNOME
-locales locales/locales_to_be_generated multiselect zh_CN.UTF-8 UTF-8
+# locales：本脚本面向中文 GNOME。英文 locale 一并保留。
+# 只预填不够：locales 重新配置时会按 /etc/locale.gen 覆盖这里。真正写入由 deploy_apply_locale 完成。
+locales locales/locales_to_be_generated multiselect en_US.UTF-8 UTF-8, zh_CN.UTF-8 UTF-8
 locales locales/default_environment_locale select zh_CN.UTF-8
 
 # tzdata：默认上海。其他时区改 Areas 和对应 Zones

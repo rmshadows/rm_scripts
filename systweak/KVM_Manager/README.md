@@ -290,7 +290,7 @@ sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /mnt/Share
 | 命令 | 说明 |
 |------|------|
 | `list [VM]` | 名称、时间、**当前位置**、上级、**描述**、树形层级 |
-| `create [VM] [名] [--desc "说明"]` | 创建；运行中需 `--live` |
+| `create [VM] [名] [--desc "说明"]` | 创建。结束时打印成功或失败。运行中加 `--live` 表示确认；内部快照会短暂暂停，不会把 `--live` 传给 virsh |
 | `revert [VM] [快照]` | 恢复（**建议先关机**） |
 | `delete [VM] [快照]` | 删除（需确认） |
 | `info [VM] [快照]` | 详情 |
@@ -298,6 +298,7 @@ sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /mnt/Share
 - **qcow2** 磁盘支持最好
 - 创建时建议加 `--desc`，否则列表显示「（无）」
 - 已有快照无法事后补描述，只能新建时填写
+- 运行中的虚拟机如果挂着 9p / virtiofs 共享，内部快照保存状态会失败。脚本会先通过 guest agent 暂时卸载，完成后再挂上。没有 guest agent 时请先关机，或在虚拟机里卸载共享
 
 ```bash
 sudo ./5-kvm_snapshot.sh create debian11 before-upgrade --desc "升级前"

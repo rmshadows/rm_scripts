@@ -18,6 +18,10 @@ if ! deploy_preseed_debconf; then
 	exit 1
 fi
 
+# 预填挡不住 locales 重新配置：config 会按 locale.gen 把选择改回去。
+# 这里直接生成并写入语言，后面升级再配置 locales 时选择还在。
+deploy_apply_locale
+
 # 若 INDEX 里有 clamav，先拦住 freshclam，避免 apt 停在病毒库下载
 deploy_clamav_defer_begin
 
