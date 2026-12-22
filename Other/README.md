@@ -52,3 +52,5 @@
 
 24. rgsearch.sh —— 基于 ripgrep 的搜索：正文 / 文件名（高亮匹配段），可选 Word/Excel 正文（-w/-x/-W）。见 `./rgsearch.sh -h`
 
+25. VHD/ —— 在 Linux 上打开 Windows VHD，包括 BitLocker。把脚本放到 VHD 同一目录后 `sudo ./vhd.sh`，会列出旁边的 `.vhd`。见该目录 README
+
