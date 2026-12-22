@@ -1,0 +1,109 @@
+#!/bin/bash
+# 右键菜单：清除Word文档md格式
+# 只处理真正的 Word 文件。原文件不动，结果写到文件名加了 _清除md 的副本。
+# 正文里用来代替文字的 * 不会删。
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+NAUTILUS_ROOT="$SCRIPT_DIR"
+while [ "$NAUTILUS_ROOT" != "/" ] && [ ! -d "$NAUTILUS_ROOT/lib/Office" ]; do
+  NAUTILUS_ROOT="$(dirname "$NAUTILUS_ROOT")"
+done
+LIB_DIR="$NAUTILUS_ROOT/lib/Office"
+
+if [[ -f "$LIB_DIR/notice.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$LIB_DIR/notice.sh"
+elif [[ -f "$SCRIPT_DIR/../../notice.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/../../notice.sh"
+fi
+
+if [[ -f "$LIB_DIR/nautilus_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$LIB_DIR/nautilus_env.sh"
+elif [[ -f "$HOME/.local/share/nautilus/lib/Office/nautilus_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.local/share/nautilus/lib/Office/nautilus_env.sh"
+fi
+
+if [[ -f "$LIB_DIR/nautilus_filter.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$LIB_DIR/nautilus_filter.sh"
+  office_filter_by_ext 1 0 doc docx wps -- "$@" || exit 1
+  set -- "${OFFICE_FILES[@]}"
+else
+  office_notice error "清除Word文档md格式" "找不到文件类型检查脚本。"
+  exit 1
+fi
+
+word_kind() {
+  local file="$1"
+  /usr/bin/python3 - "$file" <<'PY'
+import sys, zipfile
+path = sys.argv[1]
+try:
+    with open(path, "rb") as handle:
+        head = handle.read(8)
+except OSError:
+    sys.exit(1)
+if head.startswith(b"PK"):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+    except Exception:
+        sys.exit(1)
+    sys.exit(0 if "word/document.xml" in names else 1)
+if head.startswith(b"\xd0\xcf\x11\xe0"):
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+good=()
+bad=()
+for file in "$@"; do
+  if word_kind "$file"; then
+    good+=("$file")
+  else
+    bad+=("$(basename "$file")")
+  fi
+done
+
+if [[ ${#good[@]} -eq 0 ]]; then
+  office_notice error "清除Word文档md格式" "选中的文件不是 Word 文档。"
+  exit 1
+fi
+
+if [[ ${#bad[@]} -gt 0 ]]; then
+  sample=$(printf '  • %s\n' "${bad[@]}")
+  zenity --question --title="部分文件已忽略" --width=460 \
+    --ok-label="继续" --cancel-label="取消" \
+    --text="这些文件扩展名像 Word，内容不是：\n${sample}\n将处理剩下的 ${#good[@]} 个文件，是否继续？" \
+    2>/dev/null || exit 1
+fi
+
+PY_SCRIPT="$LIB_DIR/stripMdInWord.py"
+if [[ ! -f "$PY_SCRIPT" ]]; then
+  office_notice error "清除Word文档md格式" "找不到 stripMdInWord.py。"
+  exit 1
+fi
+
+if command -v office_resolve_python >/dev/null 2>&1; then
+  PY="$(office_resolve_python || true)"
+else
+  PY="$(command -v python3 || true)"
+fi
+if [[ -z "$PY" ]]; then
+  office_notice error "清除Word文档md格式" "找不到 Python。"
+  exit 1
+fi
+
+output="$("$PY" "$PY_SCRIPT" "${good[@]}" 2>&1)"
+status=$?
+
+if [[ $status -eq 0 ]]; then
+  office_notice info "清除Word文档md格式" "成功\n\n${output}"
+else
+  office_notice error "清除Word文档md格式" "失败\n\n${output}"
+fi
+exit "$status"

@@ -92,4 +92,6 @@ Github：https://github.com/rmshadows/
 
 * **searchDocx.sh**：在 Word（默认）/ Excel（`-x`）中按关键字搜索；非交互 CLI，输出接近 grep，可管道。`./searchDocx.sh --help`
 
+* **stripMdInWord.py**：复制 Word 后去掉副本里的 Markdown 记号（`#`、成对的 `**`、列表 `-` 等），并把连续空段收成一段。原文件不动，新文件名加 `_清除md`。默认处理当前目录，`./stripMdInWord.py -r` 才进子目录，也可以直接跟文件。正文里用来代替文字的 `*` 会留下。右键菜单名是 `清除Word文档md格式`。
+
 * **Word2txt.sh**：将 Word 文件批量转换为纯文本的脚本。

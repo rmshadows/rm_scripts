@@ -52,8 +52,17 @@ if ! command -v office_clip_copy_file >/dev/null 2>&1; then
   exit 1
 fi
 
-if office_clip_copy_file "$FILE"; then
+copy_rc=0
+office_clip_copy_file "$FILE" || copy_rc=$?
+if [[ "$copy_rc" -eq 0 ]]; then
   notify-send "已复制文件内容" "$NAME" 2>/dev/null || true
+elif [[ "$copy_rc" -eq 2 ]]; then
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice error "复制文件内容" "$NAME 是二进制文件，不能按文本复制内容。\n图片会按图片复制。Word、压缩包这类请直接复制文件。"
+  else
+    zenity --error --text="$NAME 是二进制文件，不能按文本复制内容。" 2>/dev/null || true
+  fi
+  exit 1
 else
   if command -v office_notice >/dev/null 2>&1; then
     office_notice error "复制文件内容" "复制失败：$NAME
