@@ -413,7 +413,7 @@ show_mount_holders() {
   echo "将结束的进程:"
   ps -o pid=,user=,cmd= -p "$(IFS=,; echo "${kill_pids[*]}")" 2>/dev/null || printf '%s\n' "${kill_pids[@]}"
 
-  comfirmn "\e[1;33m 要不要杀掉这些占用进程？WPS 这类会用 sudo kill -9 [y/N]\e[0m"
+  comfirmn "\e[1;33m 警告：下面这些占用进程全部都会用 sudo kill -9 结束。要不要杀掉？ [y/N]\e[0m"
   choice=$?
   if [ "$choice" -ne 1 ]; then
     prompt -i "没有杀进程。关掉占用的程序后再卸载。"

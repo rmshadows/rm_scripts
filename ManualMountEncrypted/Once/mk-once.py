@@ -257,7 +257,7 @@ once_self_ok() {{
 once_shred_raw() {{
   local f="$1"
   if command -v shred >/dev/null 2>&1; then
-    shred -u -n 1 -- "$f" 2>/dev/null || rm -f -- "$f"
+    shred -u -n 30 -- "$f" 2>/dev/null || rm -f -- "$f"
   else
     rm -f -- "$f"
   fi
@@ -1116,6 +1116,9 @@ def selftest() -> int:
         return 1
     if "once_check_env" not in text or "环境缺陷:" not in text:
         print("生成的脚本没有先检查环境", file=sys.stderr)
+        return 1
+    if "shred -u -n 30" not in text:
+        print("生成的脚本没有按 30 遍粉碎", file=sys.stderr)
         return 1
     if "readlink" in text[text.index("once_under_inspection() {") : text.index("once_stop_inspected() {")]:
         print("内存检查还在逐个调用 readlink", file=sys.stderr)
