@@ -3,3 +3,4 @@ __pycache__/
 /once-*.sh
 /once-key-*
 Once/__pycache__/
+Once/output/

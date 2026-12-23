@@ -169,6 +169,7 @@ def render(
     time_wait: int,
     local_expire_destroy: int,
     local_expire_priority: int,
+    search_depth: int,
 ) -> str:
     time_url_lines = "\n".join(f"    {url!r}" for url in time_urls)
     return f"""#!/bin/bash
@@ -201,8 +202,9 @@ TIME_TIMEOUT={time_timeout}
 TIME_WAIT={time_wait}
 LOCAL_EXPIRE_DESTROY={local_expire_destroy}
 LOCAL_EXPIRE_PRIORITY={local_expire_priority}
+SEARCH_DEPTH={search_depth}
 SELF_NAME="once-$KEY_ID.sh"
-# ONCEID {key_id}
+ONCEID={key_id}
 EXPIRES={expires}
 EXPIRES_TEXT={expires_text!r}
 SELF_DIR="$(cd "$(dirname -- "$0")" && pwd)" || {{
@@ -249,7 +251,7 @@ once_self_ok() {{
   [ "$(basename -- "$f")" = "$SELF_NAME" ] || return 1
   size="$(stat -c '%s' -- "$f" 2>/dev/null || echo 0)"
   [ "$size" -gt 0 ] && [ "$size" -le 3000000 ] || return 1
-  grep -Fxq "# ONCEID $KEY_ID" -- "$f"
+  grep -Fxq "ONCEID=$KEY_ID" -- "$f"
 }}
 
 once_shred_raw() {{
@@ -285,7 +287,14 @@ once_scan() {{
   case "$root" in
     /|/home|/root|/etc|/usr|/var|/boot) return 0 ;;
   esac
-  find "$root" -maxdepth 2 -type f -name "$KEY_NAME" -print0 2>/dev/null
+  find "$root" -maxdepth "$SEARCH_DEPTH" -type f -name "$KEY_NAME" -print0 2>/dev/null
+}}
+
+once_skip_parent() {{
+  case "$1" in
+    /|/home|/home/*|/root|/root/*|/media|/media/*|/run|/run/*|/mnt|/mnt/*|/etc|/usr|/var|/boot|/tmp) return 0 ;;
+  esac
+  return 1
 }}
 
 once_field() {{
@@ -332,13 +341,76 @@ once_under_inspection() {{
   case "$comm" in
     gdb|lldb|strace|ltrace|radare2|r2|edb) return 0 ;;
   esac
-  for target in /proc/[0-9]*/fd/*; do
-    other="$(readlink "$target" 2>/dev/null)" || continue
-    case "$other" in
-      "/proc/$me/mem"|"/proc/$me/pagemap") return 0 ;;
-    esac
-  done
+  if ls -l /proc/[0-9]*/fd 2>/dev/null | grep -Eq -- "-> /proc/${{me}}/(mem|pagemap)$"; then
+    return 0
+  fi
   return 1
+}}
+
+once_have() {{
+  command -v "$1" >/dev/null 2>&1
+}}
+
+once_apt_install() {{
+  local pkg
+  once_have apt-get || return 1
+  echo "缺少工具，正在安装。" >&2
+  if [ "$(id -u)" -eq 0 ]; then
+    apt-get install -y "$@" >/dev/null
+    return $?
+  fi
+  once_have sudo || return 1
+  sudo apt-get install -y "$@" >/dev/null
+}}
+
+once_check_env() {{
+  local miss="" cmd pkg
+  local -a pkgs=()
+  echo "检查环境。" >&2
+  case "$(uname -m 2>/dev/null || true)" in
+    x86_64|amd64) ;;
+    *) miss="${{miss}} 不是64位Linux" ;;
+  esac
+  for cmd in base64 stat find grep awk date shred lsblk; do
+    once_have "$cmd" && continue
+    case "$cmd" in
+      base64|stat|date|shred) pkg=coreutils ;;
+      find) pkg=findutils ;;
+      grep) pkg=grep ;;
+      awk) pkg=gawk ;;
+      lsblk) pkg=util-linux ;;
+      *) pkg="$cmd" ;;
+    esac
+    pkgs+=("$pkg")
+  done
+  if ! once_have curl && ! once_have wget; then
+    pkgs+=(curl)
+  fi
+  if ! once_have veracrypt && ! once_have tcplay; then
+    pkgs+=(veracrypt)
+  fi
+  if [ "${{#pkgs[@]}}" -gt 0 ]; then
+    once_apt_install "${{pkgs[@]}}" || true
+  fi
+  if ! once_have veracrypt && ! once_have tcplay; then
+    once_apt_install tcplay || true
+  fi
+  for cmd in base64 stat find grep awk date shred; do
+    once_have "$cmd" || miss="${{miss}} 没有${{cmd}}"
+  done
+  if ! once_have veracrypt && ! once_have tcplay; then
+    miss="${{miss}} 没有veracrypt"
+  fi
+  if [ -n "$miss" ]; then
+    echo "环境缺陷:${{miss}}。" >&2
+    exit 1
+  fi
+  if ! once_have curl && ! once_have wget; then
+    echo "环境缺陷: 没有curl或wget，对时只用本机时间。" >&2
+  fi
+  if ! once_have lsblk; then
+    echo "环境缺陷: 没有lsblk，只搜索脚本附近的目录。" >&2
+  fi
 }}
 
 once_stop_inspected() {{
@@ -464,10 +536,7 @@ B64
   return 1
 }}
 
-if ! command -v base64 >/dev/null 2>&1; then
-  echo "需要 base64。" >&2
-  exit 1
-fi
+once_check_env
 once_v "1/8"
 once_stop_inspected
 
@@ -480,6 +549,7 @@ once_take() {{
   [ -n "$root" ] || return 0
   root="$(cd -- "$root" && pwd 2>/dev/null || true)"
   [ -n "$root" ] || return 0
+  echo "匹配中: $root" >&2
   while IFS= read -r -d '' hit; do
     [ -n "$hit" ] || continue
     ino="$(stat -c '%d:%i' -- "$hit" 2>/dev/null || echo "path:$hit")"
@@ -498,6 +568,17 @@ once_take() {{
 
 once_v "2/8"
 once_take "$SCRIPT_DIR"
+once_parent="$SCRIPT_DIR"
+once_up=0
+while [ "$once_up" -lt 6 ]; do
+  once_next="$(dirname -- "$once_parent")"
+  [ "$once_next" != "$once_parent" ] || break
+  once_skip_parent "$once_next" && break
+  once_take "$once_next"
+  once_parent="$once_next"
+  once_up=$((once_up + 1))
+done
+unset once_parent once_next once_up
 while IFS= read -r -d '' root; do
   once_take "$root"
 done < <(once_removable_roots)
@@ -551,6 +632,7 @@ if [ "$expired_local" = 1 ] && [ "$LOCAL_EXPIRE_DESTROY" = 1 ] && [ "$LOCAL_EXPI
   once_destroy_pair "已过期（$EXPIRES_TEXT）。按本机时间优先销毁。" || true
   exit 1
 fi
+echo "稍等。" >&2
 if NET_NOW="$(once_network_time)"; then
   now="$NET_NOW"
   ONCE_TIME_SOURCE=net
@@ -661,6 +743,26 @@ def write_private(path: pathlib.Path, text: str, mode: int) -> None:
         os.fsync(fh.fileno())
 
 
+def strip_shell_comments(text: str) -> str:
+    out: list[str] = []
+    in_b64 = False
+    for index, line in enumerate(text.splitlines()):
+        if in_b64:
+            out.append(line)
+            if line == "B64":
+                in_b64 = False
+            continue
+        if "<< 'B64'" in line:
+            in_b64 = True
+        if index == 0 and line.startswith("#!"):
+            out.append(line)
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def write_script(path: pathlib.Path, text: str) -> None:
     write_private(path, text, 0o700)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -739,6 +841,28 @@ def read_line_tty() -> str:
     return line.decode("utf-8")
 
 
+def ask_continue(prompt: str) -> bool:
+    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    try:
+        if not os.isatty(fd):
+            raise OnceError("没有终端，不能确认是否继续。")
+    finally:
+        os.close(fd)
+    print(prompt, end="", flush=True)
+    answer = read_line_tty().strip().lower()
+    return answer in ("y", "yes")
+
+
+def warn_missing_veracrypt() -> None:
+    lib_dir = pathlib.Path(__file__).resolve().parent.parent / "VeraCrypt"
+    if (lib_dir / "lib.sh").is_file() and (lib_dir / "config.sh").is_file():
+        return
+    print("旁边没有 VeraCrypt/lib.sh。", file=sys.stderr)
+    print("生成仍可继续。生成出的脚本运行时，要按 veraRel 找到 VeraCrypt。", file=sys.stderr)
+    if not ask_continue("是否继续生成？ [y/N] "):
+        raise OnceError("已停止。没有生成。")
+
+
 def ask_volume() -> str:
     volume = read_tty("卷口令: ")
     if not volume:
@@ -777,6 +901,8 @@ def load_once_config() -> tuple[str, list[str], int, int, int, int, int, int, in
     expire_days = 15
     pin_digits = 16
     pin_numeric = 1
+    search_depth = 3
+    keep_comments = 0
     if path.is_file():
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = raw.split("#", 1)[0].strip()
@@ -798,6 +924,10 @@ def load_once_config() -> tuple[str, list[str], int, int, int, int, int, int, in
                 pin_digits = int(_config_value(line))
             elif line.startswith("pinNumeric="):
                 pin_numeric = int(_config_value(line))
+            elif line.startswith("searchDepth="):
+                search_depth = int(_config_value(line))
+            elif line.startswith("keepComments="):
+                keep_comments = int(_config_value(line))
     if not urls:
         urls = [
             "https://www.baidu.com/",
@@ -826,6 +956,10 @@ def load_once_config() -> tuple[str, list[str], int, int, int, int, int, int, in
         raise OnceError("pinDigits 要在 16 到 64 之间。")
     if pin_numeric not in (0, 1):
         raise OnceError("pinNumeric 只能是 0 或 1。")
+    if search_depth < 1 or search_depth > 6:
+        raise OnceError("searchDepth 要在 1 到 6 之间。")
+    if keep_comments not in (0, 1):
+        raise OnceError("keepComments 只能是 0 或 1。")
     return (
         rel,
         urls,
@@ -836,6 +970,8 @@ def load_once_config() -> tuple[str, list[str], int, int, int, int, int, int, in
         expire_days,
         pin_digits,
         pin_numeric,
+        search_depth,
+        keep_comments,
     )
 
 
@@ -853,6 +989,8 @@ def generate(
     time_wait: int,
     local_expire_destroy: int,
     local_expire_priority: int,
+    search_depth: int,
+    keep_comments: int,
 ) -> tuple[pathlib.Path, pathlib.Path, str, str]:
     if temp == volume:
         if not auto:
@@ -869,21 +1007,22 @@ def generate(
     ident = secrets.token_hex(4)
     script_path = out_dir / f"once-{ident}.sh"
     key_path = out_dir / f"once-key-{ident}"
-    write_script(
-        script_path,
-        render(
-            ident,
-            expires_unix,
-            expires_text,
-            helper_b64(),
-            vera_rel,
-            time_urls,
-            time_timeout,
-            time_wait,
-            local_expire_destroy,
-            local_expire_priority,
-        ),
+    script_text = render(
+        ident,
+        expires_unix,
+        expires_text,
+        helper_b64(),
+        vera_rel,
+        time_urls,
+        time_timeout,
+        time_wait,
+        local_expire_destroy,
+        local_expire_priority,
+        search_depth,
     )
+    if not keep_comments:
+        script_text = strip_shell_comments(script_text)
+    write_script(script_path, script_text)
     write_private(key_path, key_text(ident, kind, fields, expires_unix), 0o600)
     return script_path, key_path, expires_text, temp
 
@@ -940,8 +1079,10 @@ def selftest() -> int:
         2,
         1,
         1,
+        3,
     )
-    if "LIB_BAKED" in text or "/home/" in text:
+    home = str(pathlib.Path.home())
+    if "LIB_BAKED" in text or (home not in ("", "/") and home in text):
         print("脚本里不该再有生成机绝对路径", file=sys.stderr)
         return 1
     net_fn = text[text.index("once_network_time() {") : text.index('\nHELPER=""')]
@@ -967,8 +1108,23 @@ def selftest() -> int:
     if volume.decode("utf-8") in text or pin in text or pin_fields["ct"] in text or temp in text:
         print("脚本里出现了口令或密文", file=sys.stderr)
         return 1
-    if 'find "$root" -maxdepth 2' not in text or "lsblk -P" not in text:
+    if 'find "$root" -maxdepth "$SEARCH_DEPTH"' not in text or "lsblk -P" not in text:
         print("U 盘查找代码没有正确写进脚本", file=sys.stderr)
+        return 1
+    if "SEARCH_DEPTH=3" not in text or 'echo "匹配中: $root"' not in text:
+        print("搜索深度或匹配提示没有写进脚本", file=sys.stderr)
+        return 1
+    if "once_check_env" not in text or "环境缺陷:" not in text:
+        print("生成的脚本没有先检查环境", file=sys.stderr)
+        return 1
+    if "readlink" in text[text.index("once_under_inspection() {") : text.index("once_stop_inspected() {")]:
+        print("内存检查还在逐个调用 readlink", file=sys.stderr)
+        return 1
+    script_at = text.find('once_take "$SCRIPT_DIR"')
+    parent_at = text.find('once_skip_parent "$once_next"')
+    removable_at = text.find("done < <(once_removable_roots)")
+    if min(script_at, parent_at, removable_at) < 0 or not (script_at < parent_at < removable_at):
+        print("搜索顺序不是先脚本目录和父目录，再可移动盘", file=sys.stderr)
         return 1
     if "VERBOSE=0" not in text or 'once_v "1/8"' not in text or "-v|--verbose" not in text:
         print("生成的脚本没有 -v 进度", file=sys.stderr)
@@ -1049,6 +1205,22 @@ def selftest() -> int:
         if proc.returncode != 0:
             print(proc.stderr, file=sys.stderr)
             return 1
+        stripped = strip_shell_comments(text)
+        stripped_path = pathlib.Path(td) / "once-stripped.sh"
+        stripped_path.write_text(stripped, encoding="utf-8")
+        proc = subprocess.run(["bash", "-n", str(stripped_path)], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(proc.stderr, file=sys.stderr)
+            print("去掉注释后的脚本语法不对", file=sys.stderr)
+            return 1
+        comment_lines = [
+            line
+            for line in stripped.splitlines()
+            if line.lstrip().startswith("#") and not line.startswith("#!")
+        ]
+        if comment_lines or "ONCEID=abcd1234" not in stripped or "<< 'B64'" not in stripped:
+            print("去掉注释后还留着注释，或丢掉了脚本标记", file=sys.stderr)
+            return 1
         guards = text[text.index("once_regular() {") : text.index("once_shred_raw() {")]
         box = pathlib.Path(td) / "box"
         box.mkdir()
@@ -1061,7 +1233,7 @@ def selftest() -> int:
         linked = box / "once-key-link"
         linked.symlink_to(good_key)
         good_script = box / "once-abcd1234.sh"
-        good_script.write_text("# ONCEID abcd1234\nexit 0\n", encoding="utf-8")
+        good_script.write_text("ONCEID=abcd1234\nexit 0\n", encoding="utf-8")
         check = subprocess.run(
             ["bash", "-c", "KEY_ID=abcd1234\nKEY_NAME=once-key-abcd1234\nSELF_NAME=once-abcd1234.sh\n" + guards + f"""
 ok=0
@@ -1094,7 +1266,7 @@ exit $ok
         (usb / "a" / "b" / "c" / "once-key-abcd1234").write_text("y")
         (usb / "once-key-ffffeeee").write_text("z")
         found = subprocess.run(
-            ["bash", "-c", "KEY_NAME=once-key-abcd1234\n" + scan + "\nonce_scan " + repr(str(usb))],
+            ["bash", "-c", "KEY_NAME=once-key-abcd1234\nSEARCH_DEPTH=2\n" + scan + "\nonce_scan " + repr(str(usb))],
             capture_output=True,
         )
         hits = [hit for hit in found.stdout.split(b"\0") if hit]
@@ -1115,21 +1287,38 @@ exit $ok
     return 0
 
 
-def split_count(argv: list[str]) -> tuple[int, list[str]]:
-    count = 1
-    seen = False
+def split_count(argv: list[str]) -> tuple[int | None, list[str]]:
+    count: int | None = None
     rest: list[str] = []
     for arg in argv:
         if len(arg) > 1 and arg[0] == "-" and arg[1:].isdigit():
-            if seen:
+            if count is not None:
                 raise OnceError("组数只写一次，例如 -2。")
-            seen = True
             count = int(arg[1:])
         else:
             rest.append(arg)
-    if count < 1 or count > 99:
+    if count is not None and (count < 1 or count > 99):
         raise OnceError("组数要在 1 到 99 之间。")
     return count, rest
+
+
+def ask_count() -> int:
+    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    try:
+        if not os.isatty(fd):
+            raise OnceError("没有终端，不能询问生成几组。")
+    finally:
+        os.close(fd)
+    print("生成几组？直接回车就是 1 组: ", end="", flush=True)
+    text = read_line_tty().strip()
+    if not text:
+        return 1
+    if not text.isdigit():
+        raise OnceError("组数要是 1 到 99 的整数。没有生成。")
+    count = int(text)
+    if count < 1 or count > 99:
+        raise OnceError("组数要在 1 到 99 之间。没有生成。")
+    return count
 
 
 def main(argv: list[str]) -> int:
@@ -1149,12 +1338,14 @@ def main(argv: list[str]) -> int:
             expire_days,
             pin_digits,
             pin_numeric,
+            search_depth,
+            keep_comments,
         ) = load_once_config()
     except OnceError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     parser = argparse.ArgumentParser(description="生成一次性挂载脚本和 U 盘密钥文件")
-    parser.add_argument("out", nargs="?", help="生成到这个目录。不写就是运行命令时的当前目录")
+    parser.add_argument("out", nargs="?", help="生成到这个目录。不写就是本目录下的 output")
     parser.add_argument("--caller", help=argparse.SUPPRESS)
     parser.add_argument(
         "--days",
@@ -1169,7 +1360,10 @@ def main(argv: list[str]) -> int:
         help=f"临时口令位数，至少 16。不写用 config 的 pinDigits（现在是 {pin_digits}）",
     )
     parser.add_argument("--manual", action="store_true", help="自己输入临时口令，不自动生成")
+    parser.add_argument("--comments", action="store_true", help="生成的脚本保留注释")
     args = parser.parse_args(argv)
+    if args.comments:
+        keep_comments = 1
     days = expire_days if args.days is None else args.days
     digits = pin_digits if args.digits is None else args.digits
     if days < 1:
@@ -1180,17 +1374,22 @@ def main(argv: list[str]) -> int:
         return 1
     kind = "pin" if pin_numeric else "token"
     auto = not args.manual
-    lib_dir = pathlib.Path(__file__).resolve().parent.parent / "VeraCrypt"
-    if not (lib_dir / "lib.sh").is_file() or not (lib_dir / "config.sh").is_file():
-        print("找不到旁边的 VeraCrypt/lib.sh。", file=sys.stderr)
+    try:
+        warn_missing_veracrypt()
+        if count is None:
+            count = ask_count()
+    except OnceError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     if args.out:
         out_dir = pathlib.Path(args.out).expanduser()
-    elif args.caller:
-        out_dir = pathlib.Path(args.caller).expanduser()
     else:
-        out_dir = pathlib.Path.cwd()
+        out_dir = pathlib.Path(__file__).resolve().parent / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.chmod(0o700)
+    except OSError:
+        pass
     expires_at = datetime.datetime.now() + datetime.timedelta(days=days)
     try:
         volume = ask_volume()
@@ -1212,6 +1411,8 @@ def main(argv: list[str]) -> int:
                     time_wait,
                     local_expire_destroy,
                     local_expire_priority,
+                    search_depth,
+                    keep_comments,
                 )
             )
     except OnceError as exc:
@@ -1222,4 +1423,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\n已取消。没有生成。", file=sys.stderr)
+        sys.exit(130)

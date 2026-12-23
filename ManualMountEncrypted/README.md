@@ -59,7 +59,7 @@ cd BitLocker   # 或 VeraCrypt
 
 ### 一次性挂载脚本
 
-用法、配置和安全边界写在 [Once/README.md](Once/README.md)。在自己电脑上运行 `Once/mk-once.sh`。卷口令仍可直接开盘，脚本里没有卷口令。
+`Once/` 留在自己电脑上生成，可以单独存放。旁边没有 `VeraCrypt` 时只警告，询问是否继续。运行 `Once/mk-once.sh` 后，文件写到 `Once/output`。可以一次生成多组。脚本留给第三方运行，密钥文件剪到 U 盘，临时口令单独告诉对方。生成出来的脚本按 `veraRel` 去找 `VeraCrypt`。完整步骤写在 [Once/README.md](Once/README.md)。卷口令仍可直接开盘，脚本里没有卷口令。
 
 ### 安装 shc
 
