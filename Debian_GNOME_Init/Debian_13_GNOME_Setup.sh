@@ -45,6 +45,43 @@ source "0/0_start.sh"
 # 预执行
 source "0/init.sh"
 
+# 续跑会跳过已完成的检查点三。Office 依赖若上次没装好，这里再检查并补装。
+repair_office_deps() {
+	local office_init="" check_rc=0 install_rc=0
+	[ "${SET_NAUTILUS_MENU:-0}" -eq 1 ] || return 0
+	[ "${SET_NAUTILUS_OFFICE:-0}" -eq 1 ] || return 0
+	[ "${SET_DEPLOY_RESUME:-1}" -eq 1 ] || return 0
+	deploy_is_job_done "3/setup.sh" || return 0
+
+	office_init="${DEPLOY_SCRIPT_ROOT}/../Office/0-Off-init.sh"
+	if [ ! -f "$office_init" ]; then
+		office_init="/home/$CURRENT_USER/.local/share/nautilus/lib/Office/0-Off-init.sh"
+	fi
+	[ -f "$office_init" ] || return 0
+
+	prompt -x "检查 Office 依赖是否装好"
+	if [ "$(id -un)" = "$CURRENT_USER" ]; then
+		bash "$office_init" --check || check_rc=$?
+	else
+		sudo -H -u "$CURRENT_USER" bash "$office_init" --check || check_rc=$?
+	fi
+	if [ "$check_rc" -eq 0 ]; then
+		prompt -s "Office 依赖已就绪"
+		return 0
+	fi
+
+	prompt -w "Office 依赖没装好，现在补装"
+	if [ "$(id -un)" = "$CURRENT_USER" ]; then
+		SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes || install_rc=$?
+	else
+		sudo -H -u "$CURRENT_USER" env SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes || install_rc=$?
+	fi
+	if [ "$install_rc" -ne 0 ]; then
+		prompt -w "Office 依赖仍未装好，部署继续。下次运行会再检查。"
+	fi
+}
+repair_office_deps
+
 #### 正文开始
 
 

@@ -20,24 +20,22 @@ failed=0
 acted=0
 if is_mountpoint "$readMount"; then
     acted=1
-    if sudo umount "$readMount"; then
+    if umount_with_holders "$readMount"; then
         remove_empty_media_dir "$readMount"
     else
         failed=1
-        show_mount_holders "$readMount"
     fi
 fi
 sleep 1
 if is_mountpoint "$dislockMount"; then
     acted=1
-    if ! sudo umount "$dislockMount"; then
+    if ! umount_with_holders "$dislockMount"; then
         failed=1
-        show_mount_holders "$dislockMount"
     fi
 fi
 
 if [ "$failed" -ne 0 ]; then
-    print_result_banner fail "卸载失败" "占用进程见上方，关掉后再卸"
+    print_result_banner fail "卸载失败" "占用进程还在。可以关掉它们，或再卸一次并选择杀掉。"
     exit 1
 fi
 if [ "$acted" -eq 0 ]; then

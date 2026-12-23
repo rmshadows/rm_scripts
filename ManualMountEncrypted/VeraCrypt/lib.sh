@@ -544,17 +544,25 @@ umount_owner_view() {
         prompt -k "卸载目录" "$access"
         prompt -x "umount $access"
         if ! sudo umount "$access"; then
-            show_mount_holders "$access"
-            return 1
+            if show_mount_holders "$access"; then
+                prompt -x "umount $access"
+            fi
+            if ! sudo umount "$access"; then
+                return 1
+            fi
         fi
         readMount="$access"
     fi
     if [ -n "$raw" ] && check_mount_point "$raw"; then
         prompt -x "umount $raw"
         if ! sudo umount "$raw"; then
-            show_mount_holders "$raw"
-            prompt -e "底层目录还在: $raw"
-            return 1
+            if show_mount_holders "$raw"; then
+                prompt -x "umount $raw"
+            fi
+            if ! sudo umount "$raw"; then
+                prompt -e "底层目录还在: $raw"
+                return 1
+            fi
         fi
         sudo rmdir "$raw" 2>/dev/null || true
     fi
@@ -575,8 +583,13 @@ release_bindfs_raw() {
     if [ -n "$raw" ] && check_mount_point "$raw"; then
         prompt -x "umount $raw"
         if ! sudo umount "$raw"; then
-            prompt -e "底层目录还在: $raw"
-            return 1
+            if show_mount_holders "$raw"; then
+                prompt -x "umount $raw"
+            fi
+            if ! sudo umount "$raw"; then
+                prompt -e "底层目录还在: $raw"
+                return 1
+            fi
         fi
     fi
     if [ -n "$raw" ]; then
@@ -1470,8 +1483,9 @@ umount_veracrypt() {
         prompt -x "umount $readMount"
         if sudo umount "$readMount"; then
             rc=0
+        elif show_mount_holders "$readMount" && sudo umount "$readMount"; then
+            rc=0
         else
-            show_mount_holders "$readMount"
             prompt -w "仍尝试卸掉解密映射（不再询问紧急清理）。"
             if [ "${VC_BACKEND:-}" = "tcplay" ]; then
                 if detach_veracrypt_volume "$readMount"; then
@@ -1518,7 +1532,7 @@ umount_veracrypt() {
         print_result_banner ok "卸载成功" "${readMount:-已取消解密}"
         return 0
     fi
-    print_result_banner fail "卸载失败" "占用 $readMount 的进程已经列在上面，关掉后再卸。"
+    print_result_banner fail "卸载失败" "占用 $readMount 的进程还在。可以关掉它们，或再卸一次并选择杀掉。"
     return 1
 }
 

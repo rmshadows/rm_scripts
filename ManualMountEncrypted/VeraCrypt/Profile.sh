@@ -288,9 +288,62 @@ remove_empty_media_dir() {
   fi
 }
 
-# 卸载失败时列出占用该挂载点的进程。
+# 当前脚本自己和它的上级终端不能杀，否则卸载脚本会一起没掉。
+pid_is_self_or_ancestor() {
+  local want="$1" cur="$$" parent
+  while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do
+    [ "$want" = "$cur" ] && return 0
+    parent="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ')"
+    [ -n "$parent" ] || break
+    [ "$parent" = "$cur" ] && break
+    cur="$parent"
+  done
+  return 1
+}
+
+# 桌面会话进程不进结束名单。占着挂载点也不杀，避免把当前登录一起带走。
+pid_is_session_process() {
+  local comm
+  comm="$(ps -o comm= -p "$1" 2>/dev/null | tr -d ' ')"
+  case "$comm" in
+    Xorg|Xwayland|gnome-shell|gnome-session|gnome-session-b|gnome-session-binary|gdm|gdm3|gdm-x-session|systemd|dbus-daemon)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# 只收集这个挂载点目录下面打开的文件。不用 fuser -m / lsof +f，那两个看的是整个文件系统。
+mount_holder_pids() {
+  local mp="$1" real pid_dir pid link target
+  real="$(readlink -f "$mp" 2>/dev/null || printf '%s\n' "$mp")"
+  mountpoint -q "$real" 2>/dev/null || return 0
+  {
+    if command -v lsof >/dev/null 2>&1; then
+      sudo lsof -t -nP +D "$real" 2>/dev/null || true
+    fi
+    for pid_dir in /proc/[0-9]*; do
+      pid="${pid_dir#/proc/}"
+      for link in "$pid_dir/cwd" "$pid_dir/root" "$pid_dir"/fd/*; do
+        [ -L "$link" ] || continue
+        target="$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null || true)"
+        target="${target% (deleted)}"
+        case "$target" in
+          "$real"|"$real"/*)
+            printf '%s\n' "$pid"
+            break
+            ;;
+        esac
+      done
+    done
+  } | tr -cs '0-9\n' '\n' | awk 'NF && $1 > 1 { print $1 }' | sort -nu
+}
+
+# 卸载失败时列出占用进程。用户同意就 sudo kill -9，返回 0 表示可以再卸一次。
+# 直接回车等于不杀。
 show_mount_holders() {
-  local mp="$1" cwd out
+  local mp="$1" cwd out pid choice
+  local -a pids=() kill_pids=() skip_pids=() session_pids=()
   prompt -w "卸载失败，正在查看谁占用了: $mp"
   cwd="$(pwd -P 2>/dev/null || pwd)"
   case "$cwd" in
@@ -305,23 +358,66 @@ show_mount_holders() {
     sudo apt install -y lsof psmisc || true
   fi
 
+  if ! mountpoint -q "$mp" 2>/dev/null; then
+    prompt -e "$mp 现在不是挂载点，不结束任何进程。"
+    return 1
+  fi
+
   if command -v lsof >/dev/null 2>&1; then
-    out="$(sudo lsof -nP +f -- "$mp" 2>/dev/null || true)"
+    out="$(sudo lsof -nP +D "$mp" 2>/dev/null || true)"
     if [ -n "$out" ]; then
       echo "$out"
-      prompt -i "关掉上面的程序，或离开该目录后再卸载。"
-      return 0
     fi
   fi
 
-  if command -v fuser >/dev/null 2>&1; then
-    prompt -i "lsof 没有结果，再用 fuser："
-    if sudo fuser -vm "$mp"; then
-      prompt -i "关掉上面的程序，或离开该目录后再卸载。"
-      return 0
-    fi
+  mapfile -t pids < <(mount_holder_pids "$mp")
+  if [ "${#pids[@]}" -eq 0 ]; then
+    prompt -w "没有查到打开该目录的进程。若刚关了窗口，等一两秒再卸一次。"
+    return 1
   fi
 
-  prompt -w "没有查到打开该目录的进程。若刚关了窗口，等一两秒再卸一次。"
-  return 1
+  for pid in "${pids[@]}"; do
+    if pid_is_session_process "$pid"; then
+      session_pids+=("$pid")
+      skip_pids+=("$pid")
+    elif pid_is_self_or_ancestor "$pid"; then
+      skip_pids+=("$pid")
+    else
+      kill_pids+=("$pid")
+    fi
+  done
+
+  if [ "${#session_pids[@]}" -gt 0 ]; then
+    prompt -w "桌面会话进程占着这个目录，不会结束它们:"
+    ps -o pid=,user=,cmd= -p "$(IFS=,; echo "${session_pids[*]}")" 2>/dev/null || printf '%s\n' "${session_pids[@]}"
+    prompt -i "解决办法: 关掉正在显示 $mp 的文件管理器窗口。"
+    prompt -i "如果终端停在这个目录里，先 cd 到别处。"
+    prompt -i "窗口关掉后再卸载一次。"
+  fi
+  if [ "${#skip_pids[@]}" -gt 0 ] && [ "${#session_pids[@]}" -eq 0 ]; then
+    prompt -w "这些进程是当前终端自己，不杀: ${skip_pids[*]}"
+    prompt -i "先 cd 到别的目录，再卸载。"
+  fi
+  if [ "${#kill_pids[@]}" -eq 0 ]; then
+    return 1
+  fi
+  if [ "${#session_pids[@]}" -gt 0 ]; then
+    prompt -w "就算结束下面这些程序，桌面窗口还开着的话，卸载仍会失败。"
+  fi
+
+  echo "将结束的进程:"
+  ps -o pid=,user=,cmd= -p "$(IFS=,; echo "${kill_pids[*]}")" 2>/dev/null || printf '%s\n' "${kill_pids[@]}"
+
+  comfirmn "\e[1;33m 要不要杀掉这些占用进程？WPS 这类会用 sudo kill -9 [y/N]\e[0m"
+  choice=$?
+  if [ "$choice" -ne 1 ]; then
+    prompt -i "没有杀进程。关掉占用的程序后再卸载。"
+    return 1
+  fi
+
+  prompt -x "sudo kill -9 ${kill_pids[*]}"
+  sudo kill -9 "${kill_pids[@]}" || true
+  sleep 1
+  prompt -s "已发送 kill -9"
+  return 0
 }

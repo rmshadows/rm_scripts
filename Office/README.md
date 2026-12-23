@@ -18,8 +18,11 @@ Github：https://github.com/rmshadows/
 
   不带参数是交互安装，直接回车就用脚本自己的 `~/.PythonVenv`。带了参数就不再提问。Debian 10 和 Debian 13 都走这条，不往系统 Python 里装包。bashrc 和 zshrc 写同一段。
 
+  部署时会一起装 Python 依赖：先按 `requirements.txt` 装进选定的虚拟环境；`WITH_IMAGEGPS=1` 时再装 `ImageGPS/requirements.txt`。pip 默认走清华镜像 `https://pypi.tuna.tsinghua.edu.cn/simple`。临时换源：`PYPI_INDEX_URL=地址 ./0-Off-init.sh`。装完会再检查能不能 import，缺了就停止，不把这次安装标成完成。
+
   * `./0-Off-init.sh`：交互。1 自己的环境，2 当前终端，3 手写目录。
   * `./0-Off-init.sh --yes`：静默，用 `~/.PythonVenv`。已有就沿用，没有就新建。
+  * `./0-Off-init.sh --check`：只检查依赖。没装好返回非 0，不改文件。GNOME 部署续跑用它决定要不要补装。
   * `./0-Off-init.sh --venv-auto`：静默改用当前终端（venv 的 `VIRTUAL_ENV`，conda 的 `CONDA_PREFIX`）。
   * `./0-Off-init.sh --venv-fixed ~/myenv`：静默改用这个目录。
 
@@ -36,7 +39,8 @@ Github：https://github.com/rmshadows/
 | 右键怎么找到 Python | `~/.local/share/nautilus/lib/Office/nautilus_env.sh` |
 | 右键菜单 / 脚本库 | `~/.local/share/nautilus/scripts` 、 `~/.local/share/nautilus/lib/Office` |
 | 右键相关 apt、ImageGPS、pip 镜像 | 脚本顶部，或 `--without-nautilus`、`--with-imagegps`、`PYPI_INDEX_URL` |
-| apt / pip 包名单 | 脚本里的 `APT_CORE`、`APT_SOFT`、`APT_NAUTILUS`、`PIP_CORE_MAP` |
+| apt 包名单 | 脚本里的 `APT_CORE`、`APT_SOFT`、`APT_NAUTILUS` |
+| pip 包名单 | `requirements.txt`；ImageGPS 用 `ImageGPS/requirements.txt` |
 
 ### 三个路径分别是什么
 

@@ -57,11 +57,11 @@ umountBitlocker() {
     usuccess=0
     if [ $choice == 1 ]; then
         if check_mount_point "$readMount"; then
-            sudo umount "$readMount" || { usuccess=1; show_mount_holders "$readMount"; }
+            umount_with_holders "$readMount" || usuccess=1
         fi
         sleep 1
         if check_mount_point "$dislockMount"; then
-            sudo umount "$dislockMount" || { usuccess=1; show_mount_holders "$dislockMount"; }
+            umount_with_holders "$dislockMount" || usuccess=1
         fi
     elif [ $choice == 2 ]; then
         echo "已取消。"
@@ -79,7 +79,7 @@ umountBitlocker() {
         echo "状态: 已卸载"
         print_result_banner ok "卸载成功" "$readMount"
     else
-        print_result_banner fail "卸载失败" "占用进程见上方，关掉后再卸"
+        print_result_banner fail "卸载失败" "占用进程还在。可以关掉它们，或再卸一次并选择杀掉。"
     fi
 }
 

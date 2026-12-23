@@ -9,6 +9,7 @@
 #   ./0-Off-init.sh                  # 交互：确认用脚本自己的 ~/.PythonVenv
 #   ./0-Off-init.sh --yes            # 静默：直接用 ~/.PythonVenv
 #   ./0-Off-init.sh --status         # 只看会用哪个环境，不改任何文件
+#   ./0-Off-init.sh --check          # 依赖没装好就返回非 0，不改文件
 #   ./0-Off-init.sh --venv-auto      # 静默：改用当前终端的环境
 #   ./0-Off-init.sh --venv-fixed ~/myenv
 #   ./0-Off-init.sh --without-nautilus
@@ -41,6 +42,7 @@ DO_APT=1              # 1 = 装 apt 系统包。只要 Python：--py-only
 DO_PY=1               # 1 = 建/选虚拟环境并 pip。只要系统包：--apt-only
 APT_PY_EXTRA=0        # 1 = 再用 apt 装一份 python3-*（一般不需要）。打开：--apt-py
 STATUS_ONLY=0         # 1 = 只检查，不安装、不改文件。命令行 --status
+CHECK_ONLY=0          # 1 = 依赖不齐就失败。命令行 --check。给部署续跑补装用
 # pip 镜像。临时换源设环境变量即可，不用改这一行：PYPI_INDEX_URL=地址 ./0-Off-init.sh
 PYPI_INDEX="${PYPI_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 
@@ -70,6 +72,7 @@ Office 安装：apt 系统工具 + 一个 Python 环境 + 复制右键脚本
   ./0-Off-init.sh                     # 交互安装，默认用脚本自己的 ~/.PythonVenv
   ./0-Off-init.sh --yes               # 静默，同样用 ~/.PythonVenv
   ./0-Off-init.sh --status            # 只检查，不安装、不改文件
+  ./0-Off-init.sh --check             # 依赖没装好返回非 0，不改文件
   ./0-Off-init.sh --venv-auto         # 静默改用当前终端的环境
   ./0-Off-init.sh --venv-fixed ~/myenv
   ./0-Off-init.sh --without-nautilus  # 不装 zenity、xsel 等
@@ -660,25 +663,55 @@ py_bin() {
   fi
 }
 
-pip_install_pkgs() {
-  local -a pkgs=("$@")
+# pip 只进选定的虚拟环境，并且用目标用户执行，避免 root 把包装进系统 Python。
+pip_py() {
   local py
-  [[ ${#pkgs[@]} -eq 0 ]] && return 0
   py="$(py_bin)"
   [[ -n "$CHOSE_VENV" ]] || die "还没有选定虚拟环境，拒绝装到系统 Python 上。"
   case "$py" in
     "$CHOSE_VENV"/bin/python|"$CHOSE_VENV"/bin/python3) ;;
     *) die "没有虚拟环境里的 python（$py），拒绝装到系统 Python 上。" ;;
   esac
-  log "pip 装进: $py"
-  if ! "$py" -m pip --version >/dev/null 2>&1; then
-    warn "这个环境里没有 pip: $py"
-    "$py" -m ensurepip --upgrade >/dev/null 2>&1 || true
+  printf '%s\n' "$py"
+}
+
+ensure_venv_pip() {
+  local py="$1"
+  if run_as_target "$py" -m pip --version >/dev/null 2>&1; then
+    return 0
   fi
-  "$py" -m pip install -i "$PYPI_INDEX" "${pkgs[@]}" || {
-    warn "pip 失败: ${pkgs[*]}"
-    return 1
-  }
+  warn "这个环境里没有 pip，先补上: $py"
+  run_as_target "$py" -m ensurepip --upgrade >/dev/null 2>&1 || true
+  if run_as_target "$py" -m pip --version >/dev/null 2>&1; then
+    return 0
+  fi
+  apt_can apt-get install -y python3-venv python3-pip >/dev/null 2>&1 || true
+  run_as_target "$py" -m ensurepip --upgrade >/dev/null 2>&1 || true
+  run_as_target "$py" -m pip --version >/dev/null 2>&1 \
+    || die "虚拟环境里没有 pip，Python 依赖装不上: $py"
+}
+
+pip_install_args() {
+  local py
+  [[ $# -gt 0 ]] || return 0
+  py="$(pip_py)"
+  ensure_venv_pip "$py"
+  log "pip 装进: $py"
+  log "pip 镜像: $PYPI_INDEX"
+  run_as_target "$py" -m pip install --disable-pip-version-check -i "$PYPI_INDEX" "$@" \
+    || die "pip 安装失败。镜像: $PYPI_INDEX"
+}
+
+pip_install_pkgs() {
+  pip_install_args "$@"
+}
+
+# 依赖名单以 requirements 文件为准。已经能 import 的也再交给 pip，缺的会补上。
+pip_install_requirements() {
+  local req="$1"
+  [[ -f "$req" ]] || die "找不到 Python 依赖名单: $req"
+  log "pip 安装依赖: $req"
+  pip_install_args -r "$req"
 }
 
 py_import_ok() {
@@ -688,25 +721,54 @@ py_import_ok() {
   "$py" -c "import $1" >/dev/null 2>&1
 }
 
-pip_fill() {
-  local pair mod pkg
-  local -a need=()
-  [[ $# -eq 0 ]] && return 0
+# 装完必须能 import。缺一个就停，避免部署显示完成、右键再报缺模块。
+require_imports() {
+  local pair mod
+  local -a missing=()
   for pair in "$@"; do
     mod="${pair%%:*}"
-    pkg="${pair##*:}"
     if py_import_ok "$mod"; then
       log "py 已有: $mod"
     else
-      need+=("$pkg")
+      missing+=("$mod")
     fi
   done
-  if [[ ${#need[@]} -eq 0 ]]; then
-    log "本组 Python 模块已满足"
-    return 0
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    die "这些 Python 模块还不能用: ${missing[*]}"
   fi
-  log "pip 安装（不锁版本）: ${need[*]}"
-  pip_install_pkgs "${need[@]}" || warn "有的包装失败了，看上面的 pip 输出"
+}
+
+# 只判断，不安装。缺虚拟环境、模块或关键命令时返回 1。
+office_deps_ready() {
+  local pair mod cmd
+  local -a missing=()
+  plan_venv
+  if ! venv_ok "$PLANNED_VENV"; then
+    echo "虚拟环境还不能用: ${PLANNED_VENV:-（空）}"
+    return 1
+  fi
+  for pair in "${PIP_CORE_MAP[@]}"; do
+    mod="${pair%%:*}"
+    py_import_ok "$mod" || missing+=("$mod")
+  done
+  if [[ "$WITH_IMAGEGPS" -eq 1 ]]; then
+    for pair in "${PIP_IMAGEGPS_MAP[@]}"; do
+      mod="${pair%%:*}"
+      py_import_ok "$mod" || missing+=("$mod")
+    done
+  fi
+  for cmd in soffice pdftoppm gs pandoc; do
+    cmd_ok "$cmd" || missing+=("$cmd")
+  done
+  if [[ ! -f "$TARGET_HOME/.local/share/nautilus/lib/Office/nautilus_env.sh" ]]; then
+    missing+=("nautilus_env.sh")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "还缺: ${missing[*]}"
+    return 1
+  fi
+  echo "Office 依赖已就绪: $PLANNED_VENV"
+  return 0
 }
 
 # 和文件管理器一样：不读 bashrc，也不继承当前终端的 PATH。
@@ -762,7 +824,7 @@ show_status() {
   done
   echo "=== 选定环境里的模块 ==="
   local m
-  for m in openpyxl PIL pypdf docx natsort inputimeout pdf2image; do
+  for m in openpyxl PIL pypdf PyPDF2 docx natsort inputimeout pdf2image pandas geopandas shapely qrcode; do
     if py_import_ok "$m"; then
       printf '  OK  %s\n' "$m"
     else
@@ -849,7 +911,9 @@ print_later_edits() {
   echo "6. 安装开关和包名单都在本脚本里"
   echo "   WITH_NAUTILUS=$WITH_NAUTILUS  WITH_IMAGEGPS=$WITH_IMAGEGPS"
   echo "   PYPI_INDEX=$PYPI_INDEX"
-  echo "   APT_CORE  APT_SOFT  APT_NAUTILUS  PIP_CORE_MAP"
+  echo "   APT_CORE  APT_SOFT  APT_NAUTILUS"
+  echo "   Python 名单: $SCRIPT_DIR/requirements.txt"
+  echo "   ImageGPS 名单: $SCRIPT_DIR/ImageGPS/requirements.txt"
   echo
 }
 
@@ -911,6 +975,7 @@ PIP_CORE_MAP=(
   "inputimeout:inputimeout"
   "pdf2image:pdf2image"
   "pypdf:pypdf"
+  "PyPDF2:PyPDF2"
   "PIL:Pillow"
   "openpyxl:openpyxl"
   "docx:python-docx"
@@ -921,6 +986,8 @@ PIP_IMAGEGPS_MAP=(
   "pandas:pandas"
   "geopandas:geopandas"
   "shapely:shapely"
+  "qrcode:qrcode"
+  "PIL:Pillow"
 )
 
 host_pretty() {
@@ -1026,6 +1093,7 @@ main() {
       --py-only) DO_APT=0; shift ;;
       --apt-py) APT_PY_EXTRA=1; shift ;;
       --status) STATUS_ONLY=1; shift ;;
+      --check) CHECK_ONLY=1; shift ;;
       --venv-auto) VENV_MODE=auto; shift ;;
       --venv-fixed)
         VENV_MODE=fixed
@@ -1046,6 +1114,13 @@ main() {
   esac
 
   init_paths
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    if office_deps_ready; then
+      exit 0
+    fi
+    exit 1
+  fi
 
   if [[ "$STATUS_ONLY" -eq 1 ]]; then
     report_venv_plan
@@ -1101,8 +1176,13 @@ main() {
 
   if [[ "$DO_PY" -eq 1 ]]; then
     choose_venv
-    pip_fill "${PIP_CORE_MAP[@]}"
-    [[ "$WITH_IMAGEGPS" -eq 1 ]] && pip_fill "${PIP_IMAGEGPS_MAP[@]}"
+    log "同步安装 Python 依赖，镜像 $PYPI_INDEX"
+    pip_install_requirements "$SCRIPT_DIR/requirements.txt"
+    require_imports "${PIP_CORE_MAP[@]}"
+    if [[ "$WITH_IMAGEGPS" -eq 1 ]]; then
+      pip_install_requirements "$SCRIPT_DIR/ImageGPS/requirements.txt"
+      require_imports "${PIP_IMAGEGPS_MAP[@]}"
+    fi
   fi
 
   install_nautilus_files

@@ -113,10 +113,14 @@ if [ "$SET_NAUTILUS_MENU" -eq 1 ]; then
     prompt -x "安装 Nautilus 脚本依赖（不写入 scripts/）"
     if [ -n "$office_init" ] && [ -f "$office_init" ]; then
         prompt -x "委托 $office_init"
+        office_init_rc=0
         if [ "$(id -un)" = "$CURRENT_USER" ]; then
-            SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes
+            SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes || office_init_rc=$?
         else
-            sudo -H -u "$CURRENT_USER" env SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes
+            sudo -H -u "$CURRENT_USER" env SYSTWEAK_CLAMAV_DEFER="${SYSTWEAK_CLAMAV_DEFER:-0}" bash "$office_init" --yes || office_init_rc=$?
+        fi
+        if [ "$office_init_rc" -ne 0 ]; then
+            prompt -w "Office 依赖这次没装好，先跳过。下次运行部署会再检查，没装好就补装。"
         fi
     else
         prompt -x "未启用 Office，安装基础包"

@@ -154,13 +154,13 @@ run_umount_direct() {
   local usuccess=0
   detect_existing_bitlocker_mount || true
   if check_mount_point "$readMount"; then
-    sudo umount "$readMount" || { usuccess=1; show_mount_holders "$readMount"; }
+    umount_with_holders "$readMount" || usuccess=1
   else
     prompt -w "可读挂载点未挂载: $readMount"
   fi
   sleep 1
   if check_mount_point "$dislockMount"; then
-    sudo umount "$dislockMount" || { usuccess=1; show_mount_holders "$dislockMount"; }
+    umount_with_holders "$dislockMount" || usuccess=1
   else
     prompt -w "dislocker 挂载点未挂载: $dislockMount"
   fi

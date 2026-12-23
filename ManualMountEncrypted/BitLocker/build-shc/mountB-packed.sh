@@ -1,9 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # =============================================================================
 # 本文件由 pack_shc.sh 自动生成，请勿手改长期维护。
 # 内含：Profile + config（打包时快照）+ mountB 函数 + 统一入口
+# 注：须用 #!/bin/bash（勿用 env）；shc 不认 #!/usr/bin/env bash。
+# 勿加 set -e：comfirmy 用返回值 1/2 表示是/否，与 mountB.sh 一致。
 # =============================================================================
-set -euo pipefail
 
 resolve_runtime_dirs() {
   local exe
@@ -68,6 +69,27 @@ prompt () {
   esac
 }
 
+# 整段操作的最后一块结论。ok=绿色，fail=红色。
+print_result_banner() {
+    local kind="$1" title="$2" detail="${3:-}"
+    local color bar
+    local G=$'\033[1;32m' R=$'\033[1;31m' N=$'\033[0m'
+    if [ "$kind" = "ok" ]; then
+        color="$G"
+    else
+        color="$R"
+    fi
+    bar="========================================"
+    echo
+    echo -e "${color}${bar}${N}"
+    echo -e "${color} ${title}${N}"
+    if [ -n "$detail" ]; then
+        echo -e "${color} ${detail}${N}"
+    fi
+    echo -e "${color}${bar}${N}"
+    echo
+}
+
 testPrintln(){
     prompt -s "成功信息（绿色）"
     prompt -x "执行日志（绿色）"
@@ -106,13 +128,22 @@ else
   exit 5
 fi
 !询问函数
+# 交互读输入：优先 /dev/tty，避免 shc 二进制下 stdin 异常
+_read_user() {
+  if [ -r /dev/tty ]; then
+    read -r "$@" </dev/tty
+  else
+    read -r "$@"
+  fi
+}
+
 comfirmy () {
   flag=true
   ask=$1
   while $flag
   do
     echo -e "$ask"
-    read -r input
+    _read_user input
     if [ -z "${input}" ];then
       # 默认选择Y
       input='y'
@@ -138,7 +169,7 @@ comfirmn () {
   while $flag
   do
     echo -e "$ask"
-    read -r input
+    _read_user input
     if [ -z "${input}" ];then
       # 默认选择N
       input='n'
@@ -176,10 +207,18 @@ sanitize_mount_name() {
   printf '%s\n' "$raw"
 }
 
+# 判断「路径本身」是不是挂载点。
+# 勿用 findmnt --target：对已存在的普通目录会命中父挂载 /，造成假阳性。
+is_mountpoint() {
+  local p="$1"
+  [ -n "$p" ] || return 1
+  findmnt -n --mountpoint "$p" >/dev/null 2>&1
+}
+
 pick_unique_media_path() {
   local base="$1" cand="$1" n=2
   while true; do
-    if findmnt -n --target "$cand" >/dev/null 2>&1; then
+    if is_mountpoint "$cand"; then
       cand="${base}_${n}"
       n=$((n + 1))
       continue
@@ -241,11 +280,27 @@ load_last_read_mount() {
   [ -f "$f" ] || return 1
   mp="$(tr -d '\r\n' <"$f")"
   [ -n "$mp" ] || return 1
-  if findmnt -n --target "$mp" >/dev/null 2>&1; then
+  if is_mountpoint "$mp"; then
     readMount="$mp"
     return 0
   fi
   return 1
+}
+
+# 卸载成功后删掉 /media/... 下空挂载目录，避免下次 name_2、_3…
+remove_empty_media_dir() {
+  local mp="$1"
+  case "$mp" in
+    /media/*) ;;
+    *) return 0 ;;
+  esac
+  is_mountpoint "$mp" && return 0
+  [ -d "$mp" ] || return 0
+  if [ -z "$(sudo ls -A "$mp" 2>/dev/null)" ]; then
+    if sudo rmdir "$mp" 2>/dev/null; then
+      prompt -i "已删除空挂载目录: $mp"
+    fi
+  fi
 }
 
 # 把 /media/用户名/ 下的挂载点目录改成用户所有，方便 Nautilus 显示。
@@ -265,9 +320,62 @@ own_media_mount_dir() {
   return 0
 }
 
-# 卸载失败时列出占用该挂载点的进程。
+# 当前脚本自己和它的上级终端不能杀，否则卸载脚本会一起没掉。
+pid_is_self_or_ancestor() {
+  local want="$1" cur="$$" parent
+  while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do
+    [ "$want" = "$cur" ] && return 0
+    parent="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ')"
+    [ -n "$parent" ] || break
+    [ "$parent" = "$cur" ] && break
+    cur="$parent"
+  done
+  return 1
+}
+
+# 桌面会话进程不进结束名单。占着挂载点也不杀，避免把当前登录一起带走。
+pid_is_session_process() {
+  local comm
+  comm="$(ps -o comm= -p "$1" 2>/dev/null | tr -d ' ')"
+  case "$comm" in
+    Xorg|Xwayland|gnome-shell|gnome-session|gnome-session-b|gnome-session-binary|gdm|gdm3|gdm-x-session|systemd|dbus-daemon)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# 只收集这个挂载点目录下面打开的文件。不用 fuser -m / lsof +f，那两个看的是整个文件系统。
+mount_holder_pids() {
+  local mp="$1" real pid_dir pid link target
+  real="$(readlink -f "$mp" 2>/dev/null || printf '%s\n' "$mp")"
+  is_mountpoint "$real" || return 0
+  {
+    if command -v lsof >/dev/null 2>&1; then
+      sudo lsof -t -nP +D "$real" 2>/dev/null || true
+    fi
+    for pid_dir in /proc/[0-9]*; do
+      pid="${pid_dir#/proc/}"
+      for link in "$pid_dir/cwd" "$pid_dir/root" "$pid_dir"/fd/*; do
+        [ -L "$link" ] || continue
+        target="$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null || true)"
+        target="${target% (deleted)}"
+        case "$target" in
+          "$real"|"$real"/*)
+            printf '%s\n' "$pid"
+            break
+            ;;
+        esac
+      done
+    done
+  } | tr -cs '0-9\n' '\n' | awk 'NF && $1 > 1 { print $1 }' | sort -nu
+}
+
+# 卸载失败时列出占用进程。用户同意就 sudo kill -9，返回 0 表示可以再卸一次。
+# 直接回车等于不杀。桌面会话进程不杀，但会提示怎么处理。
 show_mount_holders() {
-  local mp="$1" cwd out
+  local mp="$1" cwd out pid choice
+  local -a pids=() kill_pids=() skip_pids=() session_pids=()
   prompt -w "卸载失败，正在查看谁占用了: $mp"
   cwd="$(pwd -P 2>/dev/null || pwd)"
   case "$cwd" in
@@ -282,24 +390,78 @@ show_mount_holders() {
     sudo apt install -y lsof psmisc || true
   fi
 
+  if ! is_mountpoint "$mp"; then
+    prompt -e "$mp 现在不是挂载点，不结束任何进程。"
+    return 1
+  fi
+
   if command -v lsof >/dev/null 2>&1; then
-    out="$(sudo lsof -nP +f -- "$mp" 2>/dev/null || true)"
+    out="$(sudo lsof -nP +D "$mp" 2>/dev/null || true)"
     if [ -n "$out" ]; then
       echo "$out"
-      prompt -i "关掉上面的程序，或离开该目录后再卸载。"
-      return 0
     fi
   fi
 
-  if command -v fuser >/dev/null 2>&1; then
-    prompt -i "lsof 没有结果，再用 fuser："
-    if sudo fuser -vm "$mp"; then
-      prompt -i "关掉上面的程序，或离开该目录后再卸载。"
-      return 0
-    fi
+  mapfile -t pids < <(mount_holder_pids "$mp")
+  if [ "${#pids[@]}" -eq 0 ]; then
+    prompt -w "没有查到打开该目录的进程。若刚关了窗口，等一两秒再卸一次。"
+    return 1
   fi
 
-  prompt -w "没有查到打开该目录的进程。若刚关了窗口，等一两秒再卸一次。"
+  for pid in "${pids[@]}"; do
+    if pid_is_session_process "$pid"; then
+      session_pids+=("$pid")
+      skip_pids+=("$pid")
+    elif pid_is_self_or_ancestor "$pid"; then
+      skip_pids+=("$pid")
+    else
+      kill_pids+=("$pid")
+    fi
+  done
+
+  if [ "${#session_pids[@]}" -gt 0 ]; then
+    prompt -w "桌面会话进程占着这个目录，不会结束它们:"
+    ps -o pid=,user=,cmd= -p "$(IFS=,; echo "${session_pids[*]}")" 2>/dev/null || printf '%s\n' "${session_pids[@]}"
+    prompt -i "解决办法: 关掉正在显示 $mp 的文件管理器窗口。"
+    prompt -i "如果终端停在这个目录里，先 cd 到别处。"
+    prompt -i "窗口关掉后再卸载一次。"
+  fi
+  if [ "${#skip_pids[@]}" -gt 0 ] && [ "${#session_pids[@]}" -eq 0 ]; then
+    prompt -w "这些进程是当前终端自己，不杀: ${skip_pids[*]}"
+    prompt -i "先 cd 到别的目录，再卸载。"
+  fi
+  if [ "${#kill_pids[@]}" -eq 0 ]; then
+    return 1
+  fi
+  if [ "${#session_pids[@]}" -gt 0 ]; then
+    prompt -w "就算结束下面这些程序，桌面窗口还开着的话，卸载仍会失败。"
+  fi
+
+  echo "将结束的进程:"
+  ps -o pid=,user=,cmd= -p "$(IFS=,; echo "${kill_pids[*]}")" 2>/dev/null || printf '%s\n' "${kill_pids[@]}"
+
+  comfirmn "\e[1;33m 要不要杀掉这些占用进程？WPS 这类会用 sudo kill -9 [y/N]\e[0m"
+  choice=$?
+  if [ "$choice" -ne 1 ]; then
+    prompt -i "没有杀进程。关掉占用的程序后再卸载。"
+    return 1
+  fi
+
+  prompt -x "sudo kill -9 ${kill_pids[*]}"
+  sudo kill -9 "${kill_pids[@]}" || true
+  sleep 1
+  prompt -s "已发送 kill -9"
+  return 0
+}
+
+# 卸不掉就列出占用进程。用户同意杀掉之后再卸一次。
+umount_with_holders() {
+  local mp="$1"
+  sudo umount "$mp" && return 0
+  if show_mount_holders "$mp"; then
+    prompt -x "umount $mp"
+    sudo umount "$mp" && return 0
+  fi
   return 1
 }
 
@@ -339,12 +501,12 @@ prepare_empty_mount_dir() {
 # 查找 BitLocker 可读挂载点（依赖 .last-readmount / 固定名）。
 detect_existing_bitlocker_mount() {
   local fixed
-  if load_last_read_mount "${SCRIPT_DIR:-.}" && findmnt -n --target "$readMount" >/dev/null 2>&1; then
+  if load_last_read_mount "${SCRIPT_DIR:-.}" && is_mountpoint "$readMount"; then
     prompt -k "已挂载(记录)" "$readMount"
     return 0
   fi
   fixed="$(media_user_root)/${mountName:-bitlockermount}"
-  if findmnt -n --target "$fixed" >/dev/null 2>&1; then
+  if is_mountpoint "$fixed"; then
     readMount="$fixed"
     prompt -k "已挂载(固定名)" "$readMount"
     return 0
@@ -400,8 +562,8 @@ fi
 # ---- mountB.sh 函数 ----
 # 函数：检查单个挂载点是否挂载
 check_mount_point() {
-    local mount_point="$1"
-    findmnt -n --target "$mount_point" >/dev/null 2>&1
+    # 必须用 --mountpoint；--target 会对普通目录误报父挂载
+    findmnt -n --mountpoint "$1" >/dev/null 2>&1
 }
 
 # 函数：检查 BitLocker 磁盘是否挂载
@@ -438,23 +600,29 @@ umountBitlocker() {
     usuccess=0
     if [ $choice == 1 ]; then
         if check_mount_point "$readMount"; then
-            sudo umount "$readMount" || { usuccess=1; show_mount_holders "$readMount"; }
+            umount_with_holders "$readMount" || usuccess=1
         fi
         sleep 1
         if check_mount_point "$dislockMount"; then
-            sudo umount "$dislockMount" || { usuccess=1; show_mount_holders "$dislockMount"; }
+            umount_with_holders "$dislockMount" || usuccess=1
         fi
     elif [ $choice == 2 ]; then
-        prompt -i "Quit."
+        echo "已取消。"
+        return 0
     else
         prompt -e "ERROR:未知返回值!"
         exit 5
     fi
     if [ "$usuccess" -eq 0 ]; then
-        prompt -s "Disk unmounted successfully."
+        remove_empty_media_dir "$readMount"
         rm -f "$SCRIPT_DIR/.last-readmount" 2>/dev/null || true
+        echo
+        echo "目录: $readMount"
+        echo "解密点: $dislockMount"
+        echo "状态: 已卸载"
+        print_result_banner ok "卸载成功" "$readMount"
     else
-        prompt -e "WARN: An error may occur during the umount process, check manual."
+        print_result_banner fail "卸载失败" "占用进程还在。可以关掉它们，或再卸一次并选择杀掉。"
     fi
 }
 
@@ -489,6 +657,7 @@ mountBitlockerDisk() {
                 echo "[INFO] 安装成功，使用系统 dislocker: $DISLOCKER_BIN"
             else
                 echo "[FATAL] 安装失败，仍未找到 dislocker。"
+                print_result_banner fail "挂载失败" "找不到 dislocker"
                 exit 1
             fi
         fi
@@ -510,9 +679,7 @@ mountBitlockerDisk() {
         tempArgs=${tempArgs[0]}
         # /dev/sdb4
         pdev=${tempArgs::-1}
-        # echo "Get Bitlocker Part: "$pdev"."
-        prompt -i "Get Bitlocker Part: "$pdev"."
-        prompt -s " => $pdev <="
+        echo "磁盘: $pdev"
 
         if [ ! -d "$dislockMount" ]; then
             prompt -x "mkdir $dislockMount"
@@ -532,8 +699,8 @@ mountBitlockerDisk() {
                     prompt -x "mkdir $dislockMount"
                     sudo mkdir -p "$dislockMount"
                 elif [ $choice == 2 ]; then
-                    prompt -w "Quit."
-                    exit 1
+                    echo "已取消。"
+                    exit 0
                 else
                     prompt -e "Unknown option !"
                     exit 5
@@ -576,33 +743,38 @@ mountBitlockerDisk() {
                 sudo "$DISLOCKER_BIN" "$pdev" -p -- "$dislockMount"
             fi
         else
-            prompt -e "Error: Wrong decryption method selection (0~1, but $keyMode) ."
+            print_result_banner fail "挂载失败" "keyMode 只能是 0 或 1，当前是 $keyMode"
+            exit 1
         fi
 
         if [ "$?" -ne 0 ]; then
-            prompt -e "Error occurred while mounting."
+            print_result_banner fail "挂载失败" "解密失败"
             exit 1
         fi
 
         vol_label="$(sudo blkid -o value -s LABEL "$dislockMount/dislocker-file" 2>/dev/null || true)"
-        prompt -k "检测到的卷标" "${vol_label:-（无）}"
-        prompt -k "命名模式" "${mountNameMode:-label-or-fixed}"
-        resolve_media_read_mount "$vol_label" || exit 1
-        prepare_empty_mount_dir "$readMount" || exit 1
+        resolve_media_read_mount "$vol_label" || {
+            print_result_banner fail "挂载失败" "定不了访问目录"
+            exit 1
+        }
+        prepare_empty_mount_dir "$readMount" || {
+            print_result_banner fail "挂载失败" "挂载点目录不可用"
+            exit 1
+        }
 
         # 下一个命令是把解密好的分区挂在到可读目录；loop 把文件当分区
         # ,uid=$(id -u ryan),gid=$(id -g ryan) 能解决回收站无法使用的问题
-        sudo mount -o loop,uid=$(id -u $USERNAME),gid=$(id -g $USERNAME) "$dislockMount"/dislocker-file "$readMount"
-        # sudo mount -o loop "$dislockMount"/dislocker-file "$readMount"
+        if ! sudo mount -o loop,uid=$(id -u $USERNAME),gid=$(id -g $USERNAME) "$dislockMount"/dislocker-file "$readMount"; then
+            print_result_banner fail "挂载失败" "文件系统没有挂上: $readMount"
+            exit 1
+        fi
         save_last_read_mount "$SCRIPT_DIR"
-        prompt -s "Mounted successfully: $readMount"
-        # echo "Launched."
-        # echo "Use below to unmount."
-        prompt -i "Use below to unmount."
-        echo ""
-        prompt -s "sudo umount $readMount && sudo umount $dislockMount"
-        # echo "sudo umount "$dislockMount""
-        echo ""
+        echo
+        echo "磁盘: ${pdev:-未知}"
+        echo "卷标: ${vol_label:-无}"
+        echo "目录: $readMount"
+        echo "状态: 已挂载"
+        print_result_banner ok "挂载成功" "$readMount"
     elif [ $choice == 2 ]; then
         prompt -i "Quit."
     else
@@ -622,7 +794,7 @@ load_last_read_mount() {
   [ -f "$f" ] || return 1
   mp="$(tr -d '\r\n' <"$f")"
   [ -n "$mp" ] || return 1
-  if findmnt -n --target "$mp" >/dev/null 2>&1; then
+  if is_mountpoint "$mp"; then
     readMount="$mp"
     return 0
   fi
@@ -652,18 +824,19 @@ run_umount_direct() {
   local usuccess=0
   detect_existing_bitlocker_mount || true
   if check_mount_point "$readMount"; then
-    sudo umount "$readMount" || { usuccess=1; show_mount_holders "$readMount"; }
+    umount_with_holders "$readMount" || usuccess=1
   else
     prompt -w "可读挂载点未挂载: $readMount"
   fi
   sleep 1
   if check_mount_point "$dislockMount"; then
-    sudo umount "$dislockMount" || { usuccess=1; show_mount_holders "$dislockMount"; }
+    umount_with_holders "$dislockMount" || usuccess=1
   else
     prompt -w "dislocker 挂载点未挂载: $dislockMount"
   fi
   if [ "$usuccess" -eq 0 ]; then
     prompt -s "Disk unmounted successfully."
+    remove_empty_media_dir "$readMount"
     rm -f "${STATE_DIR}/.last-readmount" 2>/dev/null || true
     return 0
   fi
