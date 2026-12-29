@@ -19,8 +19,11 @@ Guest 内需要挂载 tag；脚本会打印命令。虚拟机开着且装了 qem
   status [VM]                       先查看共享和剪贴板是否已配置
   has-share [VM]                    已有共享返回 0，否则返回 1
   list [VM]                         列出共享目录
-  add [VM] [宿主机路径] [Guest标签]  添加共享（需 VM 已关机）
+  add [VM] [宿主机路径] [Guest标签] [media|mnt]
+                                    添加共享（需 VM 已关机）
                                     路径默认 ~/VM_Share，标签默认 Share
+                                    虚拟机里默认挂到 /media/用户名/<标签>
+                                    也可选 mnt，挂到 /mnt/<标签>
   remove [VM] <Guest标签>           移除共享（需 VM 已关机）
   guide [VM]                        打印 Guest 挂载与剪贴板命令
   setup [--start] [VM]              尝试在 Guest 里自动挂载共享
@@ -30,6 +33,7 @@ Guest 内需要挂载 tag；脚本会打印命令。虚拟机开着且装了 qem
   kvm_share.sh list win10-dev
   kvm_share.sh add debian13
   kvm_share.sh add debian13 /home/jessie/VM_Share/FTR Share
+  kvm_share.sh add debian13 /home/jessie/VM_Share Share mnt
   kvm_share.sh guide debian13
   kvm_share.sh setup debian13
   kvm_share.sh spice debian-kde
@@ -69,10 +73,86 @@ kvm_share_guest_mount_cmd() {
     fi
 }
 
+KVM_SHARE_WHERE_URI="https://systweak.local/ns/kvm-share"
+
+kvm_share_where_ok() {
+    [ "$1" = "media" ] || [ "$1" = "mnt" ]
+}
+
+kvm_share_where_get() {
+    local domain="$1" xml where=""
+    xml=$(kvm_virsh metadata "$domain" "$KVM_SHARE_WHERE_URI" --config 2>/dev/null || true)
+    where=$(printf '%s\n' "$xml" | sed -n "s/.*where=['\"]\\([^'\"]*\\)['\"].*/\\1/p" | head -n 1)
+    if kvm_share_where_ok "$where"; then
+        printf '%s\n' "$where"
+    else
+        printf '%s\n' "media"
+    fi
+}
+
+kvm_share_where_set() {
+    local domain="$1" where="$2"
+    kvm_share_where_ok "$where" || kvm_die "挂载位置只能是 media 或 mnt"
+    if ! kvm_virsh metadata "$domain" "$KVM_SHARE_WHERE_URI" --config --key share \
+        --set "<share where='${where}'/>" >/dev/null; then
+        kvm_warn "没能记下挂载位置。这次仍按刚才的选择处理。"
+    fi
+}
+
+kvm_share_ask_where() {
+    local domain="$1" tag="${2:-Share}" current choice
+    current=$(kvm_share_where_get "$domain")
+    echo "虚拟机里挂到哪里？" >&2
+    echo "  1) /media/用户名/${tag}    默认。图形界面的文件管理器侧栏能看到" >&2
+    echo "  2) /mnt/${tag}" >&2
+    if [ "$current" = "mnt" ]; then
+        echo -n "请选择 [2]: " >&2
+    else
+        echo -n "请选择 [1]: " >&2
+    fi
+    kvm_read_line choice
+    case "$choice" in
+        "" )
+            printf '%s\n' "$current"
+            ;;
+        1|media|/media)
+            printf '%s\n' "media"
+            ;;
+        2|mnt|/mnt)
+            printf '%s\n' "mnt"
+            ;;
+        *)
+            kvm_die "请选择 1 或 2"
+            ;;
+    esac
+}
+
+kvm_share_guest_login_user() {
+    local domain="$1" user=""
+    user=$(kvm_share_guest_exec "$domain" /usr/bin/awk -F: '$3 >= 1000 && $3 < 65534 { print $1; exit }' /etc/passwd 2>/dev/null || true)
+    user=$(printf '%s' "$user" | tr -d '\r' | head -n 1)
+    if [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        printf '%s\n' "$user"
+    else
+        printf '%s\n' ""
+    fi
+}
+
+kvm_share_mount_point() {
+    local tag="$1" where="$2" user="${3:-}"
+    if [ "$where" = "mnt" ]; then
+        printf '/mnt/%s\n' "$tag"
+    elif [ -n "$user" ]; then
+        printf '/media/%s/%s\n' "$user" "$tag"
+    else
+        printf '/media/$USER/%s\n' "$tag"
+    fi
+}
+
 cmd_guest_guide() {
     local domain="$1"
     local -a tags=() paths=() modes=() drivers=()
-    local line tag path mode driver mount_pt
+    local line tag path mode driver mount_pt where guest_user
 
     kvm_heading "Guest 共享指南: $domain"
     echo
@@ -89,9 +169,16 @@ cmd_guest_guide() {
         drivers+=("$driver")
     done < <(kvm_share_parse_filesystems "$domain")
 
+    where=$(kvm_share_where_get "$domain")
+    guest_user=""
+    if kvm_domain_is_running "$domain"; then
+        guest_user=$(kvm_share_guest_login_user "$domain")
+    fi
+
     if [ "${#tags[@]}" -gt 0 ]; then
         kvm_heading "1) 在虚拟机里挂载共享目录"
         echo "  Guest 里用的名字必须与「Guest标签」完全一致。"
+        echo "  默认挂到 /media/用户名/<标签>，文件管理器侧栏能看到。也可改挂 /mnt/<标签>。"
         echo "  虚拟机开着并且装了 qemu-guest-agent 时，可让脚本尝试自动挂载："
         echo "    sudo kvm-manager  → 选该机 → u) 自动配置共享"
         echo
@@ -101,7 +188,7 @@ cmd_guest_guide() {
             path="${paths[$i]}"
             mode="${modes[$i]}"
             driver="${drivers[$i]:-9p}"
-            mount_pt="/mnt/${tag}"
+            mount_pt=$(kvm_share_mount_point "$tag" "$where" "$guest_user")
             printf "  ── "; kvm_label "标签"; printf " "; kvm_name "$tag"; printf "（"; kvm_paint "$_C_BLUE" "$driver"; printf "）──\n"
             kvm_kv "宿主机路径:" "$path" path
             kvm_kv "访问模式:" "${mode:-passthrough}" value
@@ -322,11 +409,17 @@ cmd_list() {
         printf "\n"
     done < <(kvm_share_parse_filesystems "$domain")
     echo
-    local tag driver
+    local tag driver where guest_user mount_pt
+    where=$(kvm_share_where_get "$domain")
+    guest_user=""
+    if kvm_domain_is_running "$domain"; then
+        guest_user=$(kvm_share_guest_login_user "$domain")
+    fi
     while IFS='|' read -r tag _ _ driver; do
         [ -n "$tag" ] || continue
+        mount_pt=$(kvm_share_mount_point "$tag" "$where" "$guest_user")
         printf "  "; kvm_label "Linux 挂载:"; printf " "
-        kvm_path "$(kvm_share_guest_mount_cmd "$tag" "${driver:-9p}" "/mnt/${tag}")"
+        kvm_path "$(kvm_share_guest_mount_cmd "$tag" "${driver:-9p}" "$mount_pt")"
         printf "\n"
     done < <(kvm_share_parse_filesystems "$domain")
 }
@@ -339,12 +432,21 @@ cmd_add() {
     local domain="$1"
     local host_path="${2:-}"
     local guest_tag="${3:-Share}"
+    local where="${4:-}"
     local default_dir
 
     default_dir=$(kvm_default_share_dir)
     [ -n "$host_path" ] || host_path="$default_dir"
     host_path=$(kvm_expand_host_path "$host_path")
     [ -n "$guest_tag" ] || guest_tag="Share"
+    if [ -z "$where" ]; then
+        if [ -t 0 ]; then
+            where=$(kvm_share_ask_where "$domain" "$guest_tag")
+        else
+            where=$(kvm_share_where_get "$domain")
+        fi
+    fi
+    kvm_share_where_ok "$where" || kvm_die "挂载位置只能是 media 或 mnt"
 
     kvm_require_shutoff "$domain"
     if [ "$host_path" = "$default_dir" ]; then
@@ -375,7 +477,9 @@ EOF
     kvm_info "添加共享: $host_path -> $guest_tag"
     kvm_virsh attach-device "$domain" "$tmp" --config
     rm -f "$tmp"
+    kvm_share_where_set "$domain" "$where"
     kvm_ok "已添加，下次启动生效"
+    kvm_info "虚拟机里将挂到 $(kvm_share_mount_point "$guest_tag" "$where")"
     echo
     cmd_list "$domain"
     echo
@@ -458,8 +562,8 @@ PY
 }
 
 cmd_setup_guest() {
-    local domain="$1" allow_start="${2:-0}"
-    local line tag path mode driver mount_pt os tries
+    local domain="$1" allow_start="${2:-0}" where="${3:-}"
+    local line tag path mode driver mount_pt os tries guest_user
 
     mapfile -t _share_lines < <(kvm_share_parse_filesystems "$domain")
     if [ "${#_share_lines[@]}" -eq 0 ]; then
@@ -508,22 +612,84 @@ cmd_setup_guest() {
         return 1
     fi
 
+    if [ -z "$where" ]; then
+        if [ -t 0 ]; then
+            where=$(kvm_share_ask_where "$domain" "Share")
+        else
+            where=$(kvm_share_where_get "$domain")
+        fi
+    fi
+    kvm_share_where_ok "$where" || kvm_die "挂载位置只能是 media 或 mnt"
+    kvm_share_where_set "$domain" "$where"
+
+    guest_user=$(kvm_share_guest_login_user "$domain")
+    if [ "$where" = "media" ] && [ -z "$guest_user" ]; then
+        kvm_die "虚拟机里找不到普通用户，没法挂到 /media/用户名。可改选 /mnt/<标签>。"
+    fi
+
     local failed=0
     for line in "${_share_lines[@]}"; do
         [ -n "$line" ] || continue
         IFS='|' read -r tag path mode driver <<< "$line"
         driver="${driver:-9p}"
-        mount_pt="/mnt/${tag}"
+        mount_pt=$(kvm_share_mount_point "$tag" "$where" "$guest_user")
         kvm_info "挂载 ${tag} -> ${mount_pt}"
         if [ "$driver" = "virtiofs" ]; then
-            if kvm_share_guest_exec "$domain" /bin/sh -c "mkdir -p '$mount_pt' && { mountpoint -q '$mount_pt' || mount -t virtiofs '$tag' '$mount_pt'; } && { grep -Fq ' $mount_pt ' /etc/fstab || printf '%s\n' '$tag  $mount_pt  virtiofs  defaults  0  0' >> /etc/fstab; }"; then
+            if kvm_share_guest_exec "$domain" /bin/sh -c "
+                user='$guest_user'
+                tag='$tag'
+                mount_pt='$mount_pt'
+                where='$where'
+                if [ \"\$where\" = media ]; then
+                    if [ ! -d \"/media/\$user\" ]; then
+                        mkdir -p \"/media/\$user\"
+                        chown \"\$user:\$user\" \"/media/\$user\"
+                        chmod 750 \"/media/\$user\"
+                    fi
+                fi
+                old=\$(awk -v tag=\"\$tag\" '\$1==tag && (\$3==\"9p\" || \$3==\"virtiofs\") { print \$2; exit }' /proc/mounts)
+                if [ -n \"\$old\" ] && [ \"\$old\" != \"\$mount_pt\" ]; then
+                    umount \"\$old\"
+                fi
+                mkdir -p \"\$mount_pt\"
+                mountpoint -q \"\$mount_pt\" || mount -t virtiofs \"\$tag\" \"\$mount_pt\"
+                tmp=\$(mktemp)
+                awk -v tag=\"\$tag\" '\$1!=tag { print }' /etc/fstab > \"\$tmp\"
+                printf '%s\n' \"\$tag  \$mount_pt  virtiofs  defaults  0  0\" >> \"\$tmp\"
+                cat \"\$tmp\" > /etc/fstab
+                rm -f \"\$tmp\"
+            "; then
                 kvm_ok "已挂载: $mount_pt"
             else
                 kvm_warn "自动挂载失败: $tag"
                 failed=1
             fi
         else
-            if kvm_share_guest_exec "$domain" /bin/sh -c "modprobe 9pnet_virtio 2>/dev/null || true; mkdir -p '$mount_pt' && { mountpoint -q '$mount_pt' || mount -t 9p -o trans=virtio,version=9p2000.L,rw '$tag' '$mount_pt'; } && { grep -Fq ' $mount_pt ' /etc/fstab || printf '%s\n' '$tag  $mount_pt  9p  trans=virtio,version=9p2000.L,rw,_netdev  0  0' >> /etc/fstab; }"; then
+            if kvm_share_guest_exec "$domain" /bin/sh -c "
+                user='$guest_user'
+                tag='$tag'
+                mount_pt='$mount_pt'
+                where='$where'
+                modprobe 9pnet_virtio 2>/dev/null || true
+                if [ \"\$where\" = media ]; then
+                    if [ ! -d \"/media/\$user\" ]; then
+                        mkdir -p \"/media/\$user\"
+                        chown \"\$user:\$user\" \"/media/\$user\"
+                        chmod 750 \"/media/\$user\"
+                    fi
+                fi
+                old=\$(awk -v tag=\"\$tag\" '\$1==tag && (\$3==\"9p\" || \$3==\"virtiofs\") { print \$2; exit }' /proc/mounts)
+                if [ -n \"\$old\" ] && [ \"\$old\" != \"\$mount_pt\" ]; then
+                    umount \"\$old\"
+                fi
+                mkdir -p \"\$mount_pt\"
+                mountpoint -q \"\$mount_pt\" || mount -t 9p -o trans=virtio,version=9p2000.L,rw \"\$tag\" \"\$mount_pt\"
+                tmp=\$(mktemp)
+                awk -v tag=\"\$tag\" '\$1!=tag { print }' /etc/fstab > \"\$tmp\"
+                printf '%s\n' \"\$tag  \$mount_pt  9p  trans=virtio,version=9p2000.L,rw,_netdev  0  0\" >> \"\$tmp\"
+                cat \"\$tmp\" > /etc/fstab
+                rm -f \"\$tmp\"
+            "; then
                 kvm_ok "已挂载: $mount_pt"
             else
                 kvm_warn "自动挂载失败: $tag"
@@ -534,7 +700,11 @@ cmd_setup_guest() {
 
     echo
     if [ "$failed" -eq 0 ]; then
-        kvm_ok "共享已在虚拟机里挂上。文件会出现在 /mnt/<标签>"
+        if [ "$where" = "media" ]; then
+            kvm_ok "共享已在虚拟机里挂上。文件管理器侧栏应能看到 /media/${guest_user}/<标签>"
+        else
+            kvm_ok "共享已在虚拟机里挂上。文件会出现在 /mnt/<标签>"
+        fi
     else
         cmd_guest_guide "$domain"
         return 1
@@ -599,7 +769,7 @@ menu_interactive() {
         kvm_read_choice choice
         echo
 
-        local domain host_path guest_tag default_dir
+        local domain host_path guest_tag default_dir where
         default_dir=$(kvm_default_share_dir)
         case "$choice" in
             1)
@@ -622,9 +792,10 @@ menu_interactive() {
                 echo -n "Guest 标签 [Share]: "
                 read -r guest_tag || true
                 guest_tag="${guest_tag:-Share}"
-                cmd_add "$domain" "$host_path" "$guest_tag"
+                where=$(kvm_share_ask_where "$domain" "$guest_tag")
+                cmd_add "$domain" "$host_path" "$guest_tag" "$where"
                 if [ -t 0 ] && kvm_confirm "现在尝试在虚拟机里自动挂载?"; then
-                    cmd_setup_guest "$domain" || true
+                    cmd_setup_guest "$domain" 0 "$where" || true
                 fi
                 kvm_menu_pause || break
                 ;;
@@ -708,7 +879,7 @@ main() {
         add)
             domain=$(kvm_resolve_domain "${1:-}")
             shift || true
-            cmd_add "$domain" "${1:-}" "${2:-Share}"
+            cmd_add "$domain" "${1:-}" "${2:-Share}" "${3:-}"
             ;;
         remove)
             domain=$(kvm_resolve_domain "${1:-}")
@@ -720,12 +891,16 @@ main() {
             cmd_guest_guide "$(kvm_resolve_domain "${1:-}")"
             ;;
         setup)
-            local allow_start=0
-            if [ "${1:-}" = "--start" ]; then
-                allow_start=1
-                shift
-            fi
-            cmd_setup_guest "$(kvm_resolve_domain "${1:-}")" "$allow_start"
+            local allow_start=0 where=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --start) allow_start=1; shift ;;
+                    --media) where=media; shift ;;
+                    --mnt) where=mnt; shift ;;
+                    *) break ;;
+                esac
+            done
+            cmd_setup_guest "$(kvm_resolve_domain "${1:-}")" "$allow_start" "$where"
             ;;
         spice)
             cmd_spice_enable "$(kvm_resolve_domain "${1:-}")"

@@ -206,7 +206,7 @@ gui_create() {
 }
 
 gui_share() {
-    local name path tag out
+    local name path tag out where
     name=$(gui_pick) || return 0
     [ -n "$name" ] || return 0
     if ! kvm_domain_state_is "$(kvm_domain_state "$name")" "shut off"; then
@@ -231,13 +231,22 @@ gui_share() {
         --text="虚拟机里用这个名字认出该文件夹。一般保持 Share。" \
         --entry-text="Share") || return 0
     tag="${tag:-Share}"
+    where=$(zenity --list --title="虚拟机里挂到哪里" --width=520 --height=220 \
+        --radiolist --column="" --column="位置" --column="说明" \
+        TRUE "media" "默认。挂到 /media/用户名/${tag}，文件管理器侧栏能看到" \
+        FALSE "mnt" "挂到 /mnt/${tag}") || return 0
+    where="${where:-media}"
     out=$(mktemp)
-    if "$SCRIPT_DIR/4-kvm_share.sh" add "$name" "$path" "$tag" >"$out" 2>&1; then
+    if "$SCRIPT_DIR/4-kvm_share.sh" add "$name" "$path" "$tag" "$where" >"$out" 2>&1; then
         zenity --text-info --title="请到虚拟机里面执行这些命令" \
             --width=680 --height=460 --filename="$out" || true
         if zenity --question --title="虚拟机" --width=460 \
             --text="要现在启动虚拟机，并尝试自动挂载共享文件夹吗？\n这需要虚拟机里已经安装 qemu-guest-agent。"; then
-            "$SCRIPT_DIR/4-kvm_share.sh" setup --start "$name" >>"$out" 2>&1 || true
+            if [ "$where" = "mnt" ]; then
+                "$SCRIPT_DIR/4-kvm_share.sh" setup --start --mnt "$name" >>"$out" 2>&1 || true
+            else
+                "$SCRIPT_DIR/4-kvm_share.sh" setup --start --media "$name" >>"$out" 2>&1 || true
+            fi
             zenity --text-info --title="自动配置结果" --width=680 --height=360 --filename="$out" || true
         fi
     else

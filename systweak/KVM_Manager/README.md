@@ -93,7 +93,7 @@ kvm-guide
 | 打开 | 启动虚拟机并弹出画面。会先打开 `default` 网络，虚拟机跟着这台电脑上网 |
 | 关闭 | 正常关机。强制断电不在这里 |
 | 新建 | 填名字、内存、硬盘，选 ISO 和存放位置 |
-| 共享文件夹 | 虚拟机必须已关闭。默认打开 `~/VM_Share`。完成后给出虚拟机内要执行的命令，并可尝试自动挂载 |
+| 共享文件夹 | 虚拟机必须已关闭。默认打开 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/Share`，也可选 `/mnt/Share`。完成后给出虚拟机内要执行的命令，并可尝试自动挂载 |
 
 快照、网桥、加硬盘、磁盘**移动 / 复制成副本**、改 libvirt 连接，只在管理员的 `kvm.sh` 里。
 
@@ -108,7 +108,7 @@ kvm-guide
 | 该机 `5`～`7` | 创建 / 恢复 / 删除快照 |
 | 该机 `8`～`9` | 移动到其他存储池、复制到其他存储池 |
 | 该机页上方 | 先显示共享、剪贴板是否已配置 |
-| 该机 `10`～`11` | 共享文件夹、移除共享。会先显示当前配置，再问要不要改。默认宿主机目录 `~/VM_Share` |
+| 该机 `10`～`11` | 共享文件夹、移除共享。会先显示当前配置，再问要不要改。默认宿主机目录 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/<标签>`，也可选 `/mnt/<标签>` |
 | 该机 `e` | 改内存、CPU（需关机） |
 | 该机 `g` / `u` | 打印虚拟机里的挂载命令；尝试自动挂载共享 |
 | 该机 `s` | 先显示剪贴板是否已配置，未配置再询问是否打开 |
@@ -262,22 +262,27 @@ sudo ./2-kvm_disk.sh migrate --copy -p KVM_W debian13 --name debian13-bak
 ### 4 — 共享 `4-kvm_share.sh`
 
 管理 libvirt XML 里的共享目录。默认宿主机路径是桌面用户的 **`~/VM_Share`**（`sudo kvm-manager` 时也是这个目录，不会建到 `/root`）。  
-宿主机加上共享之后，虚拟机里面还要挂载才能看到文件。脚本会打印 Guest 命令；虚拟机开着且装了 `qemu-guest-agent` 时，可以尝试自动挂载。
+宿主机加上共享之后，虚拟机里面还要挂载才能看到文件。默认挂到虚拟机里的 `/media/用户名/<标签>`，图形界面文件管理器侧栏能看到；配置时也可改成 `/mnt/<标签>`。脚本会打印 Guest 命令；虚拟机开着且装了 `qemu-guest-agent` 时，可以尝试自动挂载。
 
 | 命令 | 说明 |
 |------|------|
 | `status [VM]` | 先查看共享和剪贴板是否已配置 |
 | `list [VM]` | 列出共享；附一行 Linux 挂载示例 |
-| `add [VM] [宿主机路径] [Guest标签]` | 添加（需 VM 已关机）。路径默认 `~/VM_Share`，标签默认 `Share` |
+| `add [VM] [宿主机路径] [Guest标签] [media\|mnt]` | 添加（需 VM 已关机）。路径默认 `~/VM_Share`，标签默认 `Share`。虚拟机里默认挂到 `/media/用户名/<标签>`，`mnt` 则挂到 `/mnt/<标签>` |
 | `remove [VM] <标签>` | 移除 |
 | `guide [VM]` | **完整 Guest 命令**（mount、fstab、剪贴板） |
-| `setup [--start] [VM]` | 尝试在 Guest 里自动挂载；`--start` 会先开机 |
+| `setup [--start] [--media\|--mnt] [VM]` | 尝试在 Guest 里自动挂载；`--start` 会先开机。默认 `--media` |
 | `spice [VM]` | 补 Spice 剪贴板 XML 通道（需 VM 已关机） |
 
-**Linux Guest 挂载示例**（标签 `Share` 须与 add 时一致）：
+**Linux Guest 挂载示例**（标签 `Share` 须与 add 时一致）。默认挂到 `/media/用户名/Share`，这样图形界面的文件管理器侧栏能看到。也可以改挂 `/mnt/Share`。
 
 ```bash
 sudo modprobe 9pnet_virtio
+sudo mkdir -p /media/$USER/Share
+sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /media/$USER/Share
+```
+
+```bash
 sudo mkdir -p /mnt/Share
 sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /mnt/Share
 ```
@@ -379,7 +384,7 @@ A: 多半未用 `sudo`，`virsh define` 失败但可能已建 qcow2。请 `sudo 
 A: 管理脚本打开的是已登记的虚拟机，不是任意 qcow2 文件。首页若列出「未登记的硬盘」，按 `d` 登记。不要用新建里的「导入」，那会复制一份并丢掉内部快照。
 
 **Q: 共享 add 了但 Guest 里看不到？**  
-A: 宿主机只是把目录交给虚拟机。Linux 里还要 mount。可运行 `sudo ./4-kvm_share.sh guide <VM>` 看命令，或在虚拟机已启动且安装了 `qemu-guest-agent` 后运行 `sudo ./4-kvm_share.sh setup <VM>` 尝试自动挂载。
+A: 宿主机只是把目录交给虚拟机。Linux 里还要 mount。默认挂到 `/media/用户名/<标签>`，文件管理器侧栏能看到；挂在 `/mnt` 时侧栏通常不显示。可运行 `sudo ./4-kvm_share.sh guide <VM>` 看命令，或在虚拟机已启动且安装了 `qemu-guest-agent` 后运行 `sudo ./4-kvm_share.sh setup <VM>` 尝试自动挂载。
 
 **Q: 剪贴板不工作？**  
 A: 需 virt-viewer + Guest 内 spice-vdagent + XML 有 spicevmc 通道（`4-kvm_share.sh spice <VM>`）。
