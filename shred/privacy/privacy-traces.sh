@@ -1,31 +1,37 @@
 #!/usr/bin/env bash
-# 直接清办公、打印、登录和命令痕迹。不打开 BleachBit。
+# 直接清办公、打印、登录、命令和设备插拔痕迹。不打开 BleachBit。
+# 没有保密虚拟机、文件只能在本机处理时，这就是底线做法：处理完跑这份脚本。
 #
 # 第一页是文件、文档留下的痕迹：
 #   系统/编辑器最近文档、回收站、缩略图
 #   WPS / LibreOffice / Typora 的备份和最近名单（云文档、模板不动）
 #   Cursor、Trae、VS Code、JetBrains 的本地历史副本
 #   百度网盘的最近文件记录（已下载的文件不动）
+#   GNOME 文件名索引（tracker / localsearch）。清掉后搜索会重建
 #   打印机队列和 CUPS 日志（要 root）
 #
-# 第二页是登录和命令记录：
+# 第二页是登录、命令和设备插拔记录：
 #   bash / zsh / fish / less 的命令记录
 #   SSH 连过的主机（known_hosts）。私钥和 authorized_keys 不动
 #   成功登录、失败登录、最后一次登录（要 root，只清当前用户）
+#   USB 插拔、磁盘挂载、当前内核缓冲、开机日志里的设备记录（要 root）
 # 命令记录只有在文件里真有逐条时间时才能按天。没有时间的，选了日期也不会整份删。
+# 设备插拔写在 systemd 日志里，日志不能按条删。清插拔会清掉系统日志。
 #
 # 第三页是交给下一位同事时还会留下的个人痕迹，默认都不勾：
 #   vim、wget、最近访问位置、剪贴板、系统已存密码
 #   Chrome / Firefox 的浏览和登录痕迹（Chrome 书签文件不动）
 #   微信、Telegram、QQ、Thunderbird、Evolution 的聊天或邮件本体
+# 文件管理器的最近访问位置里会有 U 盘卷名和手机型号。没有虚拟机时这一项也要看。
 #
 # 用法:
-#   ./privacy-traces.sh                 # 打开窗口，勾选要清的项
-#   ./privacy-traces.sh --check         # 只看，不删
-#   ./privacy-traces.sh --shred         # 窗口里预先选中「先覆盖再删除」
-#   ./privacy-traces.sh --shred --passes 3
-#   sudo ./privacy-traces.sh            # 连打印机和登录记录一起清
-#   ./privacy-traces.sh --undo          # 去掉以前塞进 BleachBit 的清洁器，不删痕迹
+#   sudo ./privacy-traces.sh                 # 交互：先列出，再勾选，再问怎么删
+#   sudo ./privacy-traces.sh --check         # 只看，不删
+#   sudo ./privacy-traces.sh --shred         # 预先选中「先覆盖再删除」，默认 30 遍
+#   sudo ./privacy-traces.sh --shred --passes 30
+#   ./privacy-traces.sh                      # 没有 sudo 也能跑，但只能清当前用户，功能受限
+#   sudo ./privacy-traces.sh --open 路径     # 用文件管理器打开这个路径
+#   ./privacy-traces.sh --undo               # 去掉以前塞进 BleachBit 的清洁器，不删痕迹
 #
 # 最近文件名是改配置，不覆盖文件。粉碎只作用于要删掉的那些内容。
 set -u
@@ -33,7 +39,7 @@ set -u
 CLEANER_NAME="systweak-privacy.xml"
 MODE=""
 SCOPE="all"
-PASSES="${SHRED_PASSES:-1}"
+PASSES="${SHRED_PASSES:-30}"
 PASSES_SET=0
 ASK_SHRED=0
 ASK_DELETE=0
@@ -75,6 +81,8 @@ SESSION_BYTES=()
 SESSION_KIND=()
 SESSION_TIMED=()
 SESSION_TAB=()
+JOURNAL_CLEANED=0
+OPEN_PATH=""
 
 log()  { echo "[+] $*"; }
 warn() { echo "[!] $*" >&2; }
@@ -120,30 +128,164 @@ sum_files() {
 	find -P "$dir" -type f -printf '%s\n' 2>/dev/null | awk 'BEGIN{n=0;b=0} {n++; b+=$1} END{print n; print b+0}'
 }
 
-ensure_sudo() {
-	SUDO_MODE=""
-	if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+have_root() {
+	[[ "${EUID:-$(id -u)}" -eq 0 ]]
+}
+
+announce_mode() {
+	if have_root; then
 		SUDO_MODE="direct"
-		return 0
+		CAN_CUPS=1
+		echo "完整模式：检查用户 $(trace_user) 和系统痕迹。"
+		return
 	fi
-	if sudo -n true 2>/dev/null; then
-		SUDO_MODE="noninteractive"
-		return 0
-	fi
-	if sudo -v 2>/dev/null; then
-		SUDO_MODE="cached"
-		return 0
-	fi
-	return 1
+	SUDO_MODE=""
+	CAN_CUPS=0
+	warn "没有用 sudo 运行，功能受限。"
+	warn "打印机、登录记录、设备插拔看不了，也清不了。"
+	warn "有 sudo 时请用: sudo $0 $*"
+	warn "这台机器如果只能普通用户，仍可清理当前用户自己的痕迹。"
 }
 
 run_sudo() {
 	case "$SUDO_MODE" in
 	direct) "$@" ;;
-	noninteractive) sudo -n "$@" ;;
-	cached) sudo "$@" ;;
 	*) return 1 ;;
 	esac
+}
+
+desktop_user() {
+	if have_root && [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+		printf '%s' "$SUDO_USER"
+	else
+		id -un
+	fi
+}
+
+run_as_desktop() {
+	local user uid
+	user="$(desktop_user)"
+	if have_root && [[ "$user" != "root" ]]; then
+		uid="$(id -u "$user")"
+		sudo -u "$user" -H \
+			DISPLAY="${DISPLAY:-:0}" \
+			XDG_RUNTIME_DIR="/run/user/$uid" \
+			DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+			"$@"
+	else
+		"$@"
+	fi
+}
+
+resolve_open_target() {
+	local path="$1"
+	case "$path" in
+	"systemd 内核日志"|"udisks2 日志"|"systemd 日志")
+		path="/var/log/journal"
+		;;
+	dmesg)
+		return 1
+		;;
+	esac
+	[[ "$path" == /* ]] || return 1
+	[[ -e "$path" ]] || return 1
+	printf '%s' "$path"
+}
+
+need_admin_open() {
+	local path="$1" user
+	user="$(desktop_user)"
+	case "$path" in
+	/var/*|/etc/*|/root/*|/usr/*|/opt/*)
+		return 0
+		;;
+	esac
+	if have_root && [[ "$user" != "root" ]]; then
+		if [[ -d "$path" ]]; then
+			sudo -u "$user" test -r "$path" && sudo -u "$user" test -x "$path" && return 1
+		else
+			sudo -u "$user" test -r "$path" && return 1
+		fi
+		return 0
+	fi
+	[[ -r "$path" ]] || return 0
+	if [[ -d "$path" && ! -x "$path" ]]; then
+		return 0
+	fi
+	return 1
+}
+
+open_in_file_manager() {
+	local raw="$1" path uri
+	path="$(resolve_open_target "$raw")" || {
+		warn "这个路径打不开：$raw"
+		return 1
+	}
+	if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+		warn "没有图形界面，没法打开文件管理器。路径是：$path"
+		return 1
+	fi
+	if need_admin_open "$path"; then
+		uri="admin://$path"
+		echo "用管理员权限打开：$path"
+	elif [[ -d "$path" ]]; then
+		uri="$path"
+		echo "打开目录：$path"
+	else
+		echo "打开文件所在目录：$path"
+		if command -v nautilus >/dev/null 2>&1; then
+			run_as_desktop nautilus --select "$path" >/dev/null 2>&1 &
+			return 0
+		fi
+		uri="$(dirname "$path")"
+	fi
+	if command -v nautilus >/dev/null 2>&1; then
+		run_as_desktop nautilus --new-window "$uri" >/dev/null 2>&1 &
+	elif command -v gio >/dev/null 2>&1; then
+		run_as_desktop gio open "$uri" >/dev/null 2>&1 &
+	elif command -v xdg-open >/dev/null 2>&1; then
+		run_as_desktop xdg-open "$uri" >/dev/null 2>&1 &
+	else
+		warn "找不到文件管理器。路径是：$path"
+		return 1
+	fi
+}
+
+collect_open_paths() {
+	local p
+	OPEN_LIST=()
+	for p in "$WPS_DIR" "$LO_DIR" "$OFFICE_CONF" /var/spool/cups /var/log/cups \
+		"${EXTRA_PATH[@]}" "${SESSION_PATH[@]}"; do
+		[[ -n "$p" ]] || continue
+		resolve_open_target "$p" >/dev/null || continue
+		local seen=0 x
+		for x in "${OPEN_LIST[@]+"${OPEN_LIST[@]}"}"; do
+			[[ "$x" == "$p" ]] && seen=1 && break
+		done
+		[[ "$seen" -eq 1 ]] && continue
+		OPEN_LIST+=("$p")
+	done
+}
+
+prompt_open_paths() {
+	local i pick path
+	[[ -t 0 ]] || return 0
+	collect_open_paths
+	[[ ${#OPEN_LIST[@]} -gt 0 ]] || return 0
+	echo
+	echo "要查看某个路径，输入编号，用文件管理器打开。直接回车结束。"
+	echo "系统目录会用管理员权限打开。"
+	for i in "${!OPEN_LIST[@]}"; do
+		printf '%2d  %s\n' "$((i + 1))" "${OPEN_LIST[i]}"
+	done
+	while true; do
+		read -r -p "打开编号: " pick || return 0
+		[[ -n "$pick" ]] || return 0
+		[[ "$pick" =~ ^[1-9][0-9]*$ ]] || { warn "请输入编号。"; continue; }
+		(( pick >= 1 && pick <= ${#OPEN_LIST[@]} )) || { warn "没有这个编号。"; continue; }
+		path="${OPEN_LIST[$((pick - 1))]}"
+		open_in_file_manager "$path" || true
+	done
 }
 
 sum_files_root() {
@@ -276,6 +418,12 @@ collect_doc_traces() {
 	fi
 	add_dir_trace "WPS 缓存" "$home/.local/share/Kingsoft/office6/cache" "$skip_wps"
 	add_dir_trace "WPS 临时文件" "$home/.local/share/Kingsoft/tmp" "$skip_wps"
+	add_dir_trace "文件名索引" "$home/.cache/tracker"
+	add_dir_trace "文件名索引" "$home/.cache/tracker3"
+	add_dir_trace "文件名索引" "$home/.cache/localsearch"
+	add_dir_trace "文件名索引" "$home/.local/share/tracker"
+	add_dir_trace "文件名索引" "$home/.local/share/tracker3"
+	add_dir_trace "文件名索引" "$home/.local/share/localsearch"
 
 	LO_XCU="$home/.config/libreoffice/4/user/registrymodifications.xcu"
 	LO_HIST="$(count_lo_history "$LO_XCU")"
@@ -327,6 +475,15 @@ session_detail() {
 		;;
 	lastlog)
 		printf '%s' "只有最后一次，有时间。只清当前用户这一格。"
+		;;
+	journal)
+		printf '%s 条。写在 systemd 日志里，不能按条删，清这一项会清掉系统日志。' "$lines"
+		;;
+	dmesg)
+		printf '%s 条。这是当前这次开机的内核缓冲。' "$lines"
+		;;
+	devlog)
+		printf '%s 条。只能整份去掉这些行。' "$lines"
 		;;
 	*)
 		if [[ "$timed" -gt 0 && "$timed" -eq "$lines" ]]; then
@@ -427,6 +584,100 @@ collect_session() {
 				/var/log/lastlog "$skip" "$why" "$bytes" lastlog 1
 		fi
 	fi
+	collect_devices
+}
+
+count_lines_sudo() {
+	local n
+	n="$(run_sudo "$@" 2>/dev/null | wc -l)"
+	n="${n// /}"
+	[[ "$n" =~ ^[0-9]+$ ]] || n=0
+	printf '%s' "$n"
+}
+
+usb_product_summary() {
+	local text
+	text="$(run_sudo journalctl -k --no-pager -q -o cat -g 'Product:' 2>/dev/null \
+		| sed 's/.*Product: //' \
+		| awk 'NF && !seen[$0]++ { if (n++) printf "、"; printf "%s", $0; if (n>=16) exit }')"
+	printf '%s' "$text"
+}
+
+journal_disk_bytes() {
+	local n
+	n="$(run_sudo du -sb /var/log/journal /run/log/journal 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+	[[ "$n" =~ ^[0-9]+$ ]] || n=0
+	printf '%s' "$n"
+}
+
+count_text_device_lines() {
+	local n=0 f c
+	for f in "$@"; do
+		[[ -e "$f" ]] || continue
+		c="$(run_sudo grep -c -iE 'usb|udisks|Mass Storage|/media/' -- "$f" 2>/dev/null || true)"
+		[[ "$c" =~ ^[0-9]+$ ]] || c=0
+		n=$((n + c))
+	done
+	printf '%s' "$n"
+}
+
+collect_devices() {
+	local skip why n bytes products detail f
+	if [[ "$CAN_CUPS" -eq 1 ]]; then
+		skip=0
+		why=""
+	else
+		add_session device-need-sudo "设备插拔记录" "USB、磁盘挂载写在系统日志里，要 sudo 才能看和清。" \
+			"systemd 日志" 1 "没有 sudo，清不了" 0 journal 0
+		return
+	fi
+
+	n="$(count_lines_sudo journalctl -k --no-pager -q -o cat -g 'usb|USB|usb-storage|Mass Storage|USB disconnect|New USB device')"
+	if [[ "$n" -gt 0 ]]; then
+		products="$(usb_product_summary)"
+		detail="$(session_detail "$n" 0 journal)"
+		[[ -n "$products" ]] && detail="${detail} 出现过：${products}。"
+		bytes="$(journal_disk_bytes)"
+		add_session usb-journal "USB 插拔记录" "$detail" "systemd 内核日志" "$skip" "$why" "$bytes" journal 0
+	fi
+
+	n="$(count_lines_sudo journalctl -u udisks2 --no-pager -q -o cat -g 'Mounted |Unmounted |Cleaning up mount point|/media/')"
+	if [[ "$n" -gt 0 ]]; then
+		add_session mount-journal "磁盘挂载记录" "$(session_detail "$n" 0 journal)" \
+			"udisks2 日志" "$skip" "$why" 0 journal 0
+	fi
+
+	n="$(run_sudo dmesg 2>/dev/null | grep -c -iE 'usb|udisks|Mass Storage|Attached SCSI' || true)"
+	[[ "$n" =~ ^[0-9]+$ ]] || n=0
+	if [[ "$n" -gt 0 ]]; then
+		add_session dmesg-usb "当前内核缓冲里的插拔" "$(session_detail "$n" 0 dmesg)" \
+			"dmesg" "$skip" "$why" 0 dmesg 0
+	fi
+
+	n="$(count_text_device_lines /var/log/boot.log /var/log/boot.log.1 /var/log/boot.log.2 /var/log/boot.log.3 /var/log/boot.log.4 /var/log/boot.log.5 /var/log/boot.log.6 /var/log/boot.log.7)"
+	if [[ "$n" -gt 0 ]]; then
+		bytes=0
+		for f in /var/log/boot.log /var/log/boot.log.*; do
+			[[ -f "$f" ]] || continue
+			bytes=$((bytes + $(run_sudo stat -c '%s' -- "$f" 2>/dev/null || echo 0)))
+		done
+		add_session boot-device "开机日志里的设备记录" "$(session_detail "$n" 0 devlog)" \
+			"/var/log/boot.log" "$skip" "$why" "$bytes" devlog 0
+	fi
+
+	n="$(count_text_device_lines /var/log/kern.log /var/log/kern.log.1 /var/log/syslog /var/log/syslog.1 /var/log/messages /var/log/daemon.log /var/log/user.log)"
+	if [[ "$n" -gt 0 ]]; then
+		add_session syslog-device "系统文本日志里的插拔" "$(session_detail "$n" 0 devlog)" \
+			"/var/log/kern.log" "$skip" "$why" 0 devlog 0
+	fi
+
+	if [[ -d /var/log/usbguard ]]; then
+		n="$(count_lines_sudo find /var/log/usbguard -type f)"
+		if [[ "$n" -gt 0 ]]; then
+			add_session usbguard-log "USBGuard 记录" "$(session_detail "$n" 0 devlog)" \
+				"/var/log/usbguard" "$skip" "$why" 0 rootdir 0
+		fi
+	fi
 }
 
 add_handoff() {
@@ -500,7 +751,9 @@ print_session() {
 		echo "没有发现命令记录、SSH 主机名单或登录记录。"
 	fi
 	echo "命令记录按天，只在文件里真有逐条时间时才做。没有时间的，选了日期也不会整份删。"
-	echo "不碰 SSH 私钥和 authorized_keys。systemd 日志不在这里删。"
+	echo "不碰 SSH 私钥和 authorized_keys。"
+	echo "设备插拔写在 systemd 日志里。日志不能按条删，清插拔会清掉系统日志。要 sudo。"
+	echo "没有保密虚拟机时，本机处理完文件后清这些，是底线做法。"
 	echo
 	echo "部分使用记录"
 	if ! print_tab_items handoff; then
@@ -525,10 +778,6 @@ scan() {
 	{ read -r LO_N; read -r LO_B; } < <(sum_files "$LO_DIR")
 	RECENT_N="$(count_recent_keys "$OFFICE_CONF")"
 	[[ "$RECENT_N" =~ ^[0-9]+$ ]] || RECENT_N=0
-
-	if ensure_sudo; then
-		CAN_CUPS=1
-	fi
 
 	if [[ "$CAN_CUPS" -eq 1 ]]; then
 		{ read -r CUPS_N; read -r CUPS_B; } < <(sum_files_root /var/spool/cups)
@@ -588,20 +837,21 @@ print_plan() {
 	if [[ "$WPS_RUNNING" -eq 1 ]]; then
 		warn "WPS 还开着。这次不动最近文件名、缓存和临时文件，退出后再运行，否则会被写回去。"
 	fi
-	echo "打印机任务      ${CUPS_N} 个文件，$(human_bytes "$CUPS_B")"
-	echo "打印机日志      ${LOG_N} 个文件，$(human_bytes "$LOG_B")"
-	if [[ "$CAN_CUPS" -eq 0 && $((CUPS_N + LOG_N)) -gt 0 ]]; then
-		echo "  这两项在 /var/spool/cups 和 /var/log/cups，这次跳过。"
-		echo "  要一起清: sudo $0"
-	elif [[ "$CAN_CUPS" -eq 0 ]] && ! sudo -n true 2>/dev/null; then
-		echo "  当前看不了 /var/spool/cups 和 /var/log/cups。"
-		echo "  要清打印机痕迹: sudo $0"
+	if [[ "$CAN_CUPS" -eq 1 ]]; then
+		echo "打印机任务      ${CUPS_N} 个文件，$(human_bytes "$CUPS_B")"
+		echo "打印机日志      ${LOG_N} 个文件，$(human_bytes "$LOG_B")"
+	else
+		echo "打印机任务      这次看不了"
+		echo "打印机日志      这次看不了"
+		echo "  要用 sudo 运行才能检查和清理系统痕迹。"
 	fi
 	print_doc_traces
 	print_session
 	echo
 	echo "不碰这些：WPS 云文档、模板、百度网盘里已经下载的文件、打印成 PDF 的 ~/PDF、SSH 私钥、Chrome 书签文件。"
 	echo "最近名单是改配置，不覆盖文件。要删的文件可选直接删除，或先覆盖再删除。"
+	echo "文件名索引清掉后，桌面搜索会重建。里面记过的旧文件名会没。"
+	echo "要查看某个路径，用文件管理器打开。系统目录会用管理员权限打开。"
 }
 
 print_doc_traces() {
@@ -681,7 +931,7 @@ choose_mode() {
 		command -v shred >/dev/null 2>&1 || die "选了粉碎，但找不到 shred。"
 		[[ "$PASSES" =~ ^[1-9][0-9]*$ ]] || die "覆盖遍数必须是正整数。"
 		if [[ "$PASSES_SET" -eq 0 && -t 0 ]]; then
-			read -r -p "覆盖几遍？直接回车是 1: " typed || return 1
+			read -r -p "覆盖几遍？直接回车是 30: " typed || return 1
 			if [[ -n "$typed" ]]; then
 				[[ "$typed" =~ ^[1-9][0-9]*$ ]] || die "覆盖遍数必须是正整数。"
 				PASSES="$typed"
@@ -1009,10 +1259,16 @@ choose_gui() {
 	items="$(mktemp)"
 	result="$(mktemp)"
 	geom="$(owner_home)/.config/privacy-traces.geom"
+	SCRIPT_PATH="$(readlink -f -- "$0")"
 	write_items_tsv "$items"
-	/usr/bin/python3 - "$items" "$result" "$geom" "$MODE" "$PASSES" <<'PY'
-import os, sys
-items_path, result_path, geom_path, preset_mode, preset_passes = sys.argv[1:6]
+	/usr/bin/python3 - "$items" "$result" "$geom" "$MODE" "$PASSES" "$SCRIPT_PATH" <<'PY'
+import os, sys, subprocess
+items_path, result_path, geom_path, preset_mode, preset_passes, script_path = sys.argv[1:7]
+
+def open_trace_path(path):
+    if not path:
+        return
+    subprocess.Popen([script_path, "--open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def load_rows():
     rows = []
@@ -1041,15 +1297,23 @@ def load_rows():
             })
     return rows
 
+def screen_limit():
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return 1280, 800
+    return max(480, screen.get_width() - 80), max(360, screen.get_height() - 80)
+
 def load_window_size():
+    max_w, max_h = screen_limit()
     try:
         text = open(geom_path, encoding="utf-8").read().split()
         width, height = int(text[0]), int(text[1])
     except (OSError, ValueError, IndexError):
-        return 720, 640
+        width, height = 720, 640
     if width < 480 or height < 360:
-        return 720, 640
-    return width, height
+        width, height = 720, 640
+    # 以前路径不换行，窗口会被撑得很宽。打开时不要沿用那种宽度。
+    return min(width, max_w, 960), min(height, max_h)
 
 def save_window_size(width, height):
     if width < 480 or height < 360:
@@ -1114,6 +1378,13 @@ def group_of(row):
         "wtmp": "登录记录",
         "btmp": "登录记录",
         "lastlog": "登录记录",
+        "usb-journal": "设备插拔",
+        "mount-journal": "设备插拔",
+        "dmesg-usb": "设备插拔",
+        "boot-device": "设备插拔",
+        "syslog-device": "设备插拔",
+        "usbguard-log": "设备插拔",
+        "device-need-sudo": "设备插拔",
     }
     if row["id"] in named:
         return named[row["id"]]
@@ -1145,6 +1416,14 @@ def group_of(row):
         ("gedit", "最近打开"),
         ("回收站", "回收站和缩略图"),
         ("缩略图", "回收站和缩略图"),
+        ("文件名索引", "文件名索引"),
+        ("USB", "设备插拔"),
+        ("磁盘挂载", "设备插拔"),
+        ("当前内核缓冲", "设备插拔"),
+        ("开机日志", "设备插拔"),
+        ("系统文本日志", "设备插拔"),
+        ("USBGuard", "设备插拔"),
+        ("设备插拔", "设备插拔"),
     )
     for prefix, name in rules:
         if label.startswith(prefix):
@@ -1173,6 +1452,7 @@ class Chooser(Gtk.Window):
         self._closing = False
         self.checks = []
         self.set_default_size(*load_window_size())
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.connect("configure-event", self.on_configure)
         self.connect("delete-event", self.on_delete)
@@ -1181,7 +1461,7 @@ class Chooser(Gtk.Window):
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         header.set_title("痕迹清理")
-        header.set_subtitle("三个选项卡。滚轮只在三角形上展开或收起")
+        header.set_subtitle("点路径可打开。窗口可以缩小")
         pick_all = Gtk.Button.new_with_label("全选")
         pick_none = Gtk.Button.new_with_label("全不选")
         pick_all.set_tooltip_text("只选当前这一页里能清的")
@@ -1218,9 +1498,9 @@ class Chooser(Gtk.Window):
             self.shred_mode.set_active(True)
         self.passes = Gtk.SpinButton.new_with_range(1, 99, 1)
         try:
-            self.passes.set_value(int(preset_passes or "1"))
+            self.passes.set_value(int(preset_passes or "30"))
         except ValueError:
-            self.passes.set_value(1)
+            self.passes.set_value(30)
         self.passes.set_numeric(True)
         passes_label = Gtk.Label(label="覆盖遍数")
         mode_box.pack_start(self.delete_mode, False, False, 0)
@@ -1274,14 +1554,15 @@ class Chooser(Gtk.Window):
         box.pack_start(scroll, True, True, 0)
         note = Gtk.Label(xalign=0)
         note.set_line_wrap(True)
-        note.set_max_width_chars(72)
+        note.set_max_width_chars(36)
+        note.set_xalign(0)
         note.get_style_context().add_class("dim-label")
         if page == 0:
-            note.set_text("滚轮放在三角形上：向上展开，向下收起。标题上的勾选这一组。展开后左边有引导线，可以单选；按住 Shift 再点，会连上两点之间。灰色的这次清不了。")
+            note.set_text("滚轮放在三角形上：向上展开，向下收起。标题上的勾选这一组。展开后左边有引导线，可以单选；按住 Shift 再点，会连上两点之间。灰色的这次清不了。点路径可以用文件管理器打开。系统目录会用管理员权限打开。文件名索引清掉后，桌面搜索会重建。")
         elif page == 1:
-            note.set_text("能不能按天，要看记录里有没有时间。zsh 开了扩展历史，一条才是「:时间:用时;命令」。bash 设了 HISTTIMEFORMAT，一条前面才有一行 #时间。没有时间的只能选「全部」整份清；选了今天或最近几天，这些项会变灰，避免把整份当成今天删掉。登录记录按条带时间，只清当前用户。known_hosts 没有日期。私钥和 authorized_keys 不动。开着的终端退出时可能把命令写回去。systemd 日志不在这里删。")
+            note.set_text("能不能按天，要看记录里有没有时间。zsh 开了扩展历史，一条才是「:时间:用时;命令」。bash 设了 HISTTIMEFORMAT，一条前面才有一行 #时间。没有时间的只能选「全部」整份清；选了今天或最近几天，这些项会变灰，避免把整份当成今天删掉。登录记录按条带时间，只清当前用户。known_hosts 没有日期。私钥和 authorized_keys 不动。开着的终端退出时可能把命令写回去。设备插拔写在 systemd 日志里，不能按条删；清插拔会清掉系统日志，要 sudo。没有保密虚拟机时，本机处理完文件后清这一页，是底线做法。")
         else:
-            note.set_text("这一页是交给下一位同事时还会留下的个人痕迹。默认都不勾。聊天、邮件、剪贴板和密码勾了就是删掉本体。文档、网盘里已经下载的文件、SSH 私钥、Chrome 书签文件不在这里。Firefox 的历史和书签在同一个库里。")
+            note.set_text("这一页是交给下一位同事时还会留下的个人痕迹。默认都不勾。聊天、邮件、剪贴板和密码勾了就是删掉本体。文档、网盘里已经下载的文件、SSH 私钥、Chrome 书签文件不在这里。Firefox 的历史和书签在同一个库里。最近访问位置里会有 U 盘卷名和手机型号。没有保密虚拟机时，这一项也要看。")
         box.pack_start(note, False, False, 0)
         return box
 
@@ -1293,8 +1574,12 @@ class Chooser(Gtk.Window):
         arrow = Gtk.Label(label="▸")
         title = Gtk.Button.new_with_label("%s    %d 项    %s" % (name, len(members), human_bytes(total)))
         title.set_relief(Gtk.ReliefStyle.NONE)
-        title.set_halign(Gtk.Align.START)
+        title.set_halign(Gtk.Align.FILL)
         title.set_hexpand(True)
+        title_label = title.get_child()
+        if isinstance(title_label, Gtk.Label):
+            title_label.set_ellipsize(Pango.EllipsizeMode.END)
+            title_label.set_xalign(0)
         revealer = Gtk.Revealer()
         revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         revealer.set_reveal_child(False)
@@ -1315,7 +1600,13 @@ class Chooser(Gtk.Window):
         group_check.kids = []
         for row in members:
             check = Gtk.CheckButton.new_with_label("%s    %s" % (row["label"], row["detail"]))
-            check.set_halign(Gtk.Align.START)
+            check.set_halign(Gtk.Align.FILL)
+            check.set_hexpand(True)
+            check_label = check.get_child()
+            if isinstance(check_label, Gtk.Label):
+                check_label.set_line_wrap(True)
+                check_label.set_xalign(0)
+                check_label.set_max_width_chars(28)
             check.item_id = row["id"]
             check.item_label = row["label"]
             check.group_check = group_check
@@ -1331,15 +1622,24 @@ class Chooser(Gtk.Window):
             branch = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             branch.get_style_context().add_class("trace-branch")
             branch.pack_start(check, False, False, 0)
-            path = Gtk.Label(xalign=0)
-            path.set_margin_start(28)
-            path.set_ellipsize(Pango.EllipsizeMode.END)
-            path.set_text(row["path"])
-            path.get_style_context().add_class("dim-label")
-            branch.pack_start(path, False, False, 0)
+            path = Gtk.Button.new_with_label(row["path"])
+            path.set_relief(Gtk.ReliefStyle.NONE)
+            path.set_halign(Gtk.Align.FILL)
+            path.set_hexpand(True)
+            path.set_margin_start(22)
+            path.set_tooltip_text(row["path"] + "\n用文件管理器打开。系统目录会用管理员权限打开。")
+            path_label = path.get_child()
+            if isinstance(path_label, Gtk.Label):
+                path_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                path_label.set_xalign(0)
+                path_label.set_max_width_chars(24)
+            path.connect("clicked", lambda _btn, p=row["path"]: open_trace_path(p))
+            branch.pack_start(path, True, True, 0)
             if row["skip"] and row["why"]:
                 why = Gtk.Label(xalign=0)
                 why.set_margin_start(28)
+                why.set_line_wrap(True)
+                why.set_max_width_chars(28)
                 why.set_text(row["why"])
                 why.get_style_context().add_class("dim-label")
                 branch.pack_start(why, False, False, 0)
@@ -1499,6 +1799,9 @@ class Chooser(Gtk.Window):
             hist = ("zsh-history", "zsh-history2", "bash-history", "fish-history", "less-history")
             if any(check.item_id in hist for check in chosen):
                 extra.append("开着的终端退出时可能把命令写回去，清之前先关掉那些终端。")
+            devices = ("usb-journal", "mount-journal", "dmesg-usb", "boot-device", "syslog-device", "usbguard-log")
+            if any(check.item_id in devices for check in chosen):
+                extra.append("设备插拔写在系统日志里，不能只删那几行。清这些项会清掉系统日志和当前内核缓冲。")
         if any(check.item_id in ("wps-recent", "lo-recent") for check in chosen):
             extra.append("最近名单会留下配置备份。")
         dialog = Gtk.MessageDialog(
@@ -1586,6 +1889,7 @@ choose_terminal() {
 	local -a shown=()
 	echo "图形窗口打不开。输入编号，空格或逗号分开。1-5 表示从 1 到 5。a 表示当前能清的全部。直接回车取消。"
 	echo "登录和命令在同一份编号里。没有逐条时间的，选了日期也不会整份删。"
+	echo "要先看路径，输入 o 再输入打开编号，例如 o 3。系统目录会用管理员权限打开。"
 	echo
 	for i in "${!ITEM_ID[@]}"; do
 		if [[ "${ITEM_SKIP[i]}" -eq 1 ]]; then
@@ -1598,8 +1902,23 @@ choose_terminal() {
 		echo "    ${ITEM_PATH[i]}"
 	done
 	echo
-	read -r -p "要清的编号: " pick || return 2
-	[[ -n "$pick" ]] || return 2
+	while true; do
+		read -r -p "要清的编号: " pick || return 2
+		[[ -n "$pick" ]] || return 2
+		if [[ "$pick" == o\ * || "$pick" == O\ * ]]; then
+			idx="${pick#* }"
+			[[ "$idx" =~ ^[1-9][0-9]*$ ]] || { warn "打开编号写错了。"; continue; }
+			(( idx >= 1 && idx <= ${#shown[@]} )) || { warn "没有这个编号。"; continue; }
+			for i in "${!ITEM_ID[@]}"; do
+				if [[ "${ITEM_ID[i]}" == "${shown[$((idx - 1))]}" ]]; then
+					open_in_file_manager "${ITEM_PATH[i]}" || true
+					break
+				fi
+			done
+			continue
+		fi
+		break
+	done
 	SELECTED=()
 	if [[ "$pick" == "a" || "$pick" == "A" ]]; then
 		SELECTED=("${shown[@]}")
@@ -1633,7 +1952,7 @@ choose_terminal() {
 		if confirm "先覆盖再删除？"; then
 			MODE="shred"
 			if [[ "$PASSES_SET" -eq 0 ]]; then
-				read -r -p "覆盖几遍？直接回车是 1: " typed || return 2
+				read -r -p "覆盖几遍？直接回车是 30: " typed || return 2
 				if [[ -n "$typed" ]]; then
 					[[ "$typed" =~ ^[1-9][0-9]*$ ]] || die "覆盖遍数必须是正整数。"
 					PASSES="$typed"
@@ -1923,6 +2242,95 @@ PY
 	fi
 }
 
+wipe_one_root_file() {
+	local f="$1"
+	[[ -f "$f" && ! -L "$f" ]] || return 0
+	if [[ "$MODE" == "shred" ]]; then
+		run_sudo shred -n "$PASSES" -u -- "$f" || run_sudo rm -f -- "$f" || return 1
+	else
+		run_sudo rm -f -- "$f" || return 1
+	fi
+}
+
+clean_system_journal() {
+	local label="$1" f
+	[[ "$CAN_CUPS" -eq 1 ]] || { warn "没有 sudo，清不了 $label"; return 1; }
+	if [[ "$SCOPE" != "all" ]]; then
+		warn "$label 不能按天删。系统日志不能按条去掉插拔记录。"
+		return 1
+	fi
+	if [[ "$JOURNAL_CLEANED" -eq 1 ]]; then
+		log "$label：系统日志这次已经清过。"
+		return 0
+	fi
+	run_sudo journalctl --rotate >/dev/null 2>&1 || true
+	while IFS= read -r -d '' f; do
+		wipe_one_root_file "$f" || { warn "没能清掉 $f"; return 1; }
+	done < <(run_sudo find /var/log/journal /run/log/journal -type f \( -name '*.journal' -o -name '*.journal~' \) -print0 2>/dev/null)
+	run_sudo systemctl restart systemd-journald >/dev/null 2>&1 || {
+		warn "系统日志文件清了，但 journald 没能重新起来。"
+		return 1
+	}
+	JOURNAL_CLEANED=1
+	log "已清掉系统日志。$label 写在里面，不能只删那几行。"
+}
+
+clean_dmesg_usb() {
+	local label="$1"
+	[[ "$CAN_CUPS" -eq 1 ]] || { warn "没有 sudo，清不了 $label"; return 1; }
+	if [[ "$SCOPE" != "all" ]]; then
+		warn "$label 只能整份清。"
+		return 1
+	fi
+	run_sudo dmesg -C >/dev/null 2>&1 || { warn "没能清 $label"; return 1; }
+	log "已清掉 $label"
+}
+
+filter_device_text() {
+	local label="$1"
+	shift
+	local f removed
+	[[ "$CAN_CUPS" -eq 1 ]] || { warn "没有 sudo，清不了 $label"; return 1; }
+	if [[ "$SCOPE" != "all" ]]; then
+		warn "$label 只能整份去掉这些行。"
+		return 1
+	fi
+	for f in "$@"; do
+		[[ -f "$f" && ! -L "$f" ]] || continue
+		removed="$(run_sudo python3 - "$f" "$MODE" "$PASSES" <<'PY'
+import os, sys, re
+path, mode, passes = sys.argv[1:4]
+passes = max(1, int(passes))
+pat = re.compile(rb"usb|udisks|Mass Storage|/media/", re.I)
+data = open(path, "rb").read()
+lines = data.splitlines(keepends=True)
+kept = [raw for raw in lines if not pat.search(raw)]
+removed = len(lines) - len(kept)
+print(removed)
+if removed == 0:
+    raise SystemExit(0)
+kept_b = b"".join(kept)
+with open(path, "r+b") as handle:
+    if mode == "shred":
+        for _ in range(passes):
+            handle.seek(0)
+            handle.write(os.urandom(len(data)))
+            handle.flush()
+            os.fsync(handle.fileno())
+    handle.seek(0)
+    handle.write(kept_b)
+    handle.truncate(len(kept_b))
+    handle.flush()
+    os.fsync(handle.fileno())
+PY
+)" || { warn "没能改 $f"; return 1; }
+		if [[ "${removed:-0}" -gt 0 ]]; then
+			log "$f：去掉 ${removed} 条设备记录"
+		fi
+	done
+	log "已处理 $label"
+}
+
 apply_session() {
 	local id="$1" i kind
 	for i in "${!SESSION_ID[@]}"; do
@@ -1950,12 +2358,32 @@ apply_session() {
 			filter_login "${SESSION_PATH[i]}" "$kind" "${SESSION_LABEL[i]}"
 			return $?
 			;;
+		journal)
+			clean_system_journal "${SESSION_LABEL[i]}"
+			return $?
+			;;
+		dmesg)
+			clean_dmesg_usb "${SESSION_LABEL[i]}"
+			return $?
+			;;
+		devlog)
+			if [[ "$id" == "boot-device" ]]; then
+				filter_device_text "${SESSION_LABEL[i]}" /var/log/boot.log /var/log/boot.log.1 /var/log/boot.log.2 /var/log/boot.log.3 /var/log/boot.log.4 /var/log/boot.log.5 /var/log/boot.log.6 /var/log/boot.log.7
+			else
+				filter_device_text "${SESSION_LABEL[i]}" /var/log/kern.log /var/log/kern.log.1 /var/log/syslog /var/log/syslog.1 /var/log/messages /var/log/daemon.log /var/log/user.log
+			fi
+			return $?
+			;;
 		file)
 			remove_file "${SESSION_PATH[i]}" "${SESSION_LABEL[i]}"
 			return $?
 			;;
 		dir)
 			remove_tree "${SESSION_PATH[i]}" "${SESSION_LABEL[i]}"
+			return $?
+			;;
+		rootdir)
+			remove_tree "${SESSION_PATH[i]}" "${SESSION_LABEL[i]}" 1
 			return $?
 			;;
 		*)
@@ -2001,9 +2429,18 @@ apply_selected() {
 
 usage() {
 	cat <<EOF
-用法: $(basename "$0") [--check] [--shred] [--passes 遍数] [--undo]
+用法: sudo $(basename "$0") [--check] [--shred] [--passes 遍数] [--delete] [--open 路径] [--undo]
 
-直接运行会打开窗口，有三页。同一软件折成一组，标题上的勾选这一组。
+推荐用 sudo 运行。这时会同时检查当前用户和系统痕迹。
+没有 sudo 也能运行，但只能清当前用户，打印机、登录记录、设备插拔会跳过。
+
+直接运行是交互：先列出痕迹，再勾选，再问直接删除还是先覆盖再删除。
+覆盖遍数直接回车是 30。
+--check 只列出，不删。列出后可以输入编号，用文件管理器打开路径。
+--open 路径：直接打开这个路径。系统目录会用管理员权限打开。
+窗口里点路径也可以打开。
+
+有图形界面时会打开窗口，有三页。同一软件折成一组，标题上的勾选这一组。
 顶栏的全选只作用于当前这一页。
 展开后可以单选；按住 Shift 再点，选中两点之间。
 滚轮只在三角形上：向上展开，向下收起。
@@ -2018,13 +2455,16 @@ usage() {
   Typora 未保存稿、备份、最近文件
   Cursor / Trae / VS Code / JetBrains 的本地历史
   百度网盘最近文件记录（已经下载的文件不动）
+  GNOME 文件名索引（tracker / localsearch）。清掉后搜索会重建
   打印机任务和 CUPS 日志（要 root）
 
 登录和命令这一页：
   bash、zsh、fish、less 的命令记录
   SSH 连过的主机（known_hosts）。没有日期，只能整份清
   成功登录、失败登录、最后一次登录（要 root，只清当前用户）
+  USB 插拔、磁盘挂载、当前内核缓冲、开机日志里的设备记录（要 root）
 命令记录只有文件里真有逐条时间才能按天。没有时间的，选了日期会变灰，不会整份删。
+设备插拔写在 systemd 日志里，不能按条删。清插拔会清掉系统日志。
 
 部分使用记录这一页（默认都不勾）：
   vim 打开记录、wget 访问过的站点、文件管理器记过的位置、剪贴板
@@ -2032,9 +2472,10 @@ usage() {
   Chrome 的浏览记录、网站登录、已存密码、自动填写（书签文件不动）
   Firefox 的历史和书签（在同一个库里）、网站登录、表单、已存密码
   微信、Telegram、QQ、Thunderbird、Evolution 的聊天或邮件本体
+  最近访问位置里会有 U 盘卷名和手机型号
 
 不碰 WPS 云文档、模板、打印成 PDF 的 ~/PDF、SSH 私钥、authorized_keys、Chrome 书签文件。
-systemd 日志不在这里删。
+没有保密虚拟机、文件只能在本机处理时，处理完跑这份脚本，是底线做法。
 窗口大小记在 ~/.config/privacy-traces.geom，删掉这个文件就回到默认大小。
 EOF
 }
@@ -2071,6 +2512,11 @@ parse_args() {
 			ASK_SHRED=1
 			MODE="shred"
 			;;
+		--open)
+			shift
+			[[ -n "${1:-}" ]] || die "--open 后面要跟路径。"
+			OPEN_PATH="$1"
+			;;
 		--apply|apply)
 			;;
 		*)
@@ -2091,22 +2537,27 @@ main() {
 	parse_args "$@"
 	check=$?
 	command -v python3 >/dev/null 2>&1 || die "找不到 python3。"
+	if [[ -n "$OPEN_PATH" ]]; then
+		open_in_file_manager "$OPEN_PATH"
+		exit $?
+	fi
+	announce_mode "$@"
 	scan
+	print_plan
 	if [[ "$check" -eq 1 ]]; then
-		print_plan
+		prompt_open_paths
 		exit 0
 	fi
 	build_items
 	if [[ "$(selectable_count)" -eq 0 ]]; then
-		print_plan
 		if [[ "$WPS_RUNNING" -eq 1 && "$RECENT_N" -gt 0 ]]; then
 			echo "WPS 的最近文件名还在。先退出 WPS，再运行一次。"
 		fi
 		if [[ "$LO_RUNNING" -eq 1 && "$LO_HIST" -gt 0 ]]; then
 			echo "LibreOffice 的最近文档还在。先退出 LibreOffice，再运行一次。"
 		fi
-		if [[ "$CAN_CUPS" -eq 0 && $((CUPS_N + LOG_N)) -gt 0 ]]; then
-			echo "打印机那两项要用 sudo 运行。"
+		if [[ "$CAN_CUPS" -eq 0 ]]; then
+			echo "系统痕迹这次没查。有 sudo 时请用: sudo $0"
 		fi
 		if ! pending_work; then
 			echo "没有要清的痕迹。"
