@@ -14,95 +14,305 @@ do
 done
 unset _office_notice _here
 
-# 选择压缩格式
-FORMAT=$(zenity --list --title="选择压缩格式" \
-    --radiolist --column "选择" --column "格式" \
-    TRUE "zip" FALSE "tar.xz" FALSE "7z" FALSE "rar" \
-    --height=300 --width=300)
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/office"
+CONF_FILE="$CONF_DIR/nautilus-pack"
+LAST_FORMAT="zip"
+LAST_ENCODING="UTF-8"
+LAST_MODE="separate"
 
-[ -z "$FORMAT" ] && exit 1
+notice() {
+  local kind="$1" title="$2" text="$3"
+  if command -v office_notice >/dev/null 2>&1; then
+    office_notice "$kind" "$title" "$text"
+  else
+    case "$kind" in
+      error) zenity --error --title="$title" --text="$text" --width=480 ;;
+      warning) zenity --warning --title="$title" --text="$text" --width=480 ;;
+      *) zenity --info --title="$title" --text="$text" --width=480 ;;
+    esac
+  fi
+}
 
-# 如果选择 zip，再弹窗选择编码
-if [ "$FORMAT" = "zip" ]; then
-    ENCODING=$(zenity --list --title="选择 zip 编码" \
-        --radiolist --column "选择" --column "编码" \
-        TRUE "UTF-8（推荐，适用于 7-Zip、Linux）" \
-        FALSE "GBK（兼容 Windows 自带解压）" \
-        --height=250 --width=400)
-    [ -z "$ENCODING" ] && exit 1
+load_last() {
+  local key value
+  [[ -f "$CONF_FILE" ]] || return 0
+  while IFS='=' read -r key value; do
+    case "$key" in
+      FORMAT) LAST_FORMAT="$value" ;;
+      ENCODING) LAST_ENCODING="$value" ;;
+      MODE) LAST_MODE="$value" ;;
+    esac
+  done < "$CONF_FILE"
+}
+
+save_last() {
+  mkdir -p "$CONF_DIR"
+  cat > "$CONF_FILE" <<EOF
+FORMAT=$FORMAT
+ENCODING=${ENCODING_KEY:-$LAST_ENCODING}
+MODE=$MODE
+EOF
+}
+
+radio_on() {
+  [[ "$1" == "$2" ]] && printf 'TRUE' || printf 'FALSE'
+}
+
+collect_paths() {
+  PATHS=()
+  local line
+  if [[ $# -gt 0 ]]; then
+    PATHS=("$@")
+    return
+  fi
+  [[ -n "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}" ]] || return
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && PATHS+=("$line")
+  done <<< "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+}
+
+archive_ext() {
+  case "$FORMAT" in
+    zip) printf 'zip' ;;
+    tar.xz) printf 'tar.xz' ;;
+    7z) printf '7z' ;;
+    rar) printf 'rar' ;;
+  esac
+}
+
+strip_archive_name() {
+  local name="$1"
+  name="${name%.zip}"
+  name="${name%.tar.xz}"
+  name="${name%.7z}"
+  name="${name%.rar}"
+  printf '%s' "$name"
+}
+
+need_rar() {
+  if ! command -v rar >/dev/null 2>&1; then
+    notice error "分别打成压缩包" "未安装 rar，请先安装后再试（例如 sudo apt install rar）"
+    exit 1
+  fi
+}
+
+need_convmv() {
+  if ! command -v convmv >/dev/null 2>&1; then
+    notice error "分别打成压缩包" "GBK 压缩需要 convmv。请先安装：sudo apt install convmv"
+    exit 1
+  fi
+}
+
+compress_one() {
+  local base="$1"
+  case "$FORMAT" in
+    zip)
+      if [[ "$ENCODING_KEY" == "UTF-8" ]]; then
+        zip -r -UN=UTF8 "${base}.zip" "$base"
+      else
+        compress_zip_gbk_one "$base"
+      fi
+      ;;
+    tar.xz) tar -cJf "${base}.tar.xz" "$base" ;;
+    7z) 7z a "${base}.7z" "$base" ;;
+    rar) rar a "${base}.rar" "$base" ;;
+  esac
+}
+
+compress_zip_gbk_one() {
+  local base="$1" tmp
+  tmp=$(mktemp -d)
+  cp -a "$base" "$tmp/"
+  (
+    cd "$tmp" || exit 1
+    convmv -f UTF-8 -t GBK -r --notest "$base" >/dev/null
+    zip -r "${OLDPWD}/${base}.zip" -- *
+  )
+  rm -rf "$tmp"
+}
+
+unique_bases() {
+  local -A seen=()
+  local item base
+  for item in "${PATHS[@]}"; do
+    base=$(basename "$item")
+    if [[ -n "${seen[$base]:-}" ]]; then
+      notice error "分别打成压缩包" "有重名：${base}\n一起打包时，选中的名字不能重复。"
+      exit 1
+    fi
+    seen[$base]=1
+  done
+}
+
+add_to_archive() {
+  local archive="$1" item="$2"
+  local dir base
+  dir=$(dirname "$item")
+  base=$(basename "$item")
+  case "$FORMAT" in
+    zip)
+      ( cd "$dir" && zip -r "$archive" "$base" )
+      ;;
+    tar.xz)
+      if [[ -f "$archive" ]]; then
+        tar -rJf "$archive" -C "$dir" "$base"
+      else
+        tar -cJf "$archive" -C "$dir" "$base"
+      fi
+      ;;
+    7z)
+      ( cd "$dir" && 7z a "$archive" "$base" )
+      ;;
+    rar)
+      ( cd "$dir" && rar a "$archive" "$base" )
+      ;;
+  esac
+}
+
+compress_together_utf8() {
+  local archive="$1"
+  local item dir base
+  local -a tar_args=()
+  rm -f "$archive"
+  if [[ "$FORMAT" == "tar.xz" ]]; then
+    for item in "${PATHS[@]}"; do
+      tar_args+=(-C "$(dirname "$item")" "$(basename "$item")")
+    done
+    tar -cJf "$archive" "${tar_args[@]}"
+    return
+  fi
+  for item in "${PATHS[@]}"; do
+    add_to_archive "$archive" "$item" || return 1
+  done
+}
+
+compress_together_gbk() {
+  local archive="$1"
+  local tmp item
+  tmp=$(mktemp -d)
+  for item in "${PATHS[@]}"; do
+    cp -a "$item" "$tmp/"
+  done
+  (
+    cd "$tmp" || exit 1
+    convmv -f UTF-8 -t GBK -r --notest -- * >/dev/null
+    zip -r "$archive" -- *
+  )
+  rm -rf "$tmp"
+}
+
+ask_overwrite() {
+  local archive="$1"
+  [[ -e "$archive" ]] || return 0
+  zenity --question --title="分别打成压缩包" \
+    --text="已经有这个文件：\n${archive}\n要覆盖吗？" \
+    --ok-label="覆盖" --cancel-label="取消" \
+    --width=520 || exit 1
+  rm -f "$archive"
+}
+
+load_last
+collect_paths "$@"
+
+if [[ ${#PATHS[@]} -eq 0 ]]; then
+  notice error "分别打成压缩包" "没有选中文件或文件夹。"
+  exit 1
 fi
 
-compress_zip_utf8() {
-    zip -r -UN=UTF8 "$1.zip" "$1"
-}
+FORMAT=$(zenity --list --title="选择压缩格式" \
+  --text="默认是上次选的格式。直接回车继续。" \
+  --radiolist --column "选择" --column "格式" \
+  "$(radio_on "$LAST_FORMAT" zip)" "zip" \
+  "$(radio_on "$LAST_FORMAT" tar.xz)" "tar.xz" \
+  "$(radio_on "$LAST_FORMAT" 7z)" "7z" \
+  "$(radio_on "$LAST_FORMAT" rar)" "rar" \
+  --ok-label="继续" --cancel-label="取消" \
+  --height=420 --width=560)
+[[ -n "$FORMAT" ]] || exit 1
 
-compress_zip_gbk() {
-    TMPNAME=$(mktemp -d)
-    cp -r "$1" "$TMPNAME/"
-    cd "$TMPNAME" || return
-    convmv -f UTF-8 -t GBK -r --notest "$1" >/dev/null
-    zip -r "${OLDPWD}/$1.zip" "$1"
-    cd "$OLDPWD" || return
-    rm -rf "$TMPNAME"
-}
+ENCODING_KEY="$LAST_ENCODING"
+if [[ "$FORMAT" == "zip" ]]; then
+  ENCODING=$(zenity --list --title="选择 zip 编码" \
+    --text="默认是上次选的编码。直接回车继续。" \
+    --radiolist --column "选择" --column "编码" \
+    "$(radio_on "$LAST_ENCODING" UTF-8)" "UTF-8（推荐，适用于 7-Zip、Linux）" \
+    "$(radio_on "$LAST_ENCODING" GBK)" "GBK（兼容 Windows 自带解压）" \
+    --ok-label="继续" --cancel-label="取消" \
+    --height=360 --width=680)
+  [[ -n "$ENCODING" ]] || exit 1
+  if [[ "$ENCODING" == *GBK* ]]; then
+    ENCODING_KEY="GBK"
+  else
+    ENCODING_KEY="UTF-8"
+  fi
+fi
 
-compress_tarxz() {
-    tar -cJf "$1.tar.xz" "$1"
-}
+MODE_LABEL=$(zenity --list --title="打包方式" \
+  --text="默认分开打包。也可以把选中的几项打成一个压缩包。" \
+  --radiolist --column "选择" --column "方式" \
+  TRUE "分别打包" \
+  FALSE "打包成一个" \
+  --ok-label="继续" --cancel-label="取消" \
+  --height=320 --width=560)
+[[ -n "$MODE_LABEL" ]] || exit 1
+if [[ "$MODE_LABEL" == "打包成一个" ]]; then
+  MODE="together"
+else
+  MODE="separate"
+fi
 
-compress_7z() {
-    7z a "$1.7z" "$1"
-}
+if [[ "$FORMAT" == "rar" ]]; then
+  need_rar
+fi
+if [[ "$FORMAT" == "zip" && "$ENCODING_KEY" == "GBK" ]]; then
+  need_convmv
+fi
 
-compress_rar() {
-    if ! command -v rar >/dev/null 2>&1; then
-            if command -v office_notice >/dev/null 2>&1; then
-                office_notice error "分别打成压缩包" "未安装 rar，请先安装后再试（例如 sudo apt install rar）"
-            else
-                zenity --error --text="未安装 rar，请先安装后再试（例如 sudo apt install rar）"
-            fi
-        exit 1
-    fi
-    rar a "$1.rar" "$1"
-}
+save_last
 
-# 遍历用户选中的文件或文件夹
-for filepath in "$@"; do
-    dir=$(dirname "$filepath")
-    base=$(basename "$filepath")
-    cd "$dir" || continue
+if [[ "$MODE" == "together" ]]; then
+  unique_bases
+  first="${PATHS[0]}"
+  outdir=$(dirname "$first")
+  default_name=$(strip_archive_name "$(basename "$first")")
+  ARCHIVE_NAME=$(zenity --entry --title="压缩包名字" \
+    --text="默认用第一个的名字。直接回车继续，也可以改成别的名字。" \
+    --entry-text="$default_name" \
+    --ok-label="继续" --cancel-label="取消" \
+    --width=560)
+  # 取消才退出。清空后回车，仍用默认名字。
+  [[ $? -eq 0 ]] || exit 1
+  ARCHIVE_NAME=$(strip_archive_name "${ARCHIVE_NAME:-$default_name}")
+  [[ -n "$ARCHIVE_NAME" ]] || ARCHIVE_NAME="$default_name"
+  if [[ "$ARCHIVE_NAME" == *"/"* ]]; then
+    notice error "分别打成压缩包" "名字里不能有斜杠。"
+    exit 1
+  fi
+  archive="$(cd "$outdir" && pwd)/${ARCHIVE_NAME}.$(archive_ext)"
+  ask_overwrite "$archive"
+  if [[ "$FORMAT" == "zip" && "$ENCODING_KEY" == "GBK" ]]; then
+    compress_together_gbk "$archive" || {
+      notice error "分别打成压缩包" "打包失败。"
+      exit 1
+    }
+  else
+    compress_together_utf8 "$archive" || {
+      notice error "分别打成压缩包" "打包失败。"
+      exit 1
+    }
+  fi
+  notice info "分别打成压缩包" "已打成一个压缩包：\n${archive}"
+  exit 0
+fi
 
-    case "$FORMAT" in
-        zip)
-            if [[ "$ENCODING" == *UTF-8* ]]; then
-                compress_zip_utf8 "$base"
-            else
-                compress_zip_gbk "$base"
-            fi
-            ;;
-        tar.xz)
-            compress_tarxz "$base"
-            ;;
-        7z)
-            compress_7z "$base"
-            ;;
-        rar)
-            compress_rar "$base"
-            ;;
-        *)
-            if command -v office_notice >/dev/null 2>&1; then
-                office_notice error "分别打成压缩包" "不支持的格式：$FORMAT"
-            else
-                zenity --error --text="不支持的格式：$FORMAT"
-            fi
-            exit 1
-            ;;
-    esac
+for filepath in "${PATHS[@]}"; do
+  dir=$(dirname "$filepath")
+  base=$(basename "$filepath")
+  cd "$dir" || continue
+  compress_one "$base" || {
+    notice error "分别打成压缩包" "打包失败：${base}"
+    exit 1
+  }
 done
 
-if command -v office_notice >/dev/null 2>&1; then
-    office_notice info "分别打成压缩包" "压缩完成：共处理 $# 个文件/文件夹。"
-else
-    zenity --info --text="压缩完成：共处理 $# 个文件/文件夹。"
-fi
-
+notice info "分别打成压缩包" "压缩完成：共处理 ${#PATHS[@]} 个文件/文件夹。"

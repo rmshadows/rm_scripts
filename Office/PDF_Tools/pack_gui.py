@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""把 pdf_gui.py 打成当前系统的可执行文件。Windows 上得到 PDFTools.exe。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def main() -> None:
+    os.chdir(HERE)
+    try:
+        import PyInstaller  # noqa: F401
+    except ImportError:
+        print("打包需要 PyInstaller。先安装：")
+        print(f"  {sys.executable} -m pip install pyinstaller")
+        raise SystemExit(1)
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--windowed",
+        "--name",
+        "PDFTools",
+        "--paths",
+        HERE,
+        "pdf_gui.py",
+    ]
+    print(" ".join(cmd))
+    raise SystemExit(subprocess.call(cmd))
+
+
+if __name__ == "__main__":
+    main()

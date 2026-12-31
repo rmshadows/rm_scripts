@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""PDF 工具窗口。Windows / Linux 都能开。处理走 pdf_ops，不调用旧 exe。"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import traceback
+import webbrowser
+from pathlib import Path
+
+APP_TITLE = "PDF 工具"
+FUNCTIONS = (
+    ("merge", "合并 PDF"),
+    ("split", "拆成单页"),
+    ("rotate", "旋转"),
+    ("img2pdf", "图片转 PDF"),
+    ("pdf2img", "PDF 转图片"),
+)
+CONFIG_PATH = Path.home() / ".config" / "PDF_Tools" / "gui.json"
+ZOOM_MIN = 0.8
+ZOOM_MAX = 2.0
+ZOOM_STEP = 0.1
+
+COLORS = {
+    "bg": "#eef2f6",
+    "panel": "#ffffff",
+    "sidebar": "#f8fafc",
+    "line": "#d5dee7",
+    "text": "#1f2933",
+    "muted": "#5b6770",
+    "accent": "#2563eb",
+    "accent_hover": "#1d4ed8",
+    "accent_text": "#ffffff",
+    "nav": "#e8eef6",
+    "nav_active": "#dbe7fb",
+    "log_bg": "#f8fafc",
+    "danger": "#b42318",
+}
+
+
+def _linux_tk_looks_limited() -> bool:
+    import tkinter as tk
+    from tkinter import font as tkfont
+
+    root = tk.Tk()
+    root.withdraw()
+    families = set(tkfont.families())
+    default = tkfont.nametofont("TkDefaultFont").actual().get("family", "")
+    root.destroy()
+    if len(families) < 200:
+        return True
+    if str(default).lower() in {"helvetica", "fixed", "clean"}:
+        return True
+    return False
+
+
+def _site_paths() -> list[str]:
+    paths = []
+    for item in sys.path:
+        if item and ("site-packages" in item or "dist-packages" in item):
+            paths.append(item)
+    return paths
+
+
+def ensure_modern_tk() -> None:
+    """conda 自带的 Tk 常常没有 Xft，中文字会变成又小又糊的点阵字。"""
+    if os.environ.get("PDFTOOLS_TK_REEXEC") == "1":
+        return
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        limited = _linux_tk_looks_limited()
+    except Exception:
+        return
+    if not limited:
+        return
+    for candidate in ("/usr/bin/python3", "/usr/bin/python3.13"):
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        env = os.environ.copy()
+        extra = _site_paths()
+        here = os.path.dirname(os.path.abspath(__file__))
+        extra.append(here)
+        if env.get("PYTHONPATH"):
+            extra.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(extra)
+        env["PDFTOOLS_TK_REEXEC"] = "1"
+        os.execve(candidate, [candidate, os.path.abspath(__file__), *sys.argv[1:]], env)
+
+
+def enable_windows_dpi() -> None:
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        from ctypes import windll
+
+        windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            from ctypes import windll
+
+            windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def read_system_dpi(root) -> float:
+    if sys.platform.startswith("win"):
+        try:
+            from ctypes import windll
+
+            dpi = windll.user32.GetDpiForWindow(root.winfo_id())
+            if dpi:
+                return float(dpi)
+        except Exception:
+            pass
+        try:
+            return float(root.winfo_fpixels("1i"))
+        except Exception:
+            return 96.0
+
+    if sys.platform == "darwin":
+        try:
+            return float(root.winfo_fpixels("1i"))
+        except Exception:
+            return 96.0
+
+    try:
+        out = subprocess.check_output(["xrdb", "-query"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if line.lower().startswith("xft.dpi:"):
+                return float(line.split(":", 1)[1].strip())
+    except Exception:
+        pass
+    try:
+        factor = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return 96.0 * float(factor)
+    except Exception:
+        pass
+    try:
+        pixels = float(root.winfo_fpixels("1i"))
+        if pixels >= 72:
+            return pixels
+    except Exception:
+        pass
+    return 96.0
+
+
+def load_user_zoom() -> float:
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        zoom = float(data.get("zoom", 1.0))
+        return min(ZOOM_MAX, max(ZOOM_MIN, zoom))
+    except Exception:
+        return 1.0
+
+
+def save_user_zoom(zoom: float) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps({"zoom": zoom}, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def pick_font_family(root) -> str:
+    from tkinter import font as tkfont
+
+    available = set(tkfont.families())
+    candidates = []
+    if sys.platform.startswith("win"):
+        candidates = ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC"]
+    elif sys.platform == "darwin":
+        candidates = ["PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Helvetica Neue"]
+    else:
+        candidates = [
+            "Noto Sans CJK SC",
+            "Noto Sans CJK TC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+            "Noto Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ]
+    for name in candidates:
+        if name in available:
+            return name
+    return tkfont.nametofont("TkDefaultFont").actual().get("family", "TkDefaultFont")
+
+
+# Late imports so ensure_modern_tk() can re-exec first when launched as a script.
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+
+import pdf_ops
+
+
+class PdfGui(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(APP_TITLE)
+        self.busy = False
+        self.user_zoom = load_user_zoom()
+        self.system_dpi = read_system_dpi(self)
+        self.font_family = pick_font_family(self)
+        self._resize_job = None
+
+        self.func = tk.StringVar(value="merge")
+        self.input_path = tk.StringVar()
+        self.output_path = tk.StringVar()
+        self.pages = tk.StringVar()
+        self.dpi = tk.StringVar(value="300")
+        self.angle = tk.StringVar(value="270")
+        self.bookmark = tk.BooleanVar(value=False)
+        self._log_cache = ""
+
+        self._apply_metrics()
+        self._place_window()
+        self._build()
+        self.bind("<Configure>", self._on_resize)
+        self.bind_all("<Control-plus>", lambda e: self._change_zoom(ZOOM_STEP))
+        self.bind_all("<Control-equal>", lambda e: self._change_zoom(ZOOM_STEP))
+        self.bind_all("<Control-minus>", lambda e: self._change_zoom(-ZOOM_STEP))
+        self.bind_all("<Control-0>", lambda e: self._set_zoom(1.0))
+        self.bind_all("<Control-MouseWheel>", self._on_ctrl_wheel)
+        self.bind_all("<Control-Button-4>", lambda e: self._change_zoom(ZOOM_STEP))
+        self.bind_all("<Control-Button-5>", lambda e: self._change_zoom(-ZOOM_STEP))
+        self._refresh_fields()
+
+    @property
+    def ui_scale(self) -> float:
+        return max(0.85, (self.system_dpi / 96.0) * self.user_zoom)
+
+    def _px(self, value: float) -> int:
+        return max(1, int(round(value * self.ui_scale)))
+
+    def _pt(self, value: float) -> int:
+        return max(10, int(round(value * self.user_zoom)))
+
+    def _apply_metrics(self) -> None:
+        # Tk 的 scaling 是每点像素数：dpi / 72。
+        self.tk.call("tk", "scaling", self.system_dpi / 72.0)
+        self.ui_font = tkfont.Font(family=self.font_family, size=self._pt(12))
+        self.ui_font_bold = tkfont.Font(family=self.font_family, size=self._pt(12), weight="bold")
+        self.title_font = tkfont.Font(family=self.font_family, size=self._pt(16), weight="bold")
+        self.small_font = tkfont.Font(family=self.font_family, size=self._pt(11))
+        self.log_font = tkfont.Font(family=self.font_family, size=self._pt(11))
+        self.option_add("*Font", self.ui_font)
+        self.configure(bg=COLORS["bg"])
+        self._apply_style()
+
+    def _apply_style(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        pad_btn = (self._px(14), self._px(8))
+        style.configure(".", font=self.ui_font, background=COLORS["bg"], foreground=COLORS["text"])
+        style.configure("TFrame", background=COLORS["bg"])
+        style.configure("Panel.TFrame", background=COLORS["panel"])
+        style.configure("Sidebar.TFrame", background=COLORS["sidebar"])
+        style.configure("TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self.ui_font)
+        style.configure("Panel.TLabel", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
+        style.configure("Muted.TLabel", background=COLORS["panel"], foreground=COLORS["muted"], font=self.small_font)
+        style.configure("Title.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self.title_font)
+        style.configure("Sidebar.TLabel", background=COLORS["sidebar"], foreground=COLORS["muted"], font=self.small_font)
+        style.configure(
+            "TButton",
+            font=self.ui_font,
+            padding=pad_btn,
+            background=COLORS["panel"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["line"],
+            focusthickness=1,
+            focuscolor=COLORS["accent"],
+        )
+        style.map("TButton", background=[("active", COLORS["nav"]), ("disabled", COLORS["line"])])
+        style.configure(
+            "Accent.TButton",
+            font=self.ui_font_bold,
+            padding=pad_btn,
+            background=COLORS["accent"],
+            foreground=COLORS["accent_text"],
+            bordercolor=COLORS["accent"],
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", COLORS["accent_hover"]), ("disabled", "#93b4f5")],
+            foreground=[("disabled", "#f8fafc")],
+        )
+        style.configure(
+            "TEntry",
+            font=self.ui_font,
+            padding=self._px(6),
+            fieldbackground=COLORS["panel"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["line"],
+        )
+        style.configure(
+            "TCombobox",
+            font=self.ui_font,
+            padding=self._px(4),
+            fieldbackground=COLORS["panel"],
+            foreground=COLORS["text"],
+        )
+        style.configure("TCheckbutton", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
+        style.configure("TLabelframe", background=COLORS["panel"], foreground=COLORS["text"], bordercolor=COLORS["line"])
+        style.configure("TLabelframe.Label", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font_bold)
+        style.configure("Zoom.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
+
+    def _place_window(self) -> None:
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        width = min(max(self._px(1080), int(sw * 0.62)), sw - self._px(48))
+        height = min(max(self._px(740), int(sh * 0.72)), sh - self._px(72))
+        self.minsize(min(self._px(760), sw - 40), min(self._px(540), sh - 60))
+        x = max(0, (sw - width) // 2)
+        y = max(0, (sh - height) // 3)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _build(self) -> None:
+        for child in self.winfo_children():
+            child.destroy()
+
+        outer = ttk.Frame(self, padding=self._px(16))
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        header = ttk.Frame(outer)
+        header.pack(fill=tk.X, pady=(0, self._px(12)))
+        ttk.Label(header, text=APP_TITLE, style="Title.TLabel").pack(side=tk.LEFT)
+        zoom_bar = ttk.Frame(header)
+        zoom_bar.pack(side=tk.RIGHT)
+        ttk.Button(zoom_bar, text="−", width=3, command=lambda: self._change_zoom(-ZOOM_STEP)).pack(side=tk.LEFT)
+        self.zoom_label = ttk.Label(zoom_bar, text=self._zoom_text(), style="Zoom.TLabel")
+        self.zoom_label.pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Button(zoom_bar, text="+", width=3, command=lambda: self._change_zoom(ZOOM_STEP)).pack(side=tk.LEFT)
+        ttk.Button(zoom_bar, text="重置", command=lambda: self._set_zoom(1.0)).pack(side=tk.LEFT, padx=(self._px(8), 0))
+
+        body = ttk.Frame(outer)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        self.sidebar = tk.Frame(body, bg=COLORS["sidebar"], highlightbackground=COLORS["line"], highlightthickness=1)
+        self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(14)))
+        tk.Label(
+            self.sidebar,
+            text="功能",
+            bg=COLORS["sidebar"],
+            fg=COLORS["muted"],
+            font=self.small_font,
+            anchor="w",
+        ).pack(fill=tk.X, padx=self._px(14), pady=(self._px(14), self._px(8)))
+        self.nav_buttons = {}
+        for key, label in FUNCTIONS:
+            btn = tk.Button(
+                self.sidebar,
+                text=label,
+                anchor="w",
+                relief=tk.FLAT,
+                bd=0,
+                highlightthickness=0,
+                padx=self._px(14),
+                pady=self._px(10),
+                font=self.ui_font,
+                cursor="hand2",
+                command=lambda k=key: self._choose_func(k),
+            )
+            btn.pack(fill=tk.X, padx=self._px(8), pady=self._px(3))
+            self.nav_buttons[key] = btn
+        self.sidebar.configure(width=self._px(180))
+        self.sidebar.pack_propagate(False)
+
+        right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        panel = ttk.Frame(right, style="Panel.TFrame", padding=self._px(16))
+        panel.pack(fill=tk.BOTH, expand=True)
+
+        self.hint = ttk.Label(panel, text="", style="Panel.TLabel", wraplength=self._px(640), justify=tk.LEFT)
+        self.hint.pack(anchor=tk.W, fill=tk.X, pady=(0, self._px(12)))
+
+        self.input_row = self._path_row(panel, "输入", self.input_path, self._browse_input)
+        self.output_row = self._path_row(panel, "输出", self.output_path, self._browse_output)
+
+        self.opt = ttk.Frame(panel, style="Panel.TFrame")
+        self.opt.pack(fill=tk.X, pady=self._px(8))
+
+        self.pages_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.pages_row, text="页码", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(self.pages_row, textvariable=self.pages, width=18).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(self.pages_row, text="空着就是全部，例如 2, 3-5", style="Muted.TLabel").pack(side=tk.LEFT)
+
+        self.dpi_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.dpi_row, text="DPI", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(self.dpi_row, textvariable=self.dpi, width=8).pack(side=tk.LEFT, padx=self._px(8))
+
+        self.angle_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.angle_row, text="角度", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Combobox(
+            self.angle_row,
+            textvariable=self.angle,
+            values=("90", "180", "270"),
+            width=6,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(self.angle_row, text="顺时针", style="Muted.TLabel").pack(side=tk.LEFT)
+
+        self.bookmark_row = ttk.Checkbutton(
+            self.opt, text="按文件名加书签", variable=self.bookmark, style="TCheckbutton"
+        )
+
+        self.poppler_box = ttk.LabelFrame(panel, text="PDF 转图片需要 Poppler", padding=self._px(10))
+        self.poppler_text = tk.Text(
+            self.poppler_box,
+            height=7,
+            wrap=tk.WORD,
+            font=self.small_font,
+            bg=COLORS["log_bg"],
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            padx=self._px(8),
+            pady=self._px(8),
+        )
+        self.poppler_text.pack(fill=tk.BOTH, expand=True)
+        self.poppler_text.insert("1.0", pdf_ops.poppler_help_text())
+        self.poppler_text.configure(state=tk.DISABLED)
+        links = ttk.Frame(self.poppler_box, style="Panel.TFrame")
+        links.pack(fill=tk.X, pady=(self._px(8), 0))
+        ttk.Button(links, text="打开官网", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
+        ttk.Button(links, text="Windows 下载", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+            side=tk.LEFT, padx=self._px(8)
+        )
+        ttk.Button(links, text="源码下载", command=lambda: webbrowser.open(pdf_ops.POPPLER_RELEASES)).pack(side=tk.LEFT)
+
+        self.btns = ttk.Frame(panel, style="Panel.TFrame")
+        self.btns.pack(fill=tk.X, pady=self._px(10))
+        self.start_btn = ttk.Button(self.btns, text="开始", style="Accent.TButton", command=self._start)
+        self.start_btn.pack(side=tk.LEFT)
+        ttk.Button(self.btns, text="打开输出位置", command=self._open_output).pack(side=tk.LEFT, padx=self._px(8))
+
+        ttk.Label(panel, text="进度", style="Panel.TLabel").pack(anchor=tk.W)
+        log_wrap = tk.Frame(panel, bg=COLORS["line"])
+        log_wrap.pack(fill=tk.BOTH, expand=True, pady=(self._px(6), 0))
+        self.log = tk.Text(
+            log_wrap,
+            height=10,
+            wrap=tk.WORD,
+            font=self.log_font,
+            bg=COLORS["log_bg"],
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            padx=self._px(10),
+            pady=self._px(8),
+            insertbackground=COLORS["text"],
+        )
+        self.log.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+        if self._log_cache:
+            self.log.insert("1.0", self._log_cache)
+
+        self._paint_nav()
+        if self.busy:
+            self.start_btn.configure(state=tk.DISABLED)
+
+    def _path_row(self, parent, label, variable, command):
+        row = ttk.Frame(parent, style="Panel.TFrame")
+        row.pack(fill=tk.X, pady=self._px(5))
+        ttk.Label(row, text=label, width=6, style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(row, textvariable=variable).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(8))
+        ttk.Button(row, text="选择", command=command).pack(side=tk.LEFT)
+        return row
+
+    def _zoom_text(self) -> str:
+        return f"{int(round(self.ui_scale * 100))}%"
+
+    def _choose_func(self, key: str) -> None:
+        self.func.set(key)
+        self._refresh_fields()
+
+    def _paint_nav(self) -> None:
+        current = self.func.get()
+        for key, btn in self.nav_buttons.items():
+            active = key == current
+            btn.configure(
+                bg=COLORS["nav_active"] if active else COLORS["sidebar"],
+                fg=COLORS["accent"] if active else COLORS["text"],
+                activebackground=COLORS["nav"],
+                activeforeground=COLORS["text"],
+                font=self.ui_font_bold if active else self.ui_font,
+            )
+
+    def _change_zoom(self, delta: float) -> None:
+        self._set_zoom(round(self.user_zoom + delta, 2))
+
+    def _set_zoom(self, zoom: float) -> None:
+        zoom = min(ZOOM_MAX, max(ZOOM_MIN, zoom))
+        if abs(zoom - self.user_zoom) < 0.001 and hasattr(self, "log"):
+            return
+        if hasattr(self, "log"):
+            self._log_cache = self.log.get("1.0", "end-1c")
+        self.user_zoom = zoom
+        save_user_zoom(zoom)
+        self._apply_metrics()
+        self._place_window()
+        self._build()
+        self._refresh_fields()
+
+    def _on_ctrl_wheel(self, event) -> None:
+        if event.delta > 0:
+            self._change_zoom(ZOOM_STEP)
+        elif event.delta < 0:
+            self._change_zoom(-ZOOM_STEP)
+
+    def _on_resize(self, event) -> None:
+        if event.widget is not self:
+            return
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(40, self._update_wrap)
+
+    def _update_wrap(self) -> None:
+        self._resize_job = None
+        if not hasattr(self, "hint"):
+            return
+        wrap = max(self._px(240), self.winfo_width() - self._px(280))
+        self.hint.configure(wraplength=wrap)
+
+    def _refresh_fields(self) -> None:
+        kind = self.func.get()
+        hints = {
+            "merge": "选一个放着 PDF 的文件夹，输出一个合并后的 PDF。",
+            "split": "选 PDF 文件或文件夹，拆成单页 PDF。",
+            "rotate": "选 PDF 文件或文件夹，按顺时针旋转。",
+            "img2pdf": "选一个放着 png/jpg 的文件夹，合成一个 PDF。不会改原图。",
+            "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。需要 Poppler。",
+        }
+        self.hint.configure(text=hints[kind])
+        for row in (self.pages_row, self.dpi_row, self.angle_row, self.bookmark_row):
+            row.pack_forget()
+        if kind == "merge":
+            self.bookmark_row.pack(anchor=tk.W)
+        elif kind == "rotate":
+            self.angle_row.pack(anchor=tk.W)
+        elif kind == "pdf2img":
+            self.pages_row.pack(fill=tk.X, pady=self._px(3))
+            self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+        self._paint_nav()
+        self._refresh_poppler()
+        self._update_wrap()
+
+    def _refresh_poppler(self) -> None:
+        if self.func.get() == "pdf2img" and not pdf_ops.find_pdftoppm():
+            self.poppler_box.pack(fill=tk.BOTH, expand=False, pady=self._px(8), before=self.btns)
+        else:
+            self.poppler_box.pack_forget()
+
+    def _browse_input(self) -> None:
+        kind = self.func.get()
+        if kind in ("merge", "img2pdf"):
+            path = filedialog.askdirectory(title="选择输入文件夹")
+        elif kind in ("pdf2img", "split", "rotate"):
+            path = filedialog.askopenfilename(
+                title="选择 PDF，取消后再选文件夹",
+                filetypes=[("PDF", "*.pdf"), ("全部", "*.*")],
+            )
+            if not path:
+                path = filedialog.askdirectory(title="选择输入文件夹")
+        else:
+            path = filedialog.askdirectory(title="选择输入文件夹")
+        if path:
+            self.input_path.set(path)
+            if not self.output_path.get():
+                self._guess_output(path)
+
+    def _browse_output(self) -> None:
+        kind = self.func.get()
+        if kind in ("merge", "img2pdf"):
+            path = filedialog.asksaveasfilename(
+                title="保存 PDF",
+                defaultextension=".pdf",
+                filetypes=[("PDF", "*.pdf")],
+            )
+        else:
+            path = filedialog.askdirectory(title="选择输出文件夹")
+        if path:
+            self.output_path.set(path)
+
+    def _guess_output(self, src: str) -> None:
+        kind = self.func.get()
+        base = src if os.path.isdir(src) else os.path.dirname(src)
+        if kind == "merge":
+            self.output_path.set(os.path.join(base, "merged.pdf"))
+        elif kind == "img2pdf":
+            self.output_path.set(os.path.join(base, "images.pdf"))
+        elif kind == "split":
+            self.output_path.set(os.path.join(base, "split_pages"))
+        elif kind == "rotate":
+            self.output_path.set(os.path.join(base, "rotated"))
+        elif kind == "pdf2img":
+            self.output_path.set(os.path.join(base, "pdf_images"))
+
+    def _append(self, text: str) -> None:
+        self.log.insert(tk.END, text + "\n")
+        self.log.see(tk.END)
+        self._log_cache = self.log.get("1.0", "end-1c")
+
+    def _start(self) -> None:
+        if self.busy:
+            return
+        src = self.input_path.get().strip()
+        dst = self.output_path.get().strip()
+        if not src or not dst:
+            messagebox.showwarning(APP_TITLE, "先选输入和输出。")
+            return
+        if self.func.get() == "pdf2img" and not pdf_ops.find_pdftoppm():
+            self._refresh_poppler()
+            messagebox.showerror(APP_TITLE, pdf_ops.poppler_help_text())
+            return
+        options = {
+            "bookmark": self.bookmark.get(),
+            "angle": self.angle.get(),
+            "pages": self.pages.get().strip(),
+            "dpi": self.dpi.get().strip() or "300",
+        }
+        self.busy = True
+        self.start_btn.configure(state=tk.DISABLED)
+        self._append("开始处理…")
+        threading.Thread(
+            target=self._run,
+            args=(self.func.get(), src, dst, options),
+            daemon=True,
+        ).start()
+
+    def _run(self, kind: str, src: str, dst: str, options: dict) -> None:
+        def progress(message: str) -> None:
+            self.after(0, self._append, message)
+
+        try:
+            if kind == "merge":
+                pdf_ops.merge_pdfs(src, dst, add_bookmark=options["bookmark"], progress=progress)
+            elif kind == "split":
+                pdf_ops.split_pdfs(src, dst, progress=progress)
+            elif kind == "rotate":
+                pdf_ops.rotate_pdfs(src, int(options["angle"]), output_dir=dst, progress=progress)
+            elif kind == "img2pdf":
+                pdf_ops.images_to_pdf(src, dst, progress=progress)
+            elif kind == "pdf2img":
+                pages = options["pages"] or None
+                dpi = int(options["dpi"])
+                pdf_ops.pdf_to_images(src, dst, pages=pages, dpi=dpi, progress=progress)
+            self.after(0, self._done, True, "处理完成。")
+        except Exception as exc:
+            detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+            self.after(0, self._done, False, detail)
+
+    def _done(self, ok: bool, message: str) -> None:
+        self.busy = False
+        self.start_btn.configure(state=tk.NORMAL)
+        self._append(message)
+        if ok:
+            messagebox.showinfo(APP_TITLE, message)
+        else:
+            messagebox.showerror(APP_TITLE, message)
+
+    def _open_output(self) -> None:
+        path = self.output_path.get().strip()
+        if not path:
+            return
+        target = path if os.path.isdir(path) else os.path.dirname(path) or path
+        if sys.platform.startswith("win"):
+            os.startfile(target)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", target])
+        else:
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main() -> None:
+    enable_windows_dpi()
+    ensure_modern_tk()
+    app = PdfGui()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

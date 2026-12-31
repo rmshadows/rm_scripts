@@ -13,10 +13,12 @@ PDF拆分(每一页),可实现pdf转图片
 - exportAsPDF=True：把抽取结果重新合成为一个“选页 PDF”
 """
 
+import argparse
 import os
 import m_PDF
 import m_System
 import m_Log
+import pdf_ops
 
 # ========== 配置区域 ==========
 # targetPdf = "1.pdf"
@@ -71,20 +73,6 @@ def split_pages(pdf_path: str, out_dir: str):
         m_PDF.extract_pages_to_pdf(pdf_path, out_dir, pages_string)
 
 
-def split_pages(pdf_path: str, out_dir: str):
-    if JpgMode:
-        m_PDF.extract_pages_to_jpg(
-            pdf_path,
-            out_dir,
-            pages_string,
-            dpi=jpgDPI,
-            max_size=jpgMaxSize,
-            mode=renderMode
-        )
-    else:
-        m_PDF.extract_pages_to_pdf(pdf_path, out_dir, pages_string)
-
-
 def export_selected_to_pdf(out_dir: str, out_pdf_path: str):
     """把 out_dir 的选页结果合成为一个 PDF"""
     if not exportAsPDF:
@@ -123,7 +111,35 @@ def process_one_pdf(pdf_path: str, out_dir: str, merged_pdf_path: str | None):
     m_Log.info(f"Done: {pdf_path}")
 
 
+def parse_cli():
+    parser = argparse.ArgumentParser(description="PDF 转图片或选页")
+    parser.add_argument("--input", default=None, help="PDF 文件或目录，默认用脚本里的 targetPdf")
+    parser.add_argument("--output", default=None, help="输出目录，默认 output")
+    parser.add_argument("--pages", default=None, help='页码，例如 "2, 3-5"。默认全部')
+    parser.add_argument("--dpi", type=int, default=None, help="DPI，默认 300")
+    parser.add_argument("--pdf", action="store_true", help="拆成单页 PDF，不转图片")
+    return parser.parse_args()
+
+
 if __name__ == '__main__':
+    cli = parse_cli()
+    if cli.input:
+        targetPdf = cli.input
+    if cli.output:
+        outputPdfDir = cli.output
+    if cli.pages:
+        pages_string = cli.pages
+    if cli.dpi:
+        jpgDPI = cli.dpi
+    if cli.pdf:
+        JpgMode = False
+    if JpgMode:
+        try:
+            pdf_ops.ensure_poppler()
+        except RuntimeError as exc:
+            print(exc)
+            raise SystemExit(1)
+
     # ========= 单文件模式 =========
     if targetPdf.lower().endswith(".pdf"):
         # ✅ output：没有就创建（不退出）

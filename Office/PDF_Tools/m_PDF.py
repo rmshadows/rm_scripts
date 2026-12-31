@@ -198,13 +198,16 @@ def image2pdf(directory, output_pdf_name, content:bool=True, order=None, removeP
     img_list.pop(0)
     output_pdf.save(output_pdf_name, "PDF", resolution=pdf_resolution, save_all=True, append_images=img_list)
     if content:
-        # 生成中间文件过渡防意外
-        r = "{}.pdf".format(random.randint(9999,999999))
-        os.rename(output_pdf_name, r)
+        # 中间文件放在输出 PDF 同一目录，避免跨盘 rename 失败
+        out_dir = os.path.dirname(os.path.abspath(output_pdf_name)) or "."
+        r = os.path.join(out_dir, ".pdftools-{}.pdf".format(random.randint(9999, 999999)))
+        os.replace(output_pdf_name, r)
         try:
             add_content(r, output_pdf_name, content_dict)
             os.remove(r)
         except Exception as e:
+            if os.path.exists(r) and not os.path.exists(output_pdf_name):
+                os.replace(r, output_pdf_name)
             print(e)
 
 
