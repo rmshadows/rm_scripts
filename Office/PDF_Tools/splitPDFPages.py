@@ -35,7 +35,7 @@ if __name__ == "__main__":
     os.makedirs(output_dir, exist_ok=True)
     try:
         m_Log.info(f"Start split: input={input_dir}")
-        pdf_ops.split_pdfs(input_dir, output_dir)
+        pdf_ops.split_pdfs(input_dir, output_dir, recursive=True, suffix="")
         m_Log.info("所有 PDF 文件已拆分完成！")
         print("所有 PDF 文件已拆分完成！")
     except Exception:

@@ -140,7 +140,7 @@ if __name__ == '__main__':
         exportAsPDF = False
         JpgMode = False
     if selectedPdfDir:
-        pdf_ops.extract_pages_pdf(targetPdf, selectedPdfDir, pages=pages_string)
+        pdf_ops.extract_pages_pdf(targetPdf, selectedPdfDir, pages=pages_string, recursive=True, suffix="_选页")
         print("选页 PDF 已写出！")
         raise SystemExit(0)
     if JpgMode:

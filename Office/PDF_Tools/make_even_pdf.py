@@ -17,5 +17,5 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
-    pdf_ops.make_even_pdfs(args.input, args.output)
+    pdf_ops.make_even_pdfs(args.input, args.output, recursive=True)
     print("补成偶数页完成！")

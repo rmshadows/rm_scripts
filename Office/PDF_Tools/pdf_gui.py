@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -55,12 +55,16 @@ FUNCTION_GROUPS = (
     )),
 )
 FUNCTIONS = tuple(item for _group, items in FUNCTION_GROUPS for item in items)
-FILE_OR_DIR = ("pdf2img", "split", "rotate", "extract", "imagepdf", "papersize", "even")
 PDF_OUTPUT = ("merge", "img2pdf")
-MAYBE_PDF_OUTPUT = ("extract", "imagepdf")
+MANY_OUTPUT = ("split", "pdf2img")
 POPPLER_FUNCS = ("pdf2img", "imagepdf")
+FILE_TYPES = {
+    "img2pdf": [("图片", "*.png *.jpg *.jpeg"), ("全部", "*.*")],
+}
+DEFAULT_FILE_TYPES = [("PDF", "*.pdf"), ("全部", "*.*")]
 PAPER_CHOICES = ("A4", "A3", "A5", "Letter", "Legal")
 ORIENT_LABELS = (("auto", "自动"), ("portrait", "竖版"), ("landscape", "横版"))
+ROTATE_LABELS = (("向左", 270), ("向右", 90), ("180°", 180))
 CONFIG_PATH = Path.home() / ".config" / "PDF_Tools" / "gui.json"
 ZOOM_MIN = 0.8
 ZOOM_MAX = 2.0
@@ -356,7 +360,12 @@ def save_user_zoom(zoom: float) -> None:
 
 
 def load_popup_on_done() -> bool:
-    value = load_gui_config().get("popup_on_done", True)
+    value = load_gui_config().get("popup_on_done", False)
+    return bool(value)
+
+
+def load_remember_files() -> bool:
+    value = load_gui_config().get("remember_files", False)
     return bool(value)
 
 
@@ -418,17 +427,49 @@ class PdfGui(_TkBase):
         self.font_family = pick_font_family(self)
         self._resize_job = None
 
-        self.func = tk.StringVar(value="merge")
-        self.input_path = tk.StringVar()
-        self.output_path = tk.StringVar()
+        saved = load_gui_config()
+        self.func = tk.StringVar(value=saved.get("func") or "merge")
+        if self.func.get() not in dict(FUNCTIONS):
+            self.func.set("merge")
+        self.remember_files = tk.BooleanVar(value=load_remember_files())
+        shown_input = ""
+        saved_output = ""
+        self.input_items = []
+        if self.remember_files.get():
+            self.input_items = [path for path in (saved.get("input_items") or []) if path and os.path.exists(path)]
+            saved_input = saved.get("input_path") or ""
+            if not self.input_items and saved_input and os.path.exists(saved_input):
+                self.input_items = [saved_input]
+            if len(self.input_items) == 1:
+                shown_input = self.input_items[0]
+            elif self.input_items:
+                shown_input = f"{len(self.input_items)} 个文件：{os.path.basename(self.input_items[0])} 等"
+            saved_output = saved.get("output_path") or ""
+            if saved_output and not os.path.exists(saved_output) and not os.path.exists(os.path.dirname(saved_output) or ""):
+                saved_output = ""
+        self.input_path = tk.StringVar(value=shown_input)
+        self.output_path = tk.StringVar(value=saved_output if saved_output and (os.path.exists(saved_output) or os.path.isdir(os.path.dirname(saved_output) or ".")) else "")
+        self.input_path.trace_add("write", lambda *_: self._sync_path_box("input"))
+        self.output_path.trace_add("write", lambda *_: self._sync_path_box("output"))
         self.pages = tk.StringVar()
         self.dpi = tk.StringVar(value="300")
-        self.angle = tk.StringVar(value="270")
+        self.clarity_mode = tk.StringVar(value="DPI")
+        self.pixel_w = tk.StringVar()
+        self.pixel_h = tk.StringVar()
+        self.pixel_long = tk.StringVar()
+        self.max_render_dpi = tk.StringVar(value="2400")
+        self.angle = tk.StringVar(value="向左")
         self.paper = tk.StringVar(value="A4")
         self.orientation = tk.StringVar(value="自动")
+        self.suffix = tk.StringVar()
         self.bookmark = tk.BooleanVar(value=False)
+        self.recursive = tk.BooleanVar(value=bool(saved.get("recursive", False)))
         self.popup_on_done = tk.BooleanVar(value=load_popup_on_done())
         self._log_cache = ""
+        self._cancel = threading.Event()
+        self._last_outputs = []
+        self._suffix_map = dict(pdf_ops.DEFAULT_SUFFIX)
+        self._suffix_map.update(saved.get("suffixes") or {})
 
         self._apply_metrics()
         self._place_window()
@@ -441,7 +482,19 @@ class PdfGui(_TkBase):
         self.bind_all("<Control-MouseWheel>", self._on_ctrl_wheel)
         self.bind_all("<Control-Button-4>", lambda e: self._change_zoom(ZOOM_STEP))
         self.bind_all("<Control-Button-5>", lambda e: self._change_zoom(-ZOOM_STEP))
+        self.bind_all("<Control-Return>", lambda e: self._start())
+        self.bind_all("<Control-o>", lambda e: self._browse_files())
+        self.bind_all("<Control-O>", lambda e: self._browse_files())
+        self.bind_all("<Control-Shift-O>", lambda e: self._browse_output())
+        self.bind_all("<Control-Shift-o>", lambda e: self._browse_output())
+        self.bind_all("<Control-e>", lambda e: self._open_output())
+        self.bind_all("<Control-E>", lambda e: self._open_output())
+        self.bind_all("<Escape>", lambda e: self._request_stop())
+        for index in range(1, 10):
+            self.bind_all(f"<Control-Key-{index}>", lambda e, i=index: self._choose_func_index(i))
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._refresh_fields()
+        self._load_suffix_for_func()
 
     @property
     def ui_scale(self) -> float:
@@ -460,6 +513,7 @@ class PdfGui(_TkBase):
         self.ui_font_bold = tkfont.Font(family=self.font_family, size=self._pt(12), weight="bold")
         self.title_font = tkfont.Font(family=self.font_family, size=self._pt(15), weight="bold")
         self.small_font = tkfont.Font(family=self.font_family, size=self._pt(11))
+        self.group_font = tkfont.Font(family=self.font_family, size=self._pt(11), weight="bold")
         self.log_font = tkfont.Font(family=self.font_family, size=self._pt(11))
         self.option_add("*Font", self.ui_font)
         self.configure(bg=COLORS["bg"])
@@ -539,17 +593,19 @@ class PdfGui(_TkBase):
             foreground=COLORS["text"],
         )
         style.configure("TCheckbutton", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
+        style.configure("TRadiobutton", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
         style.configure("TLabelframe", background=COLORS["panel"], foreground=COLORS["text"], bordercolor=COLORS["line"])
         style.configure("TLabelframe.Label", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font_bold)
         style.configure("Zoom.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
         style.configure("HeaderMuted.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
+        style.configure("TProgressbar", troughcolor=COLORS["line"], background=COLORS["accent"], thickness=self._px(10))
 
     def _place_window(self) -> None:
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         width = min(max(self._px(1080), int(sw * 0.62)), sw - self._px(48))
-        height = min(max(self._px(740), int(sh * 0.72)), sh - self._px(72))
-        self.minsize(min(self._px(780), sw - 40), min(self._px(620), sh - 60))
+        height = min(max(self._px(780), int(sh * 0.72)), sh - self._px(72))
+        self.minsize(min(self._px(780), sw - 40), min(self._px(760), sh - 60))
         x = max(0, (sw - width) // 2)
         y = max(0, (sh - height) // 3)
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -583,43 +639,49 @@ class PdfGui(_TkBase):
         body = ttk.Frame(outer)
         body.pack(fill=tk.BOTH, expand=True)
 
-        self.sidebar = tk.Frame(body, bg=COLORS["sidebar"], highlightbackground=COLORS["line"], highlightthickness=1)
-        self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(10)))
-        tk.Label(
-            self.sidebar,
-            text="功能",
-            bg=COLORS["sidebar"],
-            fg=COLORS["muted"],
-            font=self.small_font,
-            anchor="w",
-        ).pack(fill=tk.X, padx=self._px(12), pady=(self._px(12), self._px(6)))
+        self.sidebar = tk.Frame(body, bg=COLORS["sidebar"], highlightthickness=0)
+        self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(12)))
         self.nav_buttons = {}
-        for group, items in FUNCTION_GROUPS:
+        self.nav_marks = {}
+        for group_index, (group, items) in enumerate(FUNCTION_GROUPS):
+            if group_index:
+                tk.Frame(self.sidebar, bg=COLORS["line"], height=self._px(1)).pack(
+                    fill=tk.X, padx=self._px(12), pady=(self._px(12), 0)
+                )
+            head = tk.Frame(self.sidebar, bg=COLORS["nav"])
+            head.pack(fill=tk.X, padx=self._px(8), pady=(self._px(10 if group_index else 12), self._px(4)))
             tk.Label(
-                self.sidebar,
+                head,
                 text=group,
-                bg=COLORS["sidebar"],
-                fg=COLORS["muted"],
-                font=self.small_font,
+                bg=COLORS["nav"],
+                fg=COLORS["text"],
+                font=self.group_font,
                 anchor="w",
-            ).pack(fill=tk.X, padx=self._px(12), pady=(self._px(8), self._px(2)))
+            ).pack(fill=tk.X, padx=self._px(10), pady=self._px(5))
             for key, label in items:
+                row = tk.Frame(self.sidebar, bg=COLORS["sidebar"])
+                row.pack(fill=tk.X, padx=(self._px(14), self._px(8)), pady=self._px(1))
+                mark = tk.Frame(row, bg=COLORS["sidebar"], width=self._px(3))
+                mark.pack(side=tk.LEFT, fill=tk.Y)
                 btn = tk.Button(
-                    self.sidebar,
+                    row,
                     text=label,
                     anchor="w",
                     relief=tk.FLAT,
                     bd=0,
                     highlightthickness=0,
-                    padx=self._px(12),
-                    pady=self._px(5),
+                    padx=self._px(10),
+                    pady=self._px(7),
                     font=self.ui_font,
                     cursor="hand2",
                     command=lambda k=key: self._choose_func(k),
                 )
-                btn.pack(fill=tk.X, padx=self._px(6), pady=self._px(1))
+                btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                btn.bind("<Enter>", lambda _e, k=key: self._hover_nav(k, True))
+                btn.bind("<Leave>", lambda _e, k=key: self._hover_nav(k, False))
                 self.nav_buttons[key] = btn
-        self.sidebar.configure(width=self._px(176))
+                self.nav_marks[key] = (row, mark)
+        self.sidebar.configure(width=self._px(188))
         self.sidebar.pack_propagate(False)
 
         right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
@@ -633,11 +695,42 @@ class PdfGui(_TkBase):
         form = ttk.Frame(panel, style="Panel.TFrame")
         form.pack(fill=tk.X)
         form.columnconfigure(1, weight=1)
-        self.input_row = self._path_row(form, 0, "输入", self.input_path, self._browse_input)
+        self.input_row = self._path_row(form, 0, "输入", self.input_path, self._browse_files, extra=self._browse_folder)
         self.output_row = self._path_row(form, 1, "输出", self.output_path, self._browse_output)
 
         self.opt = ttk.Frame(panel, style="Panel.TFrame")
         self.opt.pack(fill=tk.X, pady=(self._px(8), self._px(4)))
+
+        common = ttk.Frame(self.opt, style="Panel.TFrame")
+        common.pack(fill=tk.X, pady=self._px(2))
+        ttk.Checkbutton(common, text="包含子目录", variable=self.recursive, style="TCheckbutton").pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            common,
+            text="记住上次的文件",
+            variable=self.remember_files,
+            style="TCheckbutton",
+            command=self._save_remember_pref,
+        ).pack(side=tk.LEFT, padx=(self._px(12), 0))
+        ttk.Label(common, text="后缀", style="Panel.TLabel").pack(side=tk.LEFT, padx=(self._px(12), 0))
+        ttk.Entry(common, textvariable=self.suffix, width=14).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(common, text="可改，会记住", style="Muted.TLabel").pack(side=tk.LEFT)
+
+        self.order_box = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.order_box, text="合并顺序，可拖动，或选中后上移下移", style="Panel.TLabel").pack(anchor=tk.W)
+        order_row = ttk.Frame(self.order_box, style="Panel.TFrame")
+        order_row.pack(fill=tk.X)
+        self.order_list = tk.Listbox(order_row, height=6, font=self.small_font, activestyle="dotbox", exportselection=False)
+        self.order_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        order_scroll = ttk.Scrollbar(order_row, orient=tk.VERTICAL, command=self.order_list.yview)
+        order_scroll.pack(side=tk.LEFT, fill=tk.Y)
+        self.order_list.configure(yscrollcommand=order_scroll.set)
+        self._bind_order_scroll(self.order_list)
+        self._bind_order_drag(self.order_list)
+        self._order_drag_from = None
+        order_btns = ttk.Frame(order_row, style="Panel.TFrame")
+        order_btns.pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Button(order_btns, text="上移", style="Compact.TButton", command=lambda: self._move_order(-1)).pack(fill=tk.X)
+        ttk.Button(order_btns, text="下移", style="Compact.TButton", command=lambda: self._move_order(1)).pack(fill=tk.X, pady=(self._px(4), 0))
 
         self.pages_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.pages_row, text="页码", style="Panel.TLabel").pack(side=tk.LEFT)
@@ -645,19 +738,49 @@ class PdfGui(_TkBase):
         ttk.Label(self.pages_row, text="空着就是全部，例如 2, 3-5", style="Muted.TLabel").pack(side=tk.LEFT)
 
         self.dpi_row = ttk.Frame(self.opt, style="Panel.TFrame")
-        ttk.Label(self.dpi_row, text="DPI", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(self.dpi_row, textvariable=self.dpi, width=6).pack(side=tk.LEFT, padx=self._px(8))
-
-        self.angle_row = ttk.Frame(self.opt, style="Panel.TFrame")
-        ttk.Label(self.angle_row, text="角度", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Combobox(
-            self.angle_row,
-            textvariable=self.angle,
-            values=("90", "180", "270"),
+        ttk.Label(self.dpi_row, text="清晰度", style="Panel.TLabel").pack(side=tk.LEFT)
+        clarity = ttk.Combobox(
+            self.dpi_row,
+            textvariable=self.clarity_mode,
+            values=("DPI", "像素"),
             width=5,
             state="readonly",
-        ).pack(side=tk.LEFT, padx=self._px(8))
-        ttk.Label(self.angle_row, text="顺时针", style="Muted.TLabel").pack(side=tk.LEFT)
+        )
+        clarity.pack(side=tk.LEFT, padx=self._px(8))
+        clarity.bind("<<ComboboxSelected>>", lambda _e: self._refresh_fields())
+        ttk.Entry(self.dpi_row, textvariable=self.dpi, width=6).pack(side=tk.LEFT)
+        ttk.Label(self.dpi_row, text="DPI，可到 2400", style="Muted.TLabel").pack(side=tk.LEFT, padx=self._px(8))
+
+        self.pixel_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.pixel_row, text="像素", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(self.pixel_row, textvariable=self.pixel_w, width=6).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Label(self.pixel_row, text="宽", style="Muted.TLabel").pack(side=tk.LEFT, padx=(self._px(4), self._px(8)))
+        ttk.Entry(self.pixel_row, textvariable=self.pixel_h, width=6).pack(side=tk.LEFT)
+        ttk.Label(self.pixel_row, text="高", style="Muted.TLabel").pack(side=tk.LEFT, padx=(self._px(4), self._px(8)))
+        ttk.Entry(self.pixel_row, textvariable=self.pixel_long, width=6).pack(side=tk.LEFT)
+        ttk.Label(self.pixel_row, text="最长边，空着的一边按比例", style="Muted.TLabel").pack(side=tk.LEFT, padx=self._px(8))
+
+        self.render_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.render_row, text="渲染上限", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(self.render_row, textvariable=self.max_render_dpi, width=6).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(self.render_row, text="DPI，防止小页放太大", style="Muted.TLabel").pack(side=tk.LEFT)
+
+        self.angle_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        angle_label = ttk.Label(self.angle_row, text="旋转", style="Panel.TLabel")
+        angle_label.pack(side=tk.LEFT)
+        rotate_values = tuple(label for label, _degrees in ROTATE_LABELS)
+        self._bind_choice_wheel(self.angle_row, self.angle, rotate_values)
+        self._bind_choice_wheel(angle_label, self.angle, rotate_values)
+        for label, _degrees in ROTATE_LABELS:
+            radio = ttk.Radiobutton(
+                self.angle_row,
+                text=label,
+                value=label,
+                variable=self.angle,
+                style="TRadiobutton",
+            )
+            radio.pack(side=tk.LEFT, padx=(self._px(8), 0))
+            self._bind_choice_wheel(radio, self.angle, rotate_values)
 
         self.bookmark_row = ttk.Checkbutton(
             self.opt, text="按文件名加书签", variable=self.bookmark, style="TCheckbutton"
@@ -675,13 +798,15 @@ class PdfGui(_TkBase):
 
         self.orient_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.orient_row, text="方向", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Combobox(
+        self.orient_combo = ttk.Combobox(
             self.orient_row,
             textvariable=self.orientation,
             values=tuple(label for _key, label in ORIENT_LABELS),
             width=6,
             state="readonly",
-        ).pack(side=tk.LEFT, padx=self._px(8))
+        )
+        self.orient_combo.pack(side=tk.LEFT, padx=self._px(8))
+        self._bind_choice_wheel(self.orient_combo, self.orientation, tuple(label for _key, label in ORIENT_LABELS))
 
         self.poppler_box = ttk.LabelFrame(panel, text="需要 Poppler", padding=self._px(10))
         self.poppler_text = tk.Text(
@@ -710,7 +835,11 @@ class PdfGui(_TkBase):
         self.btns.pack(fill=tk.X, pady=(self._px(8), self._px(10)))
         self.start_btn = ttk.Button(self.btns, text="开始", style="Accent.TButton", command=self._start)
         self.start_btn.pack(side=tk.LEFT)
+        self.stop_btn = ttk.Button(self.btns, text="停止", command=self._request_stop)
+        self.stop_btn.pack(side=tk.LEFT, padx=self._px(8))
+        self.stop_btn.configure(state=tk.DISABLED)
         ttk.Button(self.btns, text="打开输出位置", command=self._open_output).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Button(self.btns, text="打开生成文件", command=self._open_result).pack(side=tk.LEFT)
         ttk.Checkbutton(
             self.btns,
             text="完成后弹出提示",
@@ -719,12 +848,29 @@ class PdfGui(_TkBase):
             command=self._save_popup_pref,
         ).pack(side=tk.LEFT, padx=(self._px(8), 0))
 
-        ttk.Label(panel, text="进度", style="Muted.TLabel").pack(anchor=tk.W)
+        prog = ttk.Frame(panel, style="Panel.TFrame")
+        prog.pack(fill=tk.X, pady=(0, self._px(4)))
+        ttk.Label(prog, text="进度", style="Muted.TLabel").pack(side=tk.LEFT)
+        self.progress = ttk.Progressbar(prog, mode="determinate", maximum=100)
+        self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(8))
+        self.progress_label = ttk.Label(prog, text="", style="Muted.TLabel")
+        self.progress_label.pack(side=tk.LEFT)
+        foot = ttk.Frame(panel, style="Panel.TFrame")
+        foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(self._px(8), 0))
+        self.shortcut_hint = ttk.Label(
+            panel,
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换功能，Esc 停止",
+            style="Muted.TLabel",
+            wraplength=self._px(640),
+            justify=tk.LEFT,
+        )
+        self.shortcut_hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(self._px(8), 0))
+
         log_wrap = tk.Frame(panel, bg=COLORS["line"])
         log_wrap.pack(fill=tk.BOTH, expand=True, pady=(self._px(4), 0))
         self.log = tk.Text(
             log_wrap,
-            height=10,
+            height=6,
             wrap=tk.WORD,
             font=self.log_font,
             bg=COLORS["log_bg"],
@@ -737,9 +883,6 @@ class PdfGui(_TkBase):
         self.log.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
         if self._log_cache:
             self.log.insert("1.0", self._log_cache)
-
-        foot = ttk.Frame(panel, style="Panel.TFrame")
-        foot.pack(fill=tk.X, pady=(self._px(8), 0))
         ttk.Label(foot, text=LICENSE_NAME, style="Muted.TLabel").pack(side=tk.LEFT)
         source = tk.Label(
             foot,
@@ -755,42 +898,334 @@ class PdfGui(_TkBase):
         self._paint_nav()
         if self.busy:
             self.start_btn.configure(state=tk.DISABLED)
+            self.stop_btn.configure(state=tk.NORMAL)
         self._enable_drop()
+        self._refresh_order()
 
-    def _path_row(self, parent, row, label, variable, command):
+    def _path_row(self, parent, row, label, variable, command, extra=None):
         ttk.Label(parent, text=label, style="Panel.TLabel").grid(
             row=row, column=0, sticky="w", padx=(0, self._px(10)), pady=self._px(4)
         )
-        entry = ttk.Entry(parent, textvariable=variable)
-        entry.grid(row=row, column=1, sticky="ew", pady=self._px(4))
-        ttk.Button(parent, text="选择", style="Compact.TButton", command=command).grid(
-            row=row, column=2, sticky="e", padx=(self._px(8), 0), pady=self._px(4)
+        box = tk.Text(
+            parent,
+            height=1,
+            wrap=tk.CHAR,
+            font=self.ui_font,
+            bg=COLORS["field"],
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=COLORS["line"],
+            highlightcolor=COLORS["accent"],
+            padx=self._px(8),
+            pady=self._px(4),
+            insertbackground=COLORS["text"],
+            undo=True,
         )
-        return entry
+        box.grid(row=row, column=1, sticky="ew", pady=self._px(4))
+        box.insert("1.0", variable.get())
+        box.edit_modified(False)
+        self._bind_path_box(box, variable)
+        if variable is self.input_path:
+            self.input_row = box
+        else:
+            self.output_row = box
+        btns = ttk.Frame(parent, style="Panel.TFrame")
+        btns.grid(row=row, column=2, sticky="ne", padx=(self._px(8), 0), pady=self._px(4))
+        ttk.Button(btns, text="选文件", style="Compact.TButton", command=command).pack(side=tk.LEFT)
+        if extra:
+            ttk.Button(btns, text="选文件夹", style="Compact.TButton", command=extra).pack(side=tk.LEFT, padx=(self._px(6), 0))
+        self.after_idle(lambda b=box: self._fit_path_box(b))
+        return box
+
+    def _bind_hscroll(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._on_hscroll)
+        widget.bind("<Shift-MouseWheel>", self._on_hscroll)
+        widget.bind("<Button-4>", self._on_hscroll)
+        widget.bind("<Button-5>", self._on_hscroll)
+
+    def _on_hscroll(self, event):
+        widget = event.widget
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            widget.xview_scroll(-4, "units")
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            widget.xview_scroll(4, "units")
+        return "break"
+
+    def _bind_order_scroll(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._on_order_vscroll)
+        widget.bind("<Button-4>", self._on_order_vscroll)
+        widget.bind("<Button-5>", self._on_order_vscroll)
+        widget.bind("<Shift-MouseWheel>", self._on_hscroll)
+        widget.bind("<Shift-Button-4>", self._on_hscroll)
+        widget.bind("<Shift-Button-5>", self._on_hscroll)
+
+    def _on_order_vscroll(self, event):
+        widget = event.widget
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            widget.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            widget.yview_scroll(1, "units")
+        return "break"
+
+    def _bind_order_drag(self, widget) -> None:
+        widget.bind("<ButtonPress-1>", self._on_order_press)
+        widget.bind("<B1-Motion>", self._on_order_drag)
+        widget.bind("<ButtonRelease-1>", self._on_order_release)
+
+    def _on_order_press(self, event) -> None:
+        self._order_drag_from = self.order_list.nearest(event.y)
+
+    def _on_order_drag(self, event):
+        if self.func.get() != "merge" or self._order_drag_from is None:
+            return
+        if event.y < 0:
+            self.order_list.yview_scroll(-1, "units")
+        elif event.y > self.order_list.winfo_height():
+            self.order_list.yview_scroll(1, "units")
+        target = self.order_list.nearest(event.y)
+        if target == self._order_drag_from or not (0 <= target < len(self.input_items)):
+            return
+        self._reorder_item(self._order_drag_from, target)
+        self._order_drag_from = target
+        return "break"
+
+    def _on_order_release(self, _event=None) -> None:
+        self._order_drag_from = None
+
+    def _reorder_item(self, source: int, target: int) -> None:
+        if source == target or not (0 <= source < len(self.input_items) and 0 <= target < len(self.input_items)):
+            return
+        item = self.input_items.pop(source)
+        self.input_items.insert(target, item)
+        self._refresh_order()
+        self.order_list.selection_clear(0, tk.END)
+        self.order_list.selection_set(target)
+        self.order_list.activate(target)
+        self.order_list.see(target)
+
+    def _bind_choice_wheel(self, widget, variable, values) -> None:
+        def on_wheel(event):
+            if not values:
+                return "break"
+            current = variable.get()
+            try:
+                index = values.index(current)
+            except ValueError:
+                index = 0
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                index = max(0, index - 1)
+            elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+                index = min(len(values) - 1, index + 1)
+            variable.set(values[index])
+            return "break"
+
+        widget.bind("<MouseWheel>", on_wheel)
+        widget.bind("<Button-4>", on_wheel)
+        widget.bind("<Button-5>", on_wheel)
+
+    def _bind_path_box(self, box, variable) -> None:
+        def on_modified(_event=None) -> None:
+            if not box.edit_modified():
+                return
+            text = box.get("1.0", "end-1c").replace("\n", "")
+            box.edit_modified(False)
+            if variable.get() != text:
+                variable.set(text)
+            self._fit_path_box(box)
+
+        def on_return(_event=None):
+            return "break"
+
+        def on_wheel(event):
+            first, last = box.yview()
+            if first <= 0.0 and last >= 1.0:
+                return
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                box.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+                box.yview_scroll(1, "units")
+            return "break"
+
+        box.bind("<<Modified>>", on_modified)
+        box.bind("<Return>", on_return)
+        box.bind("<KP_Enter>", on_return)
+        box.bind("<MouseWheel>", on_wheel)
+        box.bind("<Button-4>", on_wheel)
+        box.bind("<Button-5>", on_wheel)
+        box.bind("<Configure>", lambda _e: self._schedule_fit_path_box(box))
+
+    def _schedule_fit_path_box(self, box) -> None:
+        self.after_idle(lambda b=box: self._fit_path_box(b))
+        self.after(40, lambda b=box: self._fit_path_box(b))
+
+    def _count_path_lines(self, box) -> int:
+        box.update_idletasks()
+        current = max(1, int(box.cget("height")))
+        first, last = box.yview()
+        if last - first < 0.999:
+            visible = max(last - first, 0.001)
+            return max(1, int(round(current / visible)))
+        lines = 0
+        idx = "1.0"
+        seen = set()
+        while idx not in seen:
+            seen.add(idx)
+            if box.dlineinfo(idx) is None:
+                break
+            lines += 1
+            nxt = box.index(f"{idx} + 1 displaylines")
+            if nxt == idx:
+                break
+            idx = nxt
+            if lines > 40:
+                break
+        return max(1, lines)
+
+    def _fit_path_box(self, box) -> None:
+        try:
+            if not box.winfo_exists():
+                return
+            current = max(1, int(box.cget("height")))
+            wanted = max(1, min(4, self._count_path_lines(box)))
+            if current != wanted:
+                box.configure(height=wanted)
+                box.update_idletasks()
+                wanted = max(1, min(4, self._count_path_lines(box)))
+                if int(box.cget("height")) != wanted:
+                    box.configure(height=wanted)
+        except tk.TclError:
+            pass
+
+    def _sync_path_box(self, which: str) -> None:
+        box = getattr(self, "input_row" if which == "input" else "output_row", None)
+        variable = self.input_path if which == "input" else self.output_path
+        if box is None:
+            return
+        try:
+            if not box.winfo_exists():
+                return
+            current = box.get("1.0", "end-1c")
+            value = variable.get()
+            if current != value:
+                box.delete("1.0", tk.END)
+                box.insert("1.0", value)
+                box.edit_modified(False)
+            self._schedule_fit_path_box(box)
+        except tk.TclError:
+            pass
+
+    def _reveal_paths(self) -> None:
+        for box in (getattr(self, "input_row", None), getattr(self, "output_row", None)):
+            if box is not None:
+                self._fit_path_box(box)
 
     def _zoom_text(self) -> str:
         return f"{int(round(self.ui_scale * 100))}%"
 
     def _choose_func(self, key: str) -> None:
         previous = self.func.get()
+        self._store_suffix()
         self.func.set(key)
         if key == "imagepdf" and previous != "imagepdf":
             self.orientation.set("竖版")
         elif key == "papersize" and previous != "papersize":
             self.orientation.set("自动")
+        self._load_suffix_for_func()
         self._refresh_fields()
+        if self.input_items:
+            self._guess_output(self.input_items[0] if len(self.input_items) == 1 else self._input_base())
+
+    def _choose_func_index(self, index: int) -> None:
+        if 1 <= index <= len(FUNCTIONS):
+            self._choose_func(FUNCTIONS[index - 1][0])
+
+    def _store_suffix(self) -> None:
+        kind = self.func.get()
+        text = self.suffix.get().strip()
+        if text:
+            self._suffix_map[kind] = text
+
+    def _load_suffix_for_func(self) -> None:
+        kind = self.func.get()
+        default = pdf_ops.DEFAULT_SUFFIX.get(kind, "")
+        if kind == "papersize":
+            default = f"_{self.paper.get() or 'A4'}"
+        self.suffix.set(self._suffix_map.get(kind) or default)
+
+    def _input_base(self) -> str:
+        if not self.input_items:
+            text = self.input_path.get().strip()
+            return text if os.path.isdir(text) else os.path.dirname(text)
+        first = self.input_items[0]
+        return first if os.path.isdir(first) else os.path.dirname(first)
+
+    def _set_inputs(self, paths: list[str]) -> None:
+        clean = []
+        for path in paths:
+            if path and os.path.exists(path):
+                clean.append(os.path.abspath(path))
+        self.input_items = clean
+        if not clean:
+            self.input_path.set("")
+        elif len(clean) == 1:
+            self.input_path.set(clean[0])
+        else:
+            self.input_path.set(f"{len(clean)} 个文件：{os.path.basename(clean[0])} 等")
+        self._refresh_order()
+        self._refresh_fields()
+        if clean:
+            self._guess_output(clean[0] if len(clean) == 1 else self._input_base())
+        self._save_session()
+        self.after_idle(self._reveal_paths)
+
+    def _refresh_order(self) -> None:
+        if not hasattr(self, "order_list"):
+            return
+        self.order_list.delete(0, tk.END)
+        if self.func.get() == "merge":
+            for path in self.input_items:
+                self.order_list.insert(tk.END, os.path.basename(path) if os.path.isfile(path) else path)
+
+    def _move_order(self, delta: int) -> None:
+        if self.func.get() != "merge" or len(self.input_items) < 2:
+            return
+        selected = self.order_list.curselection()
+        if not selected:
+            self.order_list.selection_set(0)
+            selected = (0,)
+        index = selected[0]
+        target = index + delta
+        if target < 0 or target >= len(self.input_items):
+            return
+        self.input_items[index], self.input_items[target] = self.input_items[target], self.input_items[index]
+        self._refresh_order()
+        self.order_list.selection_set(target)
 
     def _paint_nav(self) -> None:
         current = self.func.get()
         for key, btn in self.nav_buttons.items():
             active = key == current
+            row, mark = self.nav_marks[key]
+            bg = COLORS["nav_active"] if active else COLORS["sidebar"]
+            row.configure(bg=bg)
+            mark.configure(bg=COLORS["accent"] if active else bg)
             btn.configure(
-                bg=COLORS["nav_active"] if active else COLORS["sidebar"],
+                bg=bg,
                 fg=COLORS["accent"] if active else COLORS["text"],
-                activebackground=COLORS["nav"],
-                activeforeground=COLORS["text"],
+                activebackground=COLORS["nav_active"] if active else COLORS["nav"],
+                activeforeground=COLORS["accent"] if active else COLORS["text"],
                 font=self.ui_font_bold if active else self.ui_font,
             )
+
+    def _hover_nav(self, key: str, entering: bool) -> None:
+        if key == self.func.get():
+            return
+        row, mark = self.nav_marks[key]
+        bg = COLORS["nav"] if entering else COLORS["sidebar"]
+        row.configure(bg=bg)
+        mark.configure(bg=bg)
+        self.nav_buttons[key].configure(bg=bg)
 
     def _change_zoom(self, delta: float) -> None:
         self._set_zoom(round(self.user_zoom + delta, 2))
@@ -827,43 +1262,65 @@ class PdfGui(_TkBase):
             return
         wrap = max(self._px(240), self.winfo_width() - self._px(300))
         self.hint.configure(wraplength=wrap)
+        if hasattr(self, "shortcut_hint"):
+            self.shortcut_hint.configure(wraplength=wrap)
+        self._reveal_paths()
 
     def _refresh_fields(self) -> None:
         kind = self.func.get()
-        drag = " 也可以把文件或文件夹拖进窗口。" if _DND else ""
+        drag = " 文件拖进窗口当作输入，拖到输出框当作输出。" if _DND else ""
         hints = {
-            "merge": "选一个放着 PDF 的文件夹，输出一个合并后的 PDF。" + drag,
+            "merge": "可选多个 PDF 或一个文件夹，输出一个合并后的 PDF。多个文件可调整顺序。" + drag,
             "split": "选 PDF 文件或文件夹，拆成单页 PDF。" + drag,
             "extract": "选 PDF 文件或文件夹，按页码抽出新的 PDF。页码空着就是全部。" + drag,
-            "rotate": "选 PDF 文件或文件夹，按顺时针旋转。" + drag,
-            "img2pdf": "选一个放着 png/jpg 的文件夹，合成一个 PDF。不会改原图。" + drag,
-            "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。需要 Poppler。" + drag,
-            "imagepdf": "把文字 PDF 按页做成图片版 PDF，适合打印时字体容易乱的情况。需要 Poppler。" + drag,
+            "rotate": "选 PDF 文件或文件夹，向左、向右或旋转 180°。" + drag,
+            "img2pdf": "可选多张 png/jpg 或一个文件夹，合成一个 PDF。不会改原图。" + drag,
+            "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。可按 DPI 或像素。需要 Poppler。" + drag,
+            "imagepdf": "把文字 PDF 按页做成图片版 PDF。可按 DPI 或像素。需要 Poppler。" + drag,
             "papersize": "把每一页缩放并居中到指定纸张，保留原来的文字和线条。" + drag,
             "even": "奇数页的 PDF 在末尾补一页空白，方便双面打印。不改原文件。" + drag,
         }
         self.hint.configure(text=hints[kind])
-        for row in (self.pages_row, self.dpi_row, self.angle_row, self.bookmark_row, self.paper_row, self.orient_row):
+        for row in (
+            self.pages_row,
+            self.dpi_row,
+            self.pixel_row,
+            self.render_row,
+            self.angle_row,
+            self.bookmark_row,
+            self.paper_row,
+            self.orient_row,
+            self.order_box,
+        ):
             row.pack_forget()
         if kind == "merge":
+            if len(self.input_items) > 1:
+                self.order_box.pack(fill=tk.X, pady=self._px(3))
             self.bookmark_row.pack(anchor=tk.W)
         elif kind == "rotate":
             self.angle_row.pack(anchor=tk.W)
         elif kind == "pdf2img":
             self.pages_row.pack(fill=tk.X, pady=self._px(3))
             self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+            if self.clarity_mode.get() == "像素":
+                self.pixel_row.pack(fill=tk.X, pady=self._px(3))
         elif kind == "extract":
             self.pages_row.pack(fill=tk.X, pady=self._px(3))
         elif kind == "imagepdf":
             self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+            if self.clarity_mode.get() == "像素":
+                self.pixel_row.pack(fill=tk.X, pady=self._px(3))
+            self.render_row.pack(fill=tk.X, pady=self._px(3))
             self.paper_row.pack(fill=tk.X, pady=self._px(3))
             self.orient_row.pack(fill=tk.X, pady=self._px(3))
         elif kind == "papersize":
             self.paper_row.pack(fill=tk.X, pady=self._px(3))
             self.orient_row.pack(fill=tk.X, pady=self._px(3))
+            self._load_suffix_for_func()
         self._paint_nav()
         self._refresh_poppler()
         self._update_wrap()
+        self.after_idle(self._reveal_paths)
 
     def _orient_key(self) -> str:
         label = self.orientation.get()
@@ -871,6 +1328,13 @@ class PdfGui(_TkBase):
             if text == label:
                 return key
         return "auto"
+
+    def _rotate_degrees(self) -> int:
+        label = self.angle.get()
+        for text, degrees in ROTATE_LABELS:
+            if text == label:
+                return degrees
+        return 270
 
     def _refresh_poppler(self) -> None:
         if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
@@ -911,7 +1375,14 @@ class PdfGui(_TkBase):
             wraplength=self._px(460),
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(self._px(12), 0))
-        drag = "可以把文件或文件夹拖进窗口，当作输入。" if _DND else "拖拽组件这次没有装上，先用「选择」。"
+        ttk.Label(
+            box,
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换功能，Esc 停止，Ctrl+加/减/0 缩放。",
+            style="Muted.TLabel",
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(self._px(6), 0))
+        drag = "文件或文件夹拖进窗口当作输入，拖到输出框当作输出。" if _DND else "拖拽组件这次没有装上，先用「选文件」。"
         ttk.Label(box, text=drag, style="Muted.TLabel", wraplength=self._px(460), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(self._px(6), self._px(14))
         )
@@ -1005,54 +1476,69 @@ class PdfGui(_TkBase):
                 found.append(os.path.abspath(text))
         return found
 
-    def _choose_dropped(self, paths: list[str]) -> str:
-        if not paths:
-            return ""
+    def _widget_is_or_in(self, widget, target) -> bool:
+        current = widget
+        while current is not None:
+            if current == target:
+                return True
+            current = getattr(current, "master", None)
+        return False
+
+    def _output_wants_file(self) -> bool:
         kind = self.func.get()
-        if len(paths) == 1:
-            path = paths[0]
-            if kind in PDF_OUTPUT and os.path.isfile(path):
-                return os.path.dirname(path)
-            return path
-        parent = os.path.commonpath(paths)
-        if os.path.isfile(parent):
-            parent = os.path.dirname(parent)
-        return parent
+        items = self._current_inputs()
+        single_file = len(items) == 1 and os.path.isfile(items[0])
+        return kind in PDF_OUTPUT or (kind not in MANY_OUTPUT and single_file)
+
+    def _set_output_from_drop(self, paths: list[str]) -> None:
+        path = paths[0]
+        if os.path.isdir(path):
+            if self._output_wants_file():
+                name = os.path.basename(self.output_path.get().strip()) or "合并.pdf"
+                if not name.lower().endswith(".pdf"):
+                    name += ".pdf"
+                path = os.path.join(path, name)
+        elif not self._output_wants_file():
+            path = os.path.dirname(path) or path
+        self.output_path.set(path)
+        self._save_session()
+        self.after_idle(self._reveal_paths)
+        self._append("输出已设为：" + path)
 
     def _on_drop(self, event) -> None:
         if self.busy:
             return
         paths = self._split_drop(getattr(event, "data", "") or "")
-        chosen = self._choose_dropped(paths)
-        if not chosen:
+        if not paths:
             return
-        self.input_path.set(chosen)
-        if not self.output_path.get().strip():
-            self._guess_output(chosen)
-        self._append("已拖入：" + chosen)
+        if self._widget_is_or_in(getattr(event, "widget", None), getattr(self, "output_row", None)):
+            self._set_output_from_drop(paths)
+            return
+        self._set_inputs(paths)
+        self._append("已拖入：" + "、".join(os.path.basename(path) for path in paths))
+
+    def _browse_files(self) -> None:
+        kind = self.func.get()
+        paths = filedialog.askopenfilenames(
+            title="选择文件",
+            filetypes=FILE_TYPES.get(kind, DEFAULT_FILE_TYPES),
+        )
+        if paths:
+            self._set_inputs(list(paths))
+
+    def _browse_folder(self) -> None:
+        path = filedialog.askdirectory(title="选择输入文件夹")
+        if path:
+            self._set_inputs([path])
 
     def _browse_input(self) -> None:
-        kind = self.func.get()
-        if kind in PDF_OUTPUT:
-            path = filedialog.askdirectory(title="选择输入文件夹")
-        elif kind in FILE_OR_DIR:
-            path = filedialog.askopenfilename(
-                title="选择 PDF，取消后再选文件夹",
-                filetypes=[("PDF", "*.pdf"), ("全部", "*.*")],
-            )
-            if not path:
-                path = filedialog.askdirectory(title="选择输入文件夹")
-        else:
-            path = filedialog.askdirectory(title="选择输入文件夹")
-        if path:
-            self.input_path.set(path)
-            if not self.output_path.get():
-                self._guess_output(path)
+        self._browse_files()
 
     def _browse_output(self) -> None:
         kind = self.func.get()
-        src = self.input_path.get().strip()
-        save_pdf = kind in PDF_OUTPUT or (kind in MAYBE_PDF_OUTPUT and os.path.isfile(src))
+        items = self._current_inputs()
+        single_file = len(items) == 1 and os.path.isfile(items[0])
+        save_pdf = kind in PDF_OUTPUT or (kind not in MANY_OUTPUT and single_file)
         if save_pdf:
             path = filedialog.asksaveasfilename(
                 title="保存 PDF",
@@ -1063,117 +1549,207 @@ class PdfGui(_TkBase):
             path = filedialog.askdirectory(title="选择输出文件夹")
         if path:
             self.output_path.set(path)
+            self._save_session()
+            self.after_idle(self._reveal_paths)
+
+    def _current_inputs(self) -> list[str]:
+        if self.input_items:
+            return list(self.input_items)
+        text = self.input_path.get().strip()
+        return [text] if text else []
 
     def _guess_output(self, src: str) -> None:
         kind = self.func.get()
-        base = src if os.path.isdir(src) else os.path.dirname(src)
+        items = self._current_inputs() or [src]
+        first = items[0]
+        base = first if os.path.isdir(first) else os.path.dirname(first)
+        suffix = self.suffix.get().strip() or pdf_ops.DEFAULT_SUFFIX.get(kind, "")
+        single = len(items) == 1 and os.path.isfile(first)
+        stem = os.path.splitext(os.path.basename(first))[0] if single else ""
         if kind == "merge":
-            self.output_path.set(os.path.join(base, "merged.pdf"))
+            name = suffix if suffix.lower().endswith(".pdf") else (suffix or "合并.pdf")
+            if not name.lower().endswith(".pdf"):
+                name += ".pdf"
+            self.output_path.set(os.path.join(base, name))
         elif kind == "img2pdf":
-            self.output_path.set(os.path.join(base, "images.pdf"))
-        elif kind == "split":
-            self.output_path.set(os.path.join(base, "split_pages"))
-        elif kind == "rotate":
-            self.output_path.set(os.path.join(base, "rotated"))
-        elif kind == "pdf2img":
-            self.output_path.set(os.path.join(base, "pdf_images"))
-        elif kind == "extract":
-            if os.path.isfile(src):
-                stem = os.path.splitext(os.path.basename(src))[0]
-                self.output_path.set(os.path.join(base, f"{stem}_selected.pdf"))
+            name = suffix if suffix.lower().endswith(".pdf") else (suffix or "图片.pdf")
+            if not name.lower().endswith(".pdf"):
+                name += ".pdf"
+            self.output_path.set(os.path.join(base, name))
+        elif kind in MANY_OUTPUT:
+            if single:
+                self.output_path.set(os.path.join(base, f"{stem}{suffix}"))
             else:
-                self.output_path.set(os.path.join(base, "selected_pages"))
-        elif kind == "imagepdf":
-            if os.path.isfile(src):
-                stem = os.path.splitext(os.path.basename(src))[0]
-                self.output_path.set(os.path.join(base, f"{stem}_image.pdf"))
-            else:
-                self.output_path.set(os.path.join(base, "image_pdfs"))
-        elif kind == "papersize":
-            self.output_path.set(os.path.join(base, "sized_pdfs"))
-        elif kind == "even":
-            self.output_path.set(os.path.join(base, "even_pages"))
+                self.output_path.set(base)
+        elif single:
+            self.output_path.set(os.path.join(base, f"{stem}{suffix}.pdf"))
+        else:
+            self.output_path.set(base)
+        self.after_idle(self._reveal_paths)
 
     def _append(self, text: str) -> None:
         self.log.insert(tk.END, text + "\n")
         self.log.see(tk.END)
         self._log_cache = self.log.get("1.0", "end-1c")
 
+    def _clarity_size(self):
+        if self.clarity_mode.get() != "像素":
+            return None
+        def num(text: str):
+            text = text.strip()
+            return int(text) if text else None
+        size = pdf_ops.pixel_size(num(self.pixel_w.get()), num(self.pixel_h.get()), num(self.pixel_long.get()))
+        if not size:
+            raise ValueError("按像素时，请填写宽、高或最长边")
+        return size
+
+    def _warn_clarity(self) -> bool:
+        if self.func.get() not in POPPLER_FUNCS:
+            return True
+        reasons = []
+        if self.clarity_mode.get() == "DPI":
+            dpi = int(self.dpi.get().strip() or "300")
+            if dpi > 600:
+                reasons.append(f"DPI 为 {dpi}，高于 600")
+        else:
+            size = self._clarity_size()
+            longest = max(item for item in size if item)
+            if longest > 8000:
+                reasons.append(f"最长边 {longest} 像素，超过 8000")
+        if not reasons:
+            return True
+        return messagebox.askyesno(APP_TITLE, "、".join(reasons) + "。可能很慢、很占内存。继续吗？")
+
+    def _confirm_overwrite(self, dst: str) -> bool:
+        if dst and os.path.exists(dst):
+            return messagebox.askyesno(APP_TITLE, f"输出已存在，要覆盖吗？\n{dst}")
+        return True
+
     def _start(self) -> None:
         if self.busy:
             return
-        src = self.input_path.get().strip()
+        items = self._current_inputs()
         dst = self.output_path.get().strip()
-        if not src or not dst:
+        if not items or not dst:
             messagebox.showwarning(APP_TITLE, "先选输入和输出。")
             return
         if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
             self._refresh_poppler()
             messagebox.showerror(APP_TITLE, pdf_ops.poppler_help_text())
             return
+        try:
+            size = self._clarity_size() if self.func.get() in POPPLER_FUNCS else None
+            if not self._warn_clarity():
+                return
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return
+        if not self._confirm_overwrite(dst):
+            return
+        self._store_suffix()
         options = {
             "bookmark": self.bookmark.get(),
-            "angle": self.angle.get(),
+            "angle": self._rotate_degrees(),
             "pages": self.pages.get().strip(),
             "dpi": self.dpi.get().strip() or "300",
             "paper": self.paper.get().strip() or "A4",
             "orientation": self._orient_key(),
+            "recursive": self.recursive.get(),
+            "suffix": self.suffix.get().strip(),
+            "size": size,
+            "max_render_dpi": self.max_render_dpi.get().strip() or "2400",
+            "items": items,
         }
+        self._save_session()
         self.busy = True
+        self._cancel.clear()
         self.start_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state=tk.NORMAL)
+        self.progress.configure(value=0)
+        self.progress_label.configure(text="")
         self._append("开始处理…")
         threading.Thread(
             target=self._run,
-            args=(self.func.get(), src, dst, options),
+            args=(self.func.get(), items, dst, options),
             daemon=True,
         ).start()
 
-    def _run(self, kind: str, src: str, dst: str, options: dict) -> None:
-        def progress(message: str) -> None:
-            self.after(0, self._append, message)
+    def _run(self, kind: str, items: list[str], dst: str, options: dict) -> None:
+        def progress(message: str, current=None, total=None) -> None:
+            self.after(0, self._on_progress, message, current, total)
 
+        def cancel() -> bool:
+            return self._cancel.is_set()
+
+        src = items[0] if len(items) == 1 else items
+        files = items if all(os.path.isfile(path) for path in items) else None
+        suffix = options["suffix"]
         try:
+            written = []
             if kind == "merge":
-                pdf_ops.merge_pdfs(src, dst, add_bookmark=options["bookmark"], progress=progress)
+                pdfs = pdf_ops.list_pdfs(items, recursive=options["recursive"], skip_paths=[dst])
+                if files:
+                    pdfs = [path for path in items if path.lower().endswith(".pdf")]
+                written = [pdf_ops.merge_pdfs(items, dst, add_bookmark=options["bookmark"], progress=progress, files=pdfs, cancel=cancel)]
             elif kind == "split":
-                pdf_ops.split_pdfs(src, dst, progress=progress)
+                written = pdf_ops.split_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_单页")
             elif kind == "rotate":
-                pdf_ops.rotate_pdfs(src, int(options["angle"]), output_dir=dst, progress=progress)
+                written = pdf_ops.rotate_pdfs(src, int(options["angle"]), output_dir=dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_旋转")
             elif kind == "img2pdf":
-                pdf_ops.images_to_pdf(src, dst, progress=progress)
+                images = files if files else None
+                written = [pdf_ops.images_to_pdf(items, dst, progress=progress, files=images, recursive=options["recursive"], cancel=cancel)]
             elif kind == "pdf2img":
-                pages = options["pages"] or None
-                dpi = int(options["dpi"])
-                pdf_ops.pdf_to_images(src, dst, pages=pages, dpi=dpi, progress=progress)
+                written = [pdf_ops.pdf_to_images(src, dst, pages=options["pages"] or None, dpi=int(options["dpi"]), progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_图片", size=options["size"])]
             elif kind == "extract":
-                pdf_ops.extract_pages_pdf(src, dst, pages=options["pages"] or None, progress=progress)
+                written = pdf_ops.extract_pages_pdf(src, dst, pages=options["pages"] or None, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_选页")
             elif kind == "imagepdf":
-                pdf_ops.pdfs_to_image_pdfs(
+                written = pdf_ops.pdfs_to_image_pdfs(
                     src,
                     dst,
                     dpi=int(options["dpi"]),
                     paper=options["paper"],
                     orientation=options["orientation"],
                     progress=progress,
+                    recursive=options["recursive"],
+                    cancel=cancel,
+                    suffix=suffix or "_图片版",
+                    max_render_dpi=int(options["max_render_dpi"]),
+                    size=options["size"],
                 )
             elif kind == "papersize":
-                pdf_ops.resize_pdfs(
+                written = pdf_ops.resize_pdfs(
                     src,
                     dst,
                     paper=options["paper"],
                     orientation=options["orientation"],
                     progress=progress,
+                    recursive=options["recursive"],
+                    cancel=cancel,
+                    suffix=suffix or f"_{options['paper']}",
                 )
             elif kind == "even":
-                pdf_ops.make_even_pdfs(src, dst, progress=progress)
+                written = pdf_ops.make_even_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_偶数页")
+            self._last_outputs = written
             self.after(0, self._done, True, "处理完成。")
+        except pdf_ops.Cancelled:
+            self.after(0, self._done, False, "已停止。")
         except Exception as exc:
             detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
             self.after(0, self._done, False, detail)
 
+    def _on_progress(self, message: str, current=None, total=None) -> None:
+        self._append(message)
+        if current is not None and total:
+            value = max(0, min(100, int(current * 100 / total)))
+            self.progress.configure(value=value)
+            self.progress_label.configure(text=f"{current}/{total}")
+
     def _done(self, ok: bool, message: str) -> None:
         self.busy = False
         self.start_btn.configure(state=tk.NORMAL)
+        self.stop_btn.configure(state=tk.DISABLED)
+        if ok:
+            self.progress.configure(value=100)
         self._append(message)
         if ok:
             if self.popup_on_done.get():
@@ -1184,17 +1760,60 @@ class PdfGui(_TkBase):
     def _save_popup_pref(self) -> None:
         save_gui_config(popup_on_done=bool(self.popup_on_done.get()))
 
+    def _save_remember_pref(self) -> None:
+        self._save_session()
+
+    def _save_session(self) -> None:
+        self._store_suffix()
+        remember = bool(self.remember_files.get())
+        save_gui_config(
+            func=self.func.get(),
+            remember_files=remember,
+            input_path=self.input_path.get() if remember else "",
+            output_path=self.output_path.get() if remember else "",
+            input_items=list(self.input_items) if remember else [],
+            recursive=bool(self.recursive.get()),
+            suffixes=self._suffix_map,
+        )
+
+    def _request_stop(self) -> None:
+        if self.busy:
+            self._cancel.set()
+            self._append("正在停止…")
+
+    def _on_close(self) -> None:
+        if self.busy:
+            if not messagebox.askyesno(APP_TITLE, "正在处理，关闭窗口会中断，并可能留下不完整文件。要关闭吗？"):
+                return
+            self._cancel.set()
+        self._save_session()
+        self.destroy()
+
+    def _open_path(self, path: str) -> None:
+        if not path:
+            return
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def _open_output(self) -> None:
         path = self.output_path.get().strip()
         if not path:
             return
         target = path if os.path.isdir(path) else os.path.dirname(path) or path
-        if sys.platform.startswith("win"):
-            os.startfile(target)  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", target])
-        else:
-            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._open_path(target)
+
+    def _open_result(self) -> None:
+        for path in self._last_outputs:
+            if path and os.path.exists(path):
+                self._open_path(path)
+                return
+        path = self.output_path.get().strip()
+        if path and os.path.exists(path):
+            self._open_path(path)
 
 
 def main() -> None:

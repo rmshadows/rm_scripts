@@ -6,27 +6,67 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Sequence, Union
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter, Transformation
+from pdf2image import convert_from_path
 
 import m_PDF
 import m_System
 
-Progress = Optional[Callable[[str], None]]
+Progress = Optional[Callable[..., None]]
+Cancel = Optional[Callable[[], bool]]
+PathLike = Union[str, Sequence[str]]
 
 POPPLER_HOME = "https://poppler.freedesktop.org/"
 POPPLER_RELEASES = "https://poppler.freedesktop.org/releases.html"
 POPPLER_WINDOWS = "https://github.com/oschwartz10612/poppler-windows/releases"
 PDF2IMAGE_INSTALL = "https://pdf2image.readthedocs.io/en/latest/installation.html"
 
+PAPER_SIZES = {
+    "A4": (595.276, 841.890),
+    "A3": (841.890, 1190.551),
+    "A5": (419.528, 595.276),
+    "Letter": (612.000, 792.000),
+    "Legal": (612.000, 1008.000),
+    "Tabloid": (792.000, 1224.000),
+}
+SIZE_TOLERANCE_PT = 3.0
+DPI_MIN = 36
+DPI_MAX = 2400
+IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 
-def log(progress: Progress, message: str) -> None:
+DEFAULT_SUFFIX = {
+    "merge": "合并.pdf",
+    "img2pdf": "图片.pdf",
+    "extract": "_选页",
+    "rotate": "_旋转",
+    "papersize": "_A4",
+    "even": "_偶数页",
+    "imagepdf": "_图片版",
+    "split": "_单页",
+    "pdf2img": "_图片",
+}
+
+
+class Cancelled(RuntimeError):
+    """用户请求停止。"""
+
+
+def log(progress: Progress, message: str, current: Optional[int] = None, total: Optional[int] = None) -> None:
     if progress:
-        progress(message)
+        try:
+            progress(message, current, total)
+        except TypeError:
+            progress(message)
     else:
         print(message)
+
+
+def check_cancel(cancel: Cancel) -> None:
+    if cancel and cancel():
+        raise Cancelled("已停止")
 
 
 def find_pdftoppm() -> Optional[str]:
@@ -55,197 +95,142 @@ def ensure_poppler() -> None:
         raise RuntimeError(poppler_help_text())
 
 
-def list_pdfs(path: str) -> List[str]:
-    if os.path.isfile(path) and path.lower().endswith(".pdf"):
-        return [os.path.abspath(path)]
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"找不到 PDF 或目录：{path}")
-    files = m_System.getSuffixFile("pdf", path, False)
-    files = [os.path.abspath(item) for item in files]
-    return m_System.natsorted(files)
-
-
-def merge_pdfs(input_dir: str, output_pdf: str, add_bookmark: bool = False, progress: Progress = None) -> str:
-    if not os.path.isdir(input_dir):
-        raise FileNotFoundError(f"合并需要一个放着 PDF 的文件夹：{input_dir}")
-    pdfs = list_pdfs(input_dir)
-    if not pdfs:
-        raise FileNotFoundError(f"目录里没有 PDF：{input_dir}")
-    os.makedirs(os.path.dirname(os.path.abspath(output_pdf)) or ".", exist_ok=True)
-    log(progress, f"合并 {len(pdfs)} 个 PDF")
-    m_PDF.mergePdfs(input_dir, output_pdf, filepathOrder=pdfs, add_bookmark=add_bookmark)
-    log(progress, f"合并完成：{output_pdf}")
-    return output_pdf
-
-
-def split_pdfs(input_path: str, output_dir: str, progress: Progress = None) -> List[str]:
-    pdfs = list_pdfs(input_path)
-    if not pdfs:
-        raise FileNotFoundError(f"没有可拆分的 PDF：{input_path}")
-    os.makedirs(output_dir, exist_ok=True)
-    done = []
-    for pdf in pdfs:
-        log(progress, f"拆分：{os.path.basename(pdf)}")
-        m_PDF.batch_split_pdf(pdf, output_dir)
-        done.append(pdf)
-    log(progress, f"拆分完成：{output_dir}")
-    return done
-
-
-def rotate_one(input_pdf: str, output_pdf: str, angle: int) -> None:
-    reader = m_PDF.PdfReader(input_pdf)
-    writer = m_PDF.PdfWriter()
-    for page in reader.pages:
-        page.rotate(angle)
-        writer.add_page(page)
-    os.makedirs(os.path.dirname(os.path.abspath(output_pdf)) or ".", exist_ok=True)
-    with open(output_pdf, "wb") as handle:
-        writer.write(handle)
-
-
-def rotate_pdfs(
-    input_path: str,
-    angle: int,
-    output_dir: Optional[str] = None,
-    delete_original: bool = False,
-    progress: Progress = None,
-) -> List[str]:
-    if angle not in (90, 180, 270):
-        raise ValueError("旋转角度只支持 90、180、270")
-    pdfs = list_pdfs(input_path)
-    if not pdfs:
-        raise FileNotFoundError(f"没有可旋转的 PDF：{input_path}")
-    written = []
-    for pdf in pdfs:
-        base = os.path.basename(pdf)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
-            dest = os.path.join(output_dir, base)
-        elif delete_original:
-            dest = pdf + ".rotating.pdf"
-        else:
-            dest = os.path.join(os.path.dirname(pdf), f"rotated_{base}")
-        log(progress, f"旋转 {angle}°：{base}")
-        rotate_one(pdf, dest, angle)
-        if delete_original and not output_dir:
-            os.replace(dest, pdf)
-            dest = pdf
-        elif delete_original and output_dir:
-            os.remove(pdf)
-        written.append(dest)
-    log(progress, "旋转完成")
-    return written
-
-
-def _convert_image_to_jpg(src: str, dst: str) -> None:
-    with Image.open(src) as img:
-        if img.mode in ("RGBA", "P"):
-            img = img.convert("RGB")
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-        img.save(dst, "JPEG")
-
-
-def images_to_pdf(
-    input_dir: str,
-    output_pdf: str,
-    add_bookmark: bool = True,
-    progress: Progress = None,
-) -> str:
-    if not os.path.isdir(input_dir):
-        raise FileNotFoundError(f"找不到图片目录：{input_dir}")
-    images: List[str] = []
-    for ext in ("png", "jpg", "jpeg"):
-        images.extend(m_System.getSuffixFile(ext, input_dir, False))
-    images = m_System.natsorted(images)
-    if not images:
-        raise FileNotFoundError(f"目录里没有 png/jpg/jpeg：{input_dir}")
-
-    tmp = tempfile.mkdtemp(prefix="pdftools-img-")
-    try:
-        converted = []
-        for index, src in enumerate(images, 1):
-            dst = os.path.join(tmp, f"{index:04d}.jpg")
-            log(progress, f"准备图片：{os.path.basename(src)}")
-            ext = os.path.splitext(src)[1].lower()
-            if ext in (".jpg", ".jpeg"):
-                with Image.open(src) as img:
-                    if img.mode != "RGB":
-                        _convert_image_to_jpg(src, dst)
-                    else:
-                        shutil.copy2(src, dst)
-            else:
-                _convert_image_to_jpg(src, dst)
-            converted.append(dst)
-        os.makedirs(os.path.dirname(os.path.abspath(output_pdf)) or ".", exist_ok=True)
-        log(progress, f"合成 PDF：{len(converted)} 页")
-        m_PDF.image2pdf(tmp, output_pdf, content=add_bookmark, order=converted, removePngJpeg=False)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    log(progress, f"图片转 PDF 完成：{output_pdf}")
-    return output_pdf
-
-
-def pdf_to_images(
-    input_path: str,
-    output_dir: str,
-    pages: Optional[str] = None,
-    dpi: int = 300,
-    progress: Progress = None,
-) -> str:
-    ensure_poppler()
-    pdfs = list_pdfs(input_path)
-    if not pdfs:
-        raise FileNotFoundError(f"没有可转图片的 PDF：{input_path}")
-    os.makedirs(output_dir, exist_ok=True)
-    for pdf in pdfs:
-        name = os.path.splitext(os.path.basename(pdf))[0]
-        dest = output_dir if len(pdfs) == 1 and os.path.isfile(input_path) else os.path.join(output_dir, name)
-        os.makedirs(dest, exist_ok=True)
-        log(progress, f"转图片：{os.path.basename(pdf)}")
-        m_PDF.extract_pages_to_jpg(pdf, dest, pages, dpi=dpi, max_size=None, mode="dpi")
-    log(progress, f"PDF 转图片完成：{output_dir}")
-    return output_dir
-
-
-PAPER_SIZES = {
-    "A4": (595.276, 841.890),
-    "A3": (841.890, 1190.551),
-    "A5": (419.528, 595.276),
-    "Letter": (612.000, 792.000),
-    "Legal": (612.000, 1008.000),
-    "Tabloid": (792.000, 1224.000),
-}
-SIZE_TOLERANCE_PT = 3.0
-
-
 def _is_inside(child: str, parent: str) -> bool:
     child_abs = os.path.abspath(child)
     parent_abs = os.path.abspath(parent)
     return child_abs == parent_abs or child_abs.startswith(parent_abs + os.sep)
 
 
-def list_pdfs_tree(path: str, skip_dir: Optional[str] = None) -> List[str]:
-    if os.path.isfile(path) and path.lower().endswith(".pdf"):
-        return [os.path.abspath(path)]
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"找不到 PDF 或目录：{path}")
+def _norm_inputs(inputs: PathLike) -> List[str]:
+    if isinstance(inputs, (str, os.PathLike)):
+        text = str(inputs).strip()
+        if not text:
+            return []
+        if os.pathsep in text and not os.path.exists(text):
+            return [os.path.abspath(part.strip()) for part in text.split(os.pathsep) if part.strip()]
+        return [os.path.abspath(text)]
+    return [os.path.abspath(str(item)) for item in inputs if str(item).strip()]
+
+
+def _skip_set(skip_paths: Optional[Iterable[str]]) -> List[str]:
+    found = []
+    for item in skip_paths or []:
+        if item:
+            found.append(os.path.abspath(item))
+    return found
+
+
+def _should_skip(path: str, skip_paths: Sequence[str], source_roots: Sequence[str] = ()) -> bool:
+    abs_path = os.path.abspath(path)
+    roots = {os.path.abspath(root) for root in source_roots if os.path.isdir(root)}
+    for skip in skip_paths:
+        if abs_path == skip:
+            return True
+        if os.path.isdir(skip) and _is_inside(abs_path, skip) and os.path.abspath(skip) not in roots:
+            return True
+    return False
+
+
+def output_skip_paths(inputs: PathLike, output: str) -> List[str]:
+    if not output:
+        return []
+    out = os.path.abspath(output)
+    sources = _norm_inputs(inputs)
+    for source in sources:
+        source_abs = os.path.abspath(source)
+        if os.path.isdir(source_abs) and source_abs == out:
+            return []
+        if os.path.isfile(source_abs) and os.path.dirname(source_abs) == out:
+            return []
+    return [out]
+
+
+def list_pdfs(
+    inputs: PathLike,
+    recursive: bool = False,
+    skip_paths: Optional[Iterable[str]] = None,
+    skip_suffix: str = "",
+) -> List[str]:
+    skip = _skip_set(skip_paths)
+    sources = _norm_inputs(inputs)
     found: List[str] = []
-    skip = os.path.abspath(skip_dir) if skip_dir else None
-    root = os.path.abspath(path)
-    for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [name for name in sorted(dirnames) if not name.startswith(".")]
-        if skip and _is_inside(dirpath, skip) and os.path.abspath(dirpath) != root:
-            dirnames[:] = []
+    seen = set()
+    for path in sources:
+        if os.path.isfile(path) and path.lower().endswith(".pdf"):
+            if skip_suffix and _stem(path).endswith(skip_suffix):
+                continue
+            if path not in seen and not _should_skip(path, skip, sources):
+                found.append(path)
+                seen.add(path)
             continue
-        for name in filenames:
-            if name.startswith(".") or not name.lower().endswith(".pdf"):
-                continue
-            full = os.path.abspath(os.path.join(dirpath, name))
-            if skip and _is_inside(full, skip):
-                continue
-            found.append(full)
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f"找不到 PDF 或目录：{path}")
+        if recursive:
+            for dirpath, dirnames, filenames in os.walk(path):
+                dirnames[:] = [name for name in sorted(dirnames) if not name.startswith(".")]
+                if _should_skip(dirpath, skip, sources) and os.path.abspath(dirpath) != os.path.abspath(path):
+                    dirnames[:] = []
+                    continue
+                for name in filenames:
+                    if name.startswith(".") or not name.lower().endswith(".pdf"):
+                        continue
+                    if skip_suffix and _stem(name).endswith(skip_suffix):
+                        continue
+                    full = os.path.abspath(os.path.join(dirpath, name))
+                    if full not in seen and not _should_skip(full, skip, sources):
+                        found.append(full)
+                        seen.add(full)
+        else:
+            for name in os.listdir(path):
+                if name.startswith(".") or not name.lower().endswith(".pdf"):
+                    continue
+                if skip_suffix and _stem(name).endswith(skip_suffix):
+                    continue
+                full = os.path.abspath(os.path.join(path, name))
+                if os.path.isfile(full) and full not in seen and not _should_skip(full, skip, sources):
+                    found.append(full)
+                    seen.add(full)
     return m_System.natsorted(found)
+
+
+def list_images(
+    inputs: PathLike,
+    recursive: bool = False,
+    skip_paths: Optional[Iterable[str]] = None,
+) -> List[str]:
+    skip = _skip_set(skip_paths)
+    sources = _norm_inputs(inputs)
+    found: List[str] = []
+    seen = set()
+    for path in sources:
+        if os.path.isfile(path) and os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+            if path not in seen and not _should_skip(path, skip, sources):
+                found.append(path)
+                seen.add(path)
+            continue
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f"找不到图片或目录：{path}")
+        if recursive:
+            walker = os.walk(path)
+        else:
+            walker = [(path, [], os.listdir(path))]
+        for dirpath, dirnames, filenames in walker:
+            if recursive:
+                dirnames[:] = [name for name in sorted(dirnames) if not name.startswith(".")]
+            for name in filenames:
+                ext = os.path.splitext(name)[1].lower()
+                if name.startswith(".") or ext not in IMAGE_EXTS:
+                    continue
+                full = os.path.abspath(os.path.join(dirpath, name))
+                if os.path.isfile(full) and full not in seen and not _should_skip(full, skip, sources):
+                    found.append(full)
+                    seen.add(full)
+    return m_System.natsorted(found)
+
+
+def list_pdfs_tree(path: str, skip_dir: Optional[str] = None) -> List[str]:
+    skip = [skip_dir] if skip_dir else None
+    return list_pdfs(path, recursive=True, skip_paths=skip)
 
 
 def _open_reader(path: str) -> PdfReader:
@@ -254,6 +239,8 @@ def _open_reader(path: str) -> PdfReader:
         try:
             if reader.decrypt("") == 0:
                 raise RuntimeError(f"PDF 已加密，无法处理：{path}")
+        except RuntimeError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"PDF 可能已加密，无法处理：{path}") from exc
     return reader
@@ -265,23 +252,48 @@ def _write_pdf(writer: PdfWriter, dest: str) -> None:
         writer.write(handle)
 
 
-def _dest_pdf(src: str, input_path: str, output: str, suffix: str = "") -> str:
-    src_abs = os.path.abspath(src)
-    if os.path.isfile(input_path):
+def _stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _ensure_pdf_name(name: str) -> str:
+    text = (name or "").strip() or "输出.pdf"
+    if not text.lower().endswith(".pdf"):
+        text += ".pdf"
+    return text
+
+
+def output_base_dir(inputs: PathLike, output: str) -> str:
+    if output:
         if output.lower().endswith(".pdf"):
-            dest = os.path.abspath(output)
-        else:
-            os.makedirs(output, exist_ok=True)
-            base = os.path.splitext(os.path.basename(src))[0]
-            dest = os.path.abspath(os.path.join(output, f"{base}{suffix}.pdf"))
+            return os.path.dirname(os.path.abspath(output)) or "."
+        return os.path.abspath(output)
+    paths = _norm_inputs(inputs)
+    if not paths:
+        return os.getcwd()
+    first = paths[0]
+    return first if os.path.isdir(first) else os.path.dirname(first)
+
+
+def dest_pdf_for(
+    src: str,
+    output: str,
+    suffix: str,
+    single_file_input: bool,
+    input_root: Optional[str] = None,
+) -> str:
+    src_abs = os.path.abspath(src)
+    if single_file_input and output.lower().endswith(".pdf"):
+        dest = os.path.abspath(output)
     else:
-        rel = os.path.relpath(src_abs, os.path.abspath(input_path))
-        dest = os.path.abspath(os.path.join(output, rel))
-        if suffix:
-            root, ext = os.path.splitext(dest)
-            dest = root + suffix + ext
-        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-    if dest == src_abs:
+        folder = output_base_dir(src, output)
+        if input_root and os.path.isdir(input_root) and _is_inside(src_abs, input_root):
+            rel_dir = os.path.dirname(os.path.relpath(src_abs, os.path.abspath(input_root)))
+            if rel_dir and rel_dir != ".":
+                folder = os.path.join(folder, rel_dir)
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, f"{_stem(src)}{suffix}.pdf")
+    if os.path.abspath(dest) == src_abs:
         raise RuntimeError(f"输出不能覆盖原文件：{src}")
     return dest
 
@@ -298,26 +310,317 @@ def parse_pages(pages: Optional[str], page_count: int) -> List[int]:
     return numbers
 
 
+def check_dpi(dpi: int) -> int:
+    if dpi < DPI_MIN or dpi > DPI_MAX:
+        raise ValueError(f"DPI 需要在 {DPI_MIN} 到 {DPI_MAX} 之间")
+    return dpi
+
+
+def pixel_size(width: Optional[int], height: Optional[int], longest: Optional[int]) -> Optional[tuple]:
+    if longest:
+        return (int(longest), None)
+    if width and height:
+        return (int(width), int(height))
+    if width:
+        return (int(width), None)
+    if height:
+        return (None, int(height))
+    return None
+
+
+def _run_batch(items: List[str], worker, progress: Progress, cancel: Cancel, continue_on_error: bool) -> tuple[list, list]:
+    done = []
+    failed = []
+    total = max(1, len(items))
+    for index, item in enumerate(items, 1):
+        check_cancel(cancel)
+        try:
+            worker(item, index, total)
+            done.append(item)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            failed.append((item, str(exc)))
+            log(progress, f"失败：{os.path.basename(item)}  {exc}", index, total)
+    return done, failed
+
+
+def merge_pdfs(
+    input_dir: PathLike,
+    output_pdf: str,
+    add_bookmark: bool = False,
+    progress: Progress = None,
+    files: Optional[Sequence[str]] = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+) -> str:
+    pdfs = list(files) if files else list_pdfs(input_dir, recursive=recursive, skip_paths=output_skip_paths(input_dir, output_pdf))
+    if not pdfs:
+        raise FileNotFoundError("没有可合并的 PDF")
+    for pdf in pdfs:
+        _open_reader(pdf)
+    os.makedirs(os.path.dirname(os.path.abspath(output_pdf)) or ".", exist_ok=True)
+    log(progress, f"合并 {len(pdfs)} 个 PDF", 0, len(pdfs))
+    writer = PdfWriter()
+    page_index = 0
+    for index, pdf in enumerate(pdfs, 1):
+        check_cancel(cancel)
+        reader = _open_reader(pdf)
+        if add_bookmark:
+            title = _stem(pdf)
+            if hasattr(writer, "add_outline_item"):
+                writer.add_outline_item(title, page_index)
+            else:
+                writer.addBookmark(title, page_index)
+        for page in reader.pages:
+            writer.add_page(page)
+            page_index += 1
+        log(progress, f"已加入：{os.path.basename(pdf)}", index, len(pdfs))
+    _write_pdf(writer, output_pdf)
+    log(progress, f"合并完成：{output_pdf}", len(pdfs), len(pdfs))
+    return output_pdf
+
+
+def split_pdfs(
+    input_path: PathLike,
+    output_dir: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_单页",
+) -> List[str]:
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output_dir), skip_suffix=suffix)
+    if not pdfs:
+        raise FileNotFoundError("没有可拆分的 PDF")
+    written = []
+
+    def work(pdf: str, index: int, total: int) -> None:
+        reader = _open_reader(pdf)
+        if output_dir:
+            if len(pdfs) == 1 or not suffix:
+                folder = output_dir
+            else:
+                folder = os.path.join(output_dir, f"{_stem(pdf)}{suffix}")
+        else:
+            folder = os.path.join(os.path.dirname(pdf), f"{_stem(pdf)}{suffix or '_单页'}")
+        os.makedirs(folder, exist_ok=True)
+        pages = len(reader.pages)
+        for page_num, page in enumerate(reader.pages, 1):
+            check_cancel(cancel)
+            dest = os.path.join(folder, f"{_stem(pdf)}_第{page_num}页.pdf")
+            writer = PdfWriter()
+            writer.add_page(page)
+            _write_pdf(writer, dest)
+            log(progress, f"拆分 {os.path.basename(pdf)} 第 {page_num}/{pages} 页", None, None)
+        written.append(folder)
+        log(progress, f"拆分完成：{os.path.basename(pdf)}", index, total)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部拆分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    log(progress, f"拆成单页完成：{output_dir}")
+    return written
+
+
+def rotate_one(input_pdf: str, output_pdf: str, angle: int) -> None:
+    reader = _open_reader(input_pdf)
+    writer = PdfWriter()
+    for page in reader.pages:
+        page.rotate(angle)
+        writer.add_page(page)
+    _write_pdf(writer, output_pdf)
+
+
+def rotate_pdfs(
+    input_path: PathLike,
+    angle: int,
+    output_dir: Optional[str] = None,
+    delete_original: bool = False,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_旋转",
+) -> List[str]:
+    if angle not in (90, 180, 270):
+        raise ValueError("旋转角度只支持 90、180、270")
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output_dir or ""), skip_suffix=suffix)
+    if not pdfs:
+        raise FileNotFoundError("没有可旋转的 PDF")
+    written = []
+    single = len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path)
+
+    def work(pdf: str, index: int, total: int) -> None:
+        if output_dir:
+            dest = dest_pdf_for(pdf, output_dir, suffix, single and output_dir.lower().endswith(".pdf"))
+        elif delete_original:
+            dest = pdf + ".rotating.pdf"
+        else:
+            dest = os.path.join(os.path.dirname(pdf), f"{_stem(pdf)}{suffix}.pdf")
+        log(progress, f"旋转 {angle}°：{os.path.basename(pdf)}", index - 1, total)
+        rotate_one(pdf, dest, angle)
+        if delete_original and not output_dir:
+            os.replace(dest, pdf)
+            dest = pdf
+        elif delete_original and output_dir:
+            os.remove(pdf)
+        written.append(dest)
+        log(progress, f"旋转完成：{os.path.basename(dest)}", index, total)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部旋转失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    log(progress, "旋转完成")
+    return written
+
+
+def _convert_image_to_jpg(src: str, dst: str) -> None:
+    with Image.open(src) as img:
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.save(dst, "JPEG")
+
+
+def images_to_pdf(
+    input_dir: PathLike,
+    output_pdf: str,
+    add_bookmark: bool = True,
+    progress: Progress = None,
+    files: Optional[Sequence[str]] = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+) -> str:
+    images = list(files) if files else list_images(input_dir, recursive=recursive, skip_paths=[output_pdf])
+    if not images:
+        raise FileNotFoundError("没有 png/jpg/jpeg 图片")
+
+    tmp = tempfile.mkdtemp(prefix="pdftools-img-")
+    try:
+        converted = []
+        for index, src in enumerate(images, 1):
+            check_cancel(cancel)
+            dst = os.path.join(tmp, f"{index:04d}.jpg")
+            log(progress, f"准备图片：{os.path.basename(src)}", index - 1, len(images))
+            ext = os.path.splitext(src)[1].lower()
+            if ext in (".jpg", ".jpeg"):
+                with Image.open(src) as img:
+                    if img.mode != "RGB":
+                        _convert_image_to_jpg(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
+            else:
+                _convert_image_to_jpg(src, dst)
+            converted.append(dst)
+        os.makedirs(os.path.dirname(os.path.abspath(output_pdf)) or ".", exist_ok=True)
+        log(progress, f"合成 PDF：{len(converted)} 页", len(images), len(images))
+        m_PDF.image2pdf(tmp, output_pdf, content=add_bookmark, order=converted, removePngJpeg=False)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log(progress, f"图片转 PDF 完成：{output_pdf}")
+    return output_pdf
+
+
+def _render_page(pdf: str, page_number: int, dpi: int, size) -> Image.Image:
+    kwargs = {"dpi": dpi, "first_page": page_number, "last_page": page_number, "fmt": "jpg"}
+    if size:
+        kwargs["size"] = size
+    pages = convert_from_path(pdf, **kwargs)
+    if not pages:
+        raise RuntimeError(f"没有渲染出第 {page_number} 页")
+    return pages[0]
+
+
+def pdf_to_images(
+    input_path: PathLike,
+    output_dir: str,
+    pages: Optional[str] = None,
+    dpi: int = 300,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_图片",
+    size=None,
+) -> str:
+    ensure_poppler()
+    if size is None:
+        check_dpi(int(dpi))
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output_dir), skip_suffix=suffix)
+    if not pdfs:
+        raise FileNotFoundError("没有可转图片的 PDF")
+    last_dir = output_dir
+
+    def work(pdf: str, index: int, total: int) -> None:
+        nonlocal last_dir
+        reader = _open_reader(pdf)
+        chosen = parse_pages(pages, len(reader.pages))
+        if output_dir and len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path):
+            dest = output_dir
+        else:
+            base = output_dir if output_dir else os.path.dirname(pdf)
+            dest = os.path.join(base, f"{_stem(pdf)}{suffix}")
+        os.makedirs(dest, exist_ok=True)
+        last_dir = dest
+        for step, page_number in enumerate(chosen, 1):
+            check_cancel(cancel)
+            image = _render_page(pdf, page_number, int(dpi), size)
+            out = os.path.join(dest, f"{page_number}.jpg")
+            image.save(out, "JPEG")
+            log(progress, f"转图片 {os.path.basename(pdf)} 第 {page_number} 页", None, None)
+        log(progress, f"转图片完成：{os.path.basename(pdf)}", index, total)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部转图片失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    log(progress, f"PDF 转图片完成：{last_dir}")
+    return last_dir
+
+
 def extract_pages_pdf(
-    input_path: str,
+    input_path: PathLike,
     output: str,
     pages: Optional[str] = None,
     progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_选页",
 ) -> List[str]:
-    pdfs = list_pdfs(input_path)
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output), skip_suffix=suffix)
     if not pdfs:
-        raise FileNotFoundError(f"没有可抽取的 PDF：{input_path}")
+        raise FileNotFoundError("没有可抽取的 PDF")
     written = []
-    for pdf in pdfs:
-        dest = _dest_pdf(pdf, input_path, output, suffix="_selected")
+    single = len(pdfs) == 1 and (
+        (isinstance(input_path, str) and os.path.isfile(input_path))
+        or (isinstance(input_path, (list, tuple)) and len(input_path) == 1 and os.path.isfile(input_path[0]))
+    )
+
+    def work(pdf: str, index: int, total: int) -> None:
+        dest = dest_pdf_for(pdf, output, suffix, single, input_root=input_path if isinstance(input_path, str) else None)
         reader = _open_reader(pdf)
         writer = PdfWriter()
         chosen = parse_pages(pages, len(reader.pages))
         for num in chosen:
+            check_cancel(cancel)
             writer.add_page(reader.pages[num - 1])
         _write_pdf(writer, dest)
-        log(progress, f"抽取 {os.path.basename(pdf)} 第 {', '.join(str(n) for n in chosen)} 页")
+        log(progress, f"抽取 {os.path.basename(pdf)} 第 {', '.join(str(n) for n in chosen)} 页", index, total)
         written.append(dest)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部抽取失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
     log(progress, f"抽取选页完成：{output}")
     return written
 
@@ -369,24 +672,38 @@ def resize_one_pdf(input_path: str, output_path: str, paper: str = "A4", orienta
 
 
 def resize_pdfs(
-    input_path: str,
+    input_path: PathLike,
     output: str,
     paper: str = "A4",
     orientation: str = "auto",
     progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: Optional[str] = None,
 ) -> List[str]:
     if orientation not in ("auto", "portrait", "landscape"):
         raise ValueError("方向只支持 auto、portrait、landscape")
-    _paper_key(paper)
-    pdfs = list_pdfs_tree(input_path, skip_dir=None if os.path.isfile(input_path) else output)
+    paper_name = _paper_key(paper)
+    suffix = suffix if suffix is not None else f"_{paper_name}"
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output), skip_suffix=suffix)
     if not pdfs:
-        raise FileNotFoundError(f"没有可调整纸张的 PDF：{input_path}")
+        raise FileNotFoundError("没有可调整纸张的 PDF")
     written = []
-    for pdf in pdfs:
-        dest = _dest_pdf(pdf, input_path, output)
-        log(progress, f"统一纸张 {paper}：{os.path.basename(pdf)}")
-        resize_one_pdf(pdf, dest, paper=paper, orientation=orientation)
+    single = len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path)
+
+    def work(pdf: str, index: int, total: int) -> None:
+        dest = dest_pdf_for(pdf, output, suffix, single, input_root=input_path if isinstance(input_path, str) else None)
+        log(progress, f"统一纸张 {paper_name}：{os.path.basename(pdf)}", index - 1, total)
+        resize_one_pdf(pdf, dest, paper=paper_name, orientation=orientation)
         written.append(dest)
+        log(progress, f"统一纸张完成：{os.path.basename(dest)}", index, total)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部统一纸张失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
     log(progress, f"统一纸张完成：{output}")
     return written
 
@@ -407,64 +724,104 @@ def make_even_one(input_path: str, output_path: str) -> int:
     return count
 
 
-def make_even_pdfs(input_path: str, output: str, progress: Progress = None) -> List[str]:
-    pdfs = list_pdfs(input_path)
+def make_even_pdfs(
+    input_path: PathLike,
+    output: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_偶数页",
+) -> List[str]:
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output), skip_suffix=suffix)
     if not pdfs:
-        raise FileNotFoundError(f"没有可补页的 PDF：{input_path}")
+        raise FileNotFoundError("没有可补页的 PDF")
     written = []
-    for pdf in pdfs:
-        dest = _dest_pdf(pdf, input_path, output, suffix="_even")
+    single = len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path)
+
+    def work(pdf: str, index: int, total: int) -> None:
+        dest = dest_pdf_for(pdf, output, suffix, single, input_root=input_path if isinstance(input_path, str) else None)
         reader = _open_reader(pdf)
         before = len(reader.pages)
         after = make_even_one(pdf, dest)
         if after == before:
-            log(progress, f"已是偶数页：{os.path.basename(pdf)}（{before} 页）")
+            log(progress, f"已是偶数页：{os.path.basename(pdf)}（{before} 页）", index, total)
         else:
-            log(progress, f"补空白页：{os.path.basename(pdf)}（{before} → {after}）")
+            log(progress, f"补空白页：{os.path.basename(pdf)}（{before} → {after}）", index, total)
         written.append(dest)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部补页失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
     log(progress, f"补成偶数页完成：{output}")
     return written
 
 
 def pdfs_to_image_pdfs(
-    input_path: str,
+    input_path: PathLike,
     output: str,
     dpi: int = 300,
     paper: str = "A4",
     orientation: str = "portrait",
     jpeg_quality: int = 90,
     progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_图片版",
+    max_render_dpi: Optional[int] = None,
+    size=None,
 ) -> List[str]:
     ensure_poppler()
-    if dpi < 36 or dpi > 1200:
-        raise ValueError("DPI 需要在 36 到 1200 之间")
+    if size is None:
+        check_dpi(int(dpi))
     if orientation not in ("auto", "portrait", "landscape"):
         raise ValueError("方向只支持 auto、portrait、landscape")
     import pdf_to_image_pdf
 
     pdf_to_image_pdf.paper_points(paper, False)
-    pdfs = list_pdfs_tree(input_path, skip_dir=None if os.path.isfile(input_path) else output)
+    render_cap = int(max_render_dpi or max(int(dpi), 600))
+    render_cap = min(DPI_MAX, max(DPI_MIN, render_cap))
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output), skip_suffix=suffix)
     if not pdfs:
-        raise FileNotFoundError(f"没有可转图片版的 PDF：{input_path}")
+        raise FileNotFoundError("没有可转图片版的 PDF")
     written = []
-    for pdf in pdfs:
-        dest = _dest_pdf(pdf, input_path, output, suffix="_image")
-        log(progress, f"转图片版 PDF：{os.path.basename(pdf)}")
+    single = len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path)
+
+    def work(pdf: str, index: int, total: int) -> None:
+        check_cancel(cancel)
+        dest = dest_pdf_for(pdf, output, suffix, single, input_root=input_path if isinstance(input_path, str) else None)
+        use_dpi = int(dpi)
+        if size:
+            reader = _open_reader(pdf)
+            page = reader.pages[0]
+            width_in = max(float(page.mediabox.width) / 72.0, 0.1)
+            target = size[0] or size[1] or 14000
+            use_dpi = check_dpi(max(DPI_MIN, min(DPI_MAX, int(round(target / width_in)))))
+        log(progress, f"转图片版 PDF：{os.path.basename(pdf)}", index - 1, total)
         result = pdf_to_image_pdf.process_one({
             "src": pdf,
             "dst": dest,
             "rel": os.path.basename(pdf),
             "before": os.path.getsize(pdf),
-            "dpi": dpi,
+            "dpi": use_dpi,
             "paper": paper,
             "orientation": orientation,
             "jpeg_quality": jpeg_quality,
             "page_threads": max(1, (os.cpu_count() or 1)),
-            "max_render_dpi": 600,
+            "max_render_dpi": max(render_cap, use_dpi),
         })
         if not result["ok"]:
             raise RuntimeError(result["message"])
-        log(progress, result["message"])
+        log(progress, result["message"], index, total)
         written.append(dest)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError("全部转图片版失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
     log(progress, f"转图片版 PDF 完成：{output}")
     return written

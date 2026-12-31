@@ -22,7 +22,7 @@
 参数（省略时使用默认值）：
     --input DIR            输入目录，递归找 PDF。默认 input
     --output DIR           输出目录，相对路径与输入一致。默认 output
-    --dpi N                印到纸面上的分辨率，36–1200。300 适合打印，150/200 更快。默认 300
+    --dpi N                印到纸面上的分辨率，36–2400。300 适合打印，150/200 更快。默认 300
     --paper NAME           目标纸张：A3 / A4 / A5 / Letter / Legal。默认 A4
     --orientation MODE     auto：横页出横版，竖页出竖版
                            portrait：全部放进竖版纸（默认）
@@ -373,7 +373,7 @@ def main() -> int:
     )
     parser.add_argument("--input", default="input", help="输入目录，递归查找 PDF（默认 input）")
     parser.add_argument("--output", default="output", help="输出目录，保留相对路径（默认 output）")
-    parser.add_argument("--dpi", type=int, default=300, help="印到纸面上的分辨率，36–1200（默认 300）")
+    parser.add_argument("--dpi", type=int, default=300, help="印到纸面上的分辨率，36–2400（默认 300）")
     parser.add_argument("--paper", default="A4", help="目标纸张：A3 / A4 / A5 / Letter / Legal（默认 A4）")
     parser.add_argument(
         "--orientation",
@@ -386,8 +386,8 @@ def main() -> int:
     parser.add_argument("--max-render-dpi", type=int, default=600, help="渲染 DPI 上限（默认 600）")
     args = parser.parse_args()
 
-    if args.dpi < 36 or args.dpi > 1200:
-        print("错误：--dpi 需要在 36 到 1200 之间", file=sys.stderr)
+    if args.dpi < 36 or args.dpi > 2400:
+        print("错误：--dpi 需要在 36 到 2400 之间", file=sys.stderr)
         return 1
     if not 30 <= args.jpeg_quality <= 100:
         print("错误：--jpeg-quality 需要在 30 到 100 之间", file=sys.stderr)

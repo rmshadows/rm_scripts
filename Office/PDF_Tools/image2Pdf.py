@@ -32,7 +32,7 @@ if __name__ == "__main__":
 
     try:
         m_Log.info(f"Start image2pdf: imageDir={imageDir}, output={output}")
-        pdf_ops.images_to_pdf(imageDir, output)
+        pdf_ops.images_to_pdf(imageDir, output, recursive=True)
         m_Log.info(f"Done image2pdf: output={output}")
         print("图片转 PDF 完成！")
     except Exception:

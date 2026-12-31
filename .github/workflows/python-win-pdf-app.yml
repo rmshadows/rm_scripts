@@ -85,7 +85,10 @@ jobs:
             rotatePdf.py \
             pdf_select_pages_to_jpg.py \
             pdf_select_pages_to_jpg_WIN_TEST.py \
-            splitPDFPages.py
+            splitPDFPages.py \
+            pdf_vector_to_size.py \
+            make_even_pdf.py \
+            pdf_to_image_pdf.py
           do
             "$PY" -m PyInstaller --noconfirm --clean -F "$script"
           done

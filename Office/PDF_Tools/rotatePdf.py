@@ -74,6 +74,8 @@ if __name__ == '__main__':
             rotation_angle,
             output_dir=output_dir,
             delete_original=delete_original,
+            recursive=True,
+            suffix="" if output_dir else "_旋转",
         )
         m_Log.info("Done")
         print("PDF旋转完成！")

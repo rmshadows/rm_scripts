@@ -67,7 +67,14 @@ def main() -> int:
         print(f"找不到输入：{args.input}", file=sys.stderr)
         return 1
     try:
-        written = pdf_ops.resize_pdfs(args.input, args.output, paper=args.paper, orientation=args.orientation)
+        written = pdf_ops.resize_pdfs(
+            args.input,
+            args.output,
+            paper=args.paper,
+            orientation=args.orientation,
+            recursive=True,
+            suffix="",
+        )
     except Exception as exc:
         print(f"失败：{exc}", file=sys.stderr)
         return 2

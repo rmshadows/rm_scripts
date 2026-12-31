@@ -33,7 +33,7 @@ if __name__ == "__main__":
 
     try:
         m_Log.info(f"Start mergePdfs: targetDir={targetDir}, output={output}")
-        pdf_ops.merge_pdfs(targetDir, output, add_bookmark=args.bookmark)
+        pdf_ops.merge_pdfs(targetDir, output, add_bookmark=args.bookmark, recursive=True)
         m_Log.info(f"Done mergePdfs: output={output}")
         print("PDF合并完成！")
     except Exception:
