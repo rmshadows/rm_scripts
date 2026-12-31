@@ -122,6 +122,11 @@ jobs:
                           info.external_attr = (mode | 0o755) << 16
                       zf.writestr(info, open(path, "rb").read())
                       names.append(arc)
+              for extra in ("LICENSE", os.path.join("Office", "PDF_Tools", "README.md")):
+                  if os.path.isfile(extra):
+                      arc = os.path.basename(extra)
+                      zf.write(extra, arc)
+                      names.append(arc)
 
           if not names:
               raise SystemExit("打包目录是空的")
@@ -181,6 +186,9 @@ jobs:
           notes="$(cat <<EOF
           PDF Tools 打包（不是 Debian Init）。
 
+          来源：https://github.com/rmshadows/rm_scripts
+          协议：GNU GPL v3
+
           未标成 Latest。一键部署 Init 请继续用 tag \`debian-init\`，不要用 /releases/latest/。
 
           每个压缩包里有原来的命令行程序，以及窗口程序 PDFTools：
@@ -232,5 +240,6 @@ jobs:
               --title "$title" \
               --notes "$notes"
           fi
-          gh release view "$tag" --repo "$GH_REPO" --json url,isLatest,tagName,name \
-            -q '{url:.url,tag:.tagName,name:.name,latest:.isLatest}'
+          # 旧版 gh（Actions runner）没有 isLatest 字段
+          gh release view "$tag" --repo "$GH_REPO" --json url,tagName,name,assets \
+            -q '{url:.url,tag:.tagName,name:.name,assets:[.assets[].name]}'

@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""PDF 工具窗口。Windows / Linux 都能开。处理走 pdf_ops，不调用旧 exe。"""
+"""PDF 工具窗口。Windows / Linux 都能开。处理走 pdf_ops，不调用旧 exe。
+
+PDF 工具
+Copyright (C) 2026 rmshadows
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+"""
 
 from __future__ import annotations
 
@@ -14,8 +23,20 @@ from pathlib import Path
 
 APP_TITLE = "PDF 工具"
 APP_VERSION = "1.1.0"
+APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
+RELEASES_URL = "https://github.com/rmshadows/rm_scripts/releases"
+LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html"
+LICENSE_NAME = "GNU GPL v3"
+HERE = Path(__file__).resolve().parent
+RUNTIME_MODULES = (
+    ("pypdf", "pypdf"),
+    ("PIL", "Pillow"),
+    ("pdf2image", "pdf2image"),
+    ("natsort", "natsort"),
+    ("tkinterdnd2", "tkinterdnd2"),
+)
 FUNCTIONS = (
     ("merge", "合并 PDF"),
     ("split", "拆成单页"),
@@ -29,19 +50,20 @@ ZOOM_MAX = 2.0
 ZOOM_STEP = 0.1
 
 COLORS = {
-    "bg": "#eef2f6",
+    "bg": "#f4f6f8",
     "panel": "#ffffff",
-    "sidebar": "#f8fafc",
-    "line": "#d5dee7",
-    "text": "#1f2933",
-    "muted": "#5b6770",
+    "sidebar": "#f7f8fa",
+    "line": "#e2e8ee",
+    "text": "#1c2430",
+    "muted": "#66707a",
     "accent": "#2563eb",
     "accent_hover": "#1d4ed8",
     "accent_text": "#ffffff",
-    "nav": "#e8eef6",
-    "nav_active": "#dbe7fb",
+    "nav": "#eef3f8",
+    "nav_active": "#e8f0fe",
     "log_bg": "#f8fafc",
     "danger": "#b42318",
+    "field": "#ffffff",
 }
 
 
@@ -69,15 +91,130 @@ def _site_paths() -> list[str]:
     return paths
 
 
+def _user_deps_dir() -> Path:
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "PDF_Tools" / "pydeps"
+    return Path.home() / ".local" / "share" / "PDF_Tools" / "pydeps"
+
+
+def _add_path(path: Path) -> None:
+    text = str(path)
+    if path.is_dir() and text not in sys.path:
+        sys.path.insert(0, text)
+
+
 def _add_venv_site() -> None:
     """Office 的依赖装在 ~/.PythonVenv。系统 Python 重开窗口时也要能找到。"""
     root = Path.home() / ".PythonVenv" / "lib"
-    if not root.is_dir():
+    if root.is_dir():
+        for site in sorted(root.glob("python*/site-packages")):
+            _add_path(site)
+    _add_path(_user_deps_dir())
+
+
+def _missing_runtime_packages() -> list[str]:
+    missing = []
+    for module, package in RUNTIME_MODULES:
+        try:
+            __import__(module)
+        except Exception:
+            missing.append(package)
+    return missing
+
+
+def _pip_python() -> str:
+    if sys.platform.startswith("win"):
+        venv_py = Path.home() / ".PythonVenv" / "Scripts" / "python.exe"
+    else:
+        venv_py = Path.home() / ".PythonVenv" / "bin" / "python"
+    if venv_py.is_file():
+        return str(venv_py)
+    return sys.executable
+
+
+def _show_install_splash(message: str):
+    import tkinter as tk
+
+    splash = tk.Tk()
+    splash.title(APP_TITLE)
+    splash.resizable(False, False)
+    splash.configure(bg="#ffffff")
+    label = tk.Label(splash, text=message, bg="#ffffff", fg="#1c2430", padx=28, pady=22, justify=tk.LEFT)
+    label.pack()
+    splash.update_idletasks()
+    width, height = splash.winfo_width(), splash.winfo_height()
+    x = max(0, (splash.winfo_screenwidth() - width) // 2)
+    y = max(0, (splash.winfo_screenheight() - height) // 3)
+    splash.geometry(f"+{x}+{y}")
+    splash.update()
+    return splash
+
+
+def ensure_runtime_deps() -> None:
+    """缺 Python 依赖就自动装。打包后的程序不再联网安装。"""
+    _add_venv_site()
+    if getattr(sys, "frozen", False):
         return
-    for site in sorted(root.glob("python*/site-packages")):
-        text = str(site)
-        if site.is_dir() and text not in sys.path:
-            sys.path.append(text)
+    missing = _missing_runtime_packages()
+    if not missing:
+        return
+    splash = None
+    try:
+        splash = _show_install_splash("第一次运行，正在安装依赖：\n" + "、".join(missing))
+    except Exception:
+        splash = None
+    req = HERE / "requirements.txt"
+    py = _pip_python()
+    cmd = [py, "-m", "pip", "install", "--upgrade"]
+    if Path(py).resolve() == Path(sys.executable).resolve() and not (Path.home() / ".PythonVenv").exists():
+        target = _user_deps_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--target", str(target)])
+    if req.is_file():
+        cmd.extend(["-r", str(req)])
+    else:
+        cmd.extend(missing)
+    env = os.environ.copy()
+    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    try:
+        subprocess.check_call(cmd, env=env)
+    except Exception as exc:
+        if splash is not None:
+            splash.destroy()
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(
+                APP_TITLE,
+                "依赖没有装上。\n\n"
+                + "缺少：" + "、".join(missing) + "\n"
+                + f"请运行：\n{py} -m pip install -r {req}\n\n"
+                + str(exc),
+            )
+            root.destroy()
+        except Exception:
+            print("依赖没有装上：", exc, file=sys.stderr)
+        return
+    if splash is not None:
+        splash.destroy()
+    _add_venv_site()
+    if os.environ.get("PDFTOOLS_DEPS_REEXEC") == "1":
+        return
+    env = os.environ.copy()
+    env["PDFTOOLS_DEPS_REEXEC"] = "1"
+    env["PDFTOOLS_TK_REEXEC"] = "1"
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env)
+
+
+def find_license_file() -> Path | None:
+    for path in (HERE / "LICENSE", HERE.parent.parent / "LICENSE"):
+        if path.is_file():
+            return path
+    return None
 
 
 def ensure_modern_tk() -> None:
@@ -215,9 +352,14 @@ def pick_font_family(root) -> str:
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
+_add_venv_site()
 import pdf_ops
 
-_add_venv_site()
+if __name__ == "__main__":
+    enable_windows_dpi()
+    ensure_modern_tk()
+    ensure_runtime_deps()
+
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
 
@@ -276,7 +418,7 @@ class PdfGui(_TkBase):
         self.tk.call("tk", "scaling", self.system_dpi / 72.0)
         self.ui_font = tkfont.Font(family=self.font_family, size=self._pt(12))
         self.ui_font_bold = tkfont.Font(family=self.font_family, size=self._pt(12), weight="bold")
-        self.title_font = tkfont.Font(family=self.font_family, size=self._pt(16), weight="bold")
+        self.title_font = tkfont.Font(family=self.font_family, size=self._pt(15), weight="bold")
         self.small_font = tkfont.Font(family=self.font_family, size=self._pt(11))
         self.log_font = tkfont.Font(family=self.font_family, size=self._pt(11))
         self.option_add("*Font", self.ui_font)
@@ -286,7 +428,8 @@ class PdfGui(_TkBase):
     def _apply_style(self) -> None:
         style = ttk.Style(self)
         style.theme_use("clam")
-        pad_btn = (self._px(14), self._px(8))
+        pad_btn = (self._px(10), self._px(4))
+        pad_compact = (self._px(8), self._px(3))
         style.configure(".", font=self.ui_font, background=COLORS["bg"], foreground=COLORS["text"])
         style.configure("TFrame", background=COLORS["bg"])
         style.configure("Panel.TFrame", background=COLORS["panel"])
@@ -295,6 +438,7 @@ class PdfGui(_TkBase):
         style.configure("Panel.TLabel", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
         style.configure("Muted.TLabel", background=COLORS["panel"], foreground=COLORS["muted"], font=self.small_font)
         style.configure("Title.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self.title_font)
+        style.configure("AboutTitle.TLabel", background=COLORS["panel"], foreground=COLORS["text"], font=self.title_font)
         style.configure("Sidebar.TLabel", background=COLORS["sidebar"], foreground=COLORS["muted"], font=self.small_font)
         style.configure(
             "TButton",
@@ -303,17 +447,34 @@ class PdfGui(_TkBase):
             background=COLORS["panel"],
             foreground=COLORS["text"],
             bordercolor=COLORS["line"],
-            focusthickness=1,
-            focuscolor=COLORS["accent"],
+            lightcolor=COLORS["panel"],
+            darkcolor=COLORS["line"],
+            focusthickness=0,
+            focuscolor=COLORS["panel"],
         )
         style.map("TButton", background=[("active", COLORS["nav"]), ("disabled", COLORS["line"])])
         style.configure(
+            "Compact.TButton",
+            font=self.small_font,
+            padding=pad_compact,
+            background=COLORS["panel"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["line"],
+            lightcolor=COLORS["panel"],
+            darkcolor=COLORS["line"],
+            focusthickness=0,
+        )
+        style.map("Compact.TButton", background=[("active", COLORS["nav"])])
+        style.configure(
             "Accent.TButton",
             font=self.ui_font_bold,
-            padding=pad_btn,
+            padding=(self._px(14), self._px(5)),
             background=COLORS["accent"],
             foreground=COLORS["accent_text"],
             bordercolor=COLORS["accent"],
+            lightcolor=COLORS["accent"],
+            darkcolor=COLORS["accent"],
+            focusthickness=0,
         )
         style.map(
             "Accent.TButton",
@@ -323,22 +484,25 @@ class PdfGui(_TkBase):
         style.configure(
             "TEntry",
             font=self.ui_font,
-            padding=self._px(6),
-            fieldbackground=COLORS["panel"],
+            padding=(self._px(8), self._px(4)),
+            fieldbackground=COLORS["field"],
             foreground=COLORS["text"],
             bordercolor=COLORS["line"],
+            lightcolor=COLORS["field"],
+            darkcolor=COLORS["line"],
         )
         style.configure(
             "TCombobox",
             font=self.ui_font,
-            padding=self._px(4),
-            fieldbackground=COLORS["panel"],
+            padding=(self._px(6), self._px(3)),
+            fieldbackground=COLORS["field"],
             foreground=COLORS["text"],
         )
         style.configure("TCheckbutton", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font)
         style.configure("TLabelframe", background=COLORS["panel"], foreground=COLORS["text"], bordercolor=COLORS["line"])
         style.configure("TLabelframe.Label", background=COLORS["panel"], foreground=COLORS["text"], font=self.ui_font_bold)
         style.configure("Zoom.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
+        style.configure("HeaderMuted.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
 
     def _place_window(self) -> None:
         sw = self.winfo_screenwidth()
@@ -354,26 +518,33 @@ class PdfGui(_TkBase):
         for child in self.winfo_children():
             child.destroy()
 
-        outer = ttk.Frame(self, padding=self._px(16))
+        outer = ttk.Frame(self, padding=(self._px(14), self._px(12)))
         outer.pack(fill=tk.BOTH, expand=True)
 
         header = ttk.Frame(outer)
-        header.pack(fill=tk.X, pady=(0, self._px(12)))
+        header.pack(fill=tk.X, pady=(0, self._px(10)))
         ttk.Label(header, text=APP_TITLE, style="Title.TLabel").pack(side=tk.LEFT)
-        ttk.Button(header, text="关于", command=self._show_about).pack(side=tk.LEFT, padx=(self._px(12), 0))
+        ttk.Label(header, text=APP_VERSION, style="HeaderMuted.TLabel").pack(side=tk.LEFT, padx=(self._px(8), 0), pady=(self._px(4), 0))
         zoom_bar = ttk.Frame(header)
         zoom_bar.pack(side=tk.RIGHT)
-        ttk.Button(zoom_bar, text="−", width=3, command=lambda: self._change_zoom(-ZOOM_STEP)).pack(side=tk.LEFT)
+        ttk.Button(zoom_bar, text="关于", style="Compact.TButton", command=self._show_about).pack(side=tk.RIGHT)
+        ttk.Button(zoom_bar, text="重置", style="Compact.TButton", command=lambda: self._set_zoom(1.0)).pack(
+            side=tk.RIGHT, padx=(0, self._px(8))
+        )
+        ttk.Button(zoom_bar, text="+", style="Compact.TButton", width=2, command=lambda: self._change_zoom(ZOOM_STEP)).pack(
+            side=tk.RIGHT, padx=(self._px(4), self._px(8))
+        )
         self.zoom_label = ttk.Label(zoom_bar, text=self._zoom_text(), style="Zoom.TLabel")
-        self.zoom_label.pack(side=tk.LEFT, padx=self._px(8))
-        ttk.Button(zoom_bar, text="+", width=3, command=lambda: self._change_zoom(ZOOM_STEP)).pack(side=tk.LEFT)
-        ttk.Button(zoom_bar, text="重置", command=lambda: self._set_zoom(1.0)).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        self.zoom_label.pack(side=tk.RIGHT)
+        ttk.Button(zoom_bar, text="−", style="Compact.TButton", width=2, command=lambda: self._change_zoom(-ZOOM_STEP)).pack(
+            side=tk.RIGHT, padx=(0, self._px(4))
+        )
 
         body = ttk.Frame(outer)
         body.pack(fill=tk.BOTH, expand=True)
 
         self.sidebar = tk.Frame(body, bg=COLORS["sidebar"], highlightbackground=COLORS["line"], highlightthickness=1)
-        self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(14)))
+        self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(10)))
         tk.Label(
             self.sidebar,
             text="功能",
@@ -381,7 +552,7 @@ class PdfGui(_TkBase):
             fg=COLORS["muted"],
             font=self.small_font,
             anchor="w",
-        ).pack(fill=tk.X, padx=self._px(14), pady=(self._px(14), self._px(8)))
+        ).pack(fill=tk.X, padx=self._px(12), pady=(self._px(12), self._px(6)))
         self.nav_buttons = {}
         for key, label in FUNCTIONS:
             btn = tk.Button(
@@ -391,39 +562,42 @@ class PdfGui(_TkBase):
                 relief=tk.FLAT,
                 bd=0,
                 highlightthickness=0,
-                padx=self._px(14),
-                pady=self._px(10),
+                padx=self._px(12),
+                pady=self._px(6),
                 font=self.ui_font,
                 cursor="hand2",
                 command=lambda k=key: self._choose_func(k),
             )
-            btn.pack(fill=tk.X, padx=self._px(8), pady=self._px(3))
+            btn.pack(fill=tk.X, padx=self._px(6), pady=self._px(1))
             self.nav_buttons[key] = btn
-        self.sidebar.configure(width=self._px(180))
+        self.sidebar.configure(width=self._px(156))
         self.sidebar.pack_propagate(False)
 
         right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        panel = ttk.Frame(right, style="Panel.TFrame", padding=self._px(16))
+        panel = ttk.Frame(right, style="Panel.TFrame", padding=(self._px(16), self._px(14)))
         panel.pack(fill=tk.BOTH, expand=True)
 
-        self.hint = ttk.Label(panel, text="", style="Panel.TLabel", wraplength=self._px(640), justify=tk.LEFT)
-        self.hint.pack(anchor=tk.W, fill=tk.X, pady=(0, self._px(12)))
+        self.hint = ttk.Label(panel, text="", style="Muted.TLabel", wraplength=self._px(640), justify=tk.LEFT)
+        self.hint.pack(anchor=tk.W, fill=tk.X, pady=(0, self._px(10)))
 
-        self.input_row = self._path_row(panel, "输入", self.input_path, self._browse_input)
-        self.output_row = self._path_row(panel, "输出", self.output_path, self._browse_output)
+        form = ttk.Frame(panel, style="Panel.TFrame")
+        form.pack(fill=tk.X)
+        form.columnconfigure(1, weight=1)
+        self.input_row = self._path_row(form, 0, "输入", self.input_path, self._browse_input)
+        self.output_row = self._path_row(form, 1, "输出", self.output_path, self._browse_output)
 
         self.opt = ttk.Frame(panel, style="Panel.TFrame")
-        self.opt.pack(fill=tk.X, pady=self._px(8))
+        self.opt.pack(fill=tk.X, pady=(self._px(8), self._px(4)))
 
         self.pages_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.pages_row, text="页码", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(self.pages_row, textvariable=self.pages, width=18).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Entry(self.pages_row, textvariable=self.pages, width=16).pack(side=tk.LEFT, padx=self._px(8))
         ttk.Label(self.pages_row, text="空着就是全部，例如 2, 3-5", style="Muted.TLabel").pack(side=tk.LEFT)
 
         self.dpi_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.dpi_row, text="DPI", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(self.dpi_row, textvariable=self.dpi, width=8).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Entry(self.dpi_row, textvariable=self.dpi, width=6).pack(side=tk.LEFT, padx=self._px(8))
 
         self.angle_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.angle_row, text="角度", style="Panel.TLabel").pack(side=tk.LEFT)
@@ -431,7 +605,7 @@ class PdfGui(_TkBase):
             self.angle_row,
             textvariable=self.angle,
             values=("90", "180", "270"),
-            width=6,
+            width=5,
             state="readonly",
         ).pack(side=tk.LEFT, padx=self._px(8))
         ttk.Label(self.angle_row, text="顺时针", style="Muted.TLabel").pack(side=tk.LEFT)
@@ -457,21 +631,21 @@ class PdfGui(_TkBase):
         self.poppler_text.configure(state=tk.DISABLED)
         links = ttk.Frame(self.poppler_box, style="Panel.TFrame")
         links.pack(fill=tk.X, pady=(self._px(8), 0))
-        ttk.Button(links, text="打开官网", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
-        ttk.Button(links, text="Windows 下载", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
-            side=tk.LEFT, padx=self._px(8)
+        ttk.Button(links, text="打开官网", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
+        ttk.Button(links, text="Windows 下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+            side=tk.LEFT, padx=self._px(6)
         )
-        ttk.Button(links, text="源码下载", command=lambda: webbrowser.open(pdf_ops.POPPLER_RELEASES)).pack(side=tk.LEFT)
+        ttk.Button(links, text="源码下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_RELEASES)).pack(side=tk.LEFT)
 
         self.btns = ttk.Frame(panel, style="Panel.TFrame")
-        self.btns.pack(fill=tk.X, pady=self._px(10))
+        self.btns.pack(fill=tk.X, pady=(self._px(8), self._px(10)))
         self.start_btn = ttk.Button(self.btns, text="开始", style="Accent.TButton", command=self._start)
         self.start_btn.pack(side=tk.LEFT)
         ttk.Button(self.btns, text="打开输出位置", command=self._open_output).pack(side=tk.LEFT, padx=self._px(8))
 
-        ttk.Label(panel, text="进度", style="Panel.TLabel").pack(anchor=tk.W)
+        ttk.Label(panel, text="进度", style="Muted.TLabel").pack(anchor=tk.W)
         log_wrap = tk.Frame(panel, bg=COLORS["line"])
-        log_wrap.pack(fill=tk.BOTH, expand=True, pady=(self._px(6), 0))
+        log_wrap.pack(fill=tk.BOTH, expand=True, pady=(self._px(4), 0))
         self.log = tk.Text(
             log_wrap,
             height=10,
@@ -488,18 +662,35 @@ class PdfGui(_TkBase):
         if self._log_cache:
             self.log.insert("1.0", self._log_cache)
 
+        foot = ttk.Frame(panel, style="Panel.TFrame")
+        foot.pack(fill=tk.X, pady=(self._px(8), 0))
+        ttk.Label(foot, text=f"{APP_AUTHOR}  ·  {LICENSE_NAME}", style="Muted.TLabel").pack(side=tk.LEFT)
+        source = tk.Label(
+            foot,
+            text="源代码",
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=self.small_font,
+            cursor="hand2",
+        )
+        source.pack(side=tk.RIGHT)
+        source.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
+
         self._paint_nav()
         if self.busy:
             self.start_btn.configure(state=tk.DISABLED)
         self._enable_drop()
 
-    def _path_row(self, parent, label, variable, command):
-        row = ttk.Frame(parent, style="Panel.TFrame")
-        row.pack(fill=tk.X, pady=self._px(5))
-        ttk.Label(row, text=label, width=6, style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(row, textvariable=variable).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(8))
-        ttk.Button(row, text="选择", command=command).pack(side=tk.LEFT)
-        return row
+    def _path_row(self, parent, row, label, variable, command):
+        ttk.Label(parent, text=label, style="Panel.TLabel").grid(
+            row=row, column=0, sticky="w", padx=(0, self._px(10)), pady=self._px(4)
+        )
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=1, sticky="ew", pady=self._px(4))
+        ttk.Button(parent, text="选择", style="Compact.TButton", command=command).grid(
+            row=row, column=2, sticky="e", padx=(self._px(8), 0), pady=self._px(4)
+        )
+        return entry
 
     def _zoom_text(self) -> str:
         return f"{int(round(self.ui_scale * 100))}%"
@@ -594,42 +785,72 @@ class PdfGui(_TkBase):
         win.configure(bg=COLORS["panel"])
         box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(18))
         box.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(box, text=APP_TITLE, style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(box, text=f"版本 {APP_VERSION}", style="Muted.TLabel").pack(anchor=tk.W, pady=(self._px(4), self._px(12)))
-        ttk.Label(box, text="仓库", style="Panel.TLabel").pack(anchor=tk.W)
-        link = tk.Label(
-            box,
-            text=REPO_URL,
-            bg=COLORS["panel"],
-            fg=COLORS["accent"],
-            font=self.ui_font,
-            cursor="hand2",
-            anchor="w",
+        ttk.Label(box, text=APP_TITLE, style="AboutTitle.TLabel").pack(anchor=tk.W)
+        ttk.Label(box, text=f"版本 {APP_VERSION}    作者 {APP_AUTHOR}", style="Muted.TLabel").pack(
+            anchor=tk.W, pady=(self._px(4), self._px(12))
         )
-        link.pack(anchor=tk.W, pady=(self._px(2), self._px(8)))
-        link.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
-        ttk.Label(box, text=f"目录  {REPO_DIR}", style="Muted.TLabel").pack(anchor=tk.W)
+        ttk.Label(box, text="来源", style="Panel.TLabel").pack(anchor=tk.W)
+        self._about_link(box, REPO_URL, REPO_URL)
+        ttk.Label(box, text=f"目录  {REPO_DIR}", style="Muted.TLabel").pack(anchor=tk.W, pady=(self._px(2), self._px(8)))
+        self._about_link(box, "下载页面", RELEASES_URL)
+        ttk.Label(box, text="协议", style="Panel.TLabel").pack(anchor=tk.W, pady=(self._px(10), 0))
+        ttk.Label(
+            box,
+            text="本程序按 GNU 通用公共许可证第 3 版发布。可以自由使用、修改和再发布，再发布时要保留同样的协议，并提供源代码。",
+            style="Panel.TLabel",
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(self._px(4), self._px(4)))
+        self._about_link(box, LICENSE_NAME, LICENSE_URL)
         ttk.Label(
             box,
             text="合并 PDF、拆成单页、旋转、图片转 PDF、PDF 转图片。",
             style="Panel.TLabel",
-            wraplength=self._px(420),
+            wraplength=self._px(460),
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(self._px(12), 0))
-        drag = "可以把文件或文件夹拖进窗口，当作输入。" if _DND else "当前没有拖拽组件 tkinterdnd2，只能用「选择」。"
-        ttk.Label(box, text=drag, style="Muted.TLabel", wraplength=self._px(420), justify=tk.LEFT).pack(
+        drag = "可以把文件或文件夹拖进窗口，当作输入。" if _DND else "拖拽组件这次没有装上，先用「选择」。"
+        ttk.Label(box, text=drag, style="Muted.TLabel", wraplength=self._px(460), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(self._px(6), self._px(14))
         )
         row = ttk.Frame(box, style="Panel.TFrame")
         row.pack(anchor=tk.E)
-        ttk.Button(row, text="打开仓库", command=lambda: webbrowser.open(REPO_URL)).pack(side=tk.LEFT)
-        ttk.Button(row, text="关闭", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Button(row, text="打开仓库", style="Compact.TButton", command=lambda: webbrowser.open(REPO_URL)).pack(side=tk.LEFT)
+        ttk.Button(row, text="查看协议", style="Compact.TButton", command=self._open_license).pack(
+            side=tk.LEFT, padx=(self._px(8), 0)
+        )
+        ttk.Button(row, text="关闭", style="Compact.TButton", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
         win.update_idletasks()
         x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_width()) // 2)
         y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_height()) // 3)
         win.geometry(f"+{x}+{y}")
         win.grab_set()
         win.focus_set()
+
+    def _about_link(self, parent, text: str, url: str) -> None:
+        link = tk.Label(
+            parent,
+            text=text,
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=self.ui_font,
+            cursor="hand2",
+            anchor="w",
+        )
+        link.pack(anchor=tk.W, pady=(self._px(2), 0))
+        link.bind("<Button-1>", lambda _e: webbrowser.open(url))
+
+    def _open_license(self) -> None:
+        path = find_license_file()
+        if path is not None:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        webbrowser.open(LICENSE_URL)
 
     def _enable_drop(self) -> None:
         if not _DND:
@@ -830,8 +1051,6 @@ class PdfGui(_TkBase):
 
 
 def main() -> None:
-    enable_windows_dpi()
-    ensure_modern_tk()
     app = PdfGui()
     app.mainloop()
 

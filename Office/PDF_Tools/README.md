@@ -1,5 +1,8 @@
 # PDF_Tools
 
+来源：https://github.com/rmshadows/rm_scripts  
+协议：GNU GPL v3
+
 CLI 继续可用。图形界面另开：
 
 ```bash
@@ -7,6 +10,8 @@ python3 pdf_gui.py
 ```
 
 窗口会按屏幕 DPI 放大。右上角可以加减缩放，也会记住这次选择。快捷键：`Ctrl +` 放大，`Ctrl -` 缩小，`Ctrl 0` 恢复。
+
+第一次打开窗口时，如果缺 `tkinterdnd2` 等 Python 依赖，会自动安装。PDF 转图片仍需要系统里的 Poppler。
 
 Windows 打包：
 

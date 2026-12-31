@@ -33,10 +33,10 @@ def main() -> None:
     ]
     try:
         import tkinterdnd2  # noqa: F401
-
-        cmd.extend(["--collect-all", "tkinterdnd2"])
     except ImportError:
-        pass
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "tkinterdnd2"])
+        import tkinterdnd2  # noqa: F401
+    cmd.extend(["--collect-all", "tkinterdnd2"])
     cmd.append("pdf_gui.py")
     print(" ".join(cmd))
     raise SystemExit(subprocess.call(cmd))

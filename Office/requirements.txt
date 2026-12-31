@@ -9,3 +9,4 @@ Pillow
 pypdf
 PyPDF2
 python-docx
+tkinterdnd2
