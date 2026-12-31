@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -37,13 +37,30 @@ RUNTIME_MODULES = (
     ("natsort", "natsort"),
     ("tkinterdnd2", "tkinterdnd2"),
 )
-FUNCTIONS = (
-    ("merge", "合并 PDF"),
-    ("split", "拆成单页"),
-    ("rotate", "旋转"),
-    ("img2pdf", "图片转 PDF"),
-    ("pdf2img", "PDF 转图片"),
+FUNCTION_GROUPS = (
+    ("页面处理", (
+        ("merge", "合并 PDF"),
+        ("split", "拆成单页"),
+        ("extract", "抽取选页"),
+        ("rotate", "旋转"),
+    )),
+    ("格式转换", (
+        ("img2pdf", "图片转 PDF"),
+        ("pdf2img", "PDF 转图片"),
+        ("imagepdf", "转图片版 PDF"),
+    )),
+    ("打印准备", (
+        ("papersize", "统一纸张"),
+        ("even", "补成偶数页"),
+    )),
 )
+FUNCTIONS = tuple(item for _group, items in FUNCTION_GROUPS for item in items)
+FILE_OR_DIR = ("pdf2img", "split", "rotate", "extract", "imagepdf", "papersize", "even")
+PDF_OUTPUT = ("merge", "img2pdf")
+MAYBE_PDF_OUTPUT = ("extract", "imagepdf")
+POPPLER_FUNCS = ("pdf2img", "imagepdf")
+PAPER_CHOICES = ("A4", "A3", "A5", "Letter", "Legal")
+ORIENT_LABELS = (("auto", "自动"), ("portrait", "竖版"), ("landscape", "横版"))
 CONFIG_PATH = Path.home() / ".config" / "PDF_Tools" / "gui.json"
 ZOOM_MIN = 0.8
 ZOOM_MAX = 2.0
@@ -306,21 +323,41 @@ def read_system_dpi(root) -> float:
     return 96.0
 
 
-def load_user_zoom() -> float:
+def load_gui_config() -> dict:
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        zoom = float(data.get("zoom", 1.0))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_gui_config(**updates) -> None:
+    data = load_gui_config()
+    data.update(updates)
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_user_zoom() -> float:
+    try:
+        zoom = float(load_gui_config().get("zoom", 1.0))
         return min(ZOOM_MAX, max(ZOOM_MIN, zoom))
     except Exception:
         return 1.0
 
 
 def save_user_zoom(zoom: float) -> None:
-    try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps({"zoom": zoom}, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    save_gui_config(zoom=zoom)
+
+
+def load_popup_on_done() -> bool:
+    value = load_gui_config().get("popup_on_done", True)
+    return bool(value)
 
 
 def pick_font_family(root) -> str:
@@ -387,7 +424,10 @@ class PdfGui(_TkBase):
         self.pages = tk.StringVar()
         self.dpi = tk.StringVar(value="300")
         self.angle = tk.StringVar(value="270")
+        self.paper = tk.StringVar(value="A4")
+        self.orientation = tk.StringVar(value="自动")
         self.bookmark = tk.BooleanVar(value=False)
+        self.popup_on_done = tk.BooleanVar(value=load_popup_on_done())
         self._log_cache = ""
 
         self._apply_metrics()
@@ -509,7 +549,7 @@ class PdfGui(_TkBase):
         sh = self.winfo_screenheight()
         width = min(max(self._px(1080), int(sw * 0.62)), sw - self._px(48))
         height = min(max(self._px(740), int(sh * 0.72)), sh - self._px(72))
-        self.minsize(min(self._px(760), sw - 40), min(self._px(540), sh - 60))
+        self.minsize(min(self._px(780), sw - 40), min(self._px(620), sh - 60))
         x = max(0, (sw - width) // 2)
         y = max(0, (sh - height) // 3)
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -554,23 +594,32 @@ class PdfGui(_TkBase):
             anchor="w",
         ).pack(fill=tk.X, padx=self._px(12), pady=(self._px(12), self._px(6)))
         self.nav_buttons = {}
-        for key, label in FUNCTIONS:
-            btn = tk.Button(
+        for group, items in FUNCTION_GROUPS:
+            tk.Label(
                 self.sidebar,
-                text=label,
+                text=group,
+                bg=COLORS["sidebar"],
+                fg=COLORS["muted"],
+                font=self.small_font,
                 anchor="w",
-                relief=tk.FLAT,
-                bd=0,
-                highlightthickness=0,
-                padx=self._px(12),
-                pady=self._px(6),
-                font=self.ui_font,
-                cursor="hand2",
-                command=lambda k=key: self._choose_func(k),
-            )
-            btn.pack(fill=tk.X, padx=self._px(6), pady=self._px(1))
-            self.nav_buttons[key] = btn
-        self.sidebar.configure(width=self._px(156))
+            ).pack(fill=tk.X, padx=self._px(12), pady=(self._px(8), self._px(2)))
+            for key, label in items:
+                btn = tk.Button(
+                    self.sidebar,
+                    text=label,
+                    anchor="w",
+                    relief=tk.FLAT,
+                    bd=0,
+                    highlightthickness=0,
+                    padx=self._px(12),
+                    pady=self._px(5),
+                    font=self.ui_font,
+                    cursor="hand2",
+                    command=lambda k=key: self._choose_func(k),
+                )
+                btn.pack(fill=tk.X, padx=self._px(6), pady=self._px(1))
+                self.nav_buttons[key] = btn
+        self.sidebar.configure(width=self._px(176))
         self.sidebar.pack_propagate(False)
 
         right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
@@ -614,7 +663,27 @@ class PdfGui(_TkBase):
             self.opt, text="按文件名加书签", variable=self.bookmark, style="TCheckbutton"
         )
 
-        self.poppler_box = ttk.LabelFrame(panel, text="PDF 转图片需要 Poppler", padding=self._px(10))
+        self.paper_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.paper_row, text="纸张", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Combobox(
+            self.paper_row,
+            textvariable=self.paper,
+            values=PAPER_CHOICES,
+            width=8,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=self._px(8))
+
+        self.orient_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.orient_row, text="方向", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Combobox(
+            self.orient_row,
+            textvariable=self.orientation,
+            values=tuple(label for _key, label in ORIENT_LABELS),
+            width=6,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=self._px(8))
+
+        self.poppler_box = ttk.LabelFrame(panel, text="需要 Poppler", padding=self._px(10))
         self.poppler_text = tk.Text(
             self.poppler_box,
             height=7,
@@ -642,6 +711,13 @@ class PdfGui(_TkBase):
         self.start_btn = ttk.Button(self.btns, text="开始", style="Accent.TButton", command=self._start)
         self.start_btn.pack(side=tk.LEFT)
         ttk.Button(self.btns, text="打开输出位置", command=self._open_output).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Checkbutton(
+            self.btns,
+            text="完成后弹出提示",
+            variable=self.popup_on_done,
+            style="TCheckbutton",
+            command=self._save_popup_pref,
+        ).pack(side=tk.LEFT, padx=(self._px(8), 0))
 
         ttk.Label(panel, text="进度", style="Muted.TLabel").pack(anchor=tk.W)
         log_wrap = tk.Frame(panel, bg=COLORS["line"])
@@ -664,7 +740,7 @@ class PdfGui(_TkBase):
 
         foot = ttk.Frame(panel, style="Panel.TFrame")
         foot.pack(fill=tk.X, pady=(self._px(8), 0))
-        ttk.Label(foot, text=f"{APP_AUTHOR}  ·  {LICENSE_NAME}", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Label(foot, text=LICENSE_NAME, style="Muted.TLabel").pack(side=tk.LEFT)
         source = tk.Label(
             foot,
             text="源代码",
@@ -696,7 +772,12 @@ class PdfGui(_TkBase):
         return f"{int(round(self.ui_scale * 100))}%"
 
     def _choose_func(self, key: str) -> None:
+        previous = self.func.get()
         self.func.set(key)
+        if key == "imagepdf" and previous != "imagepdf":
+            self.orientation.set("竖版")
+        elif key == "papersize" and previous != "papersize":
+            self.orientation.set("自动")
         self._refresh_fields()
 
     def _paint_nav(self) -> None:
@@ -744,7 +825,7 @@ class PdfGui(_TkBase):
         self._resize_job = None
         if not hasattr(self, "hint"):
             return
-        wrap = max(self._px(240), self.winfo_width() - self._px(280))
+        wrap = max(self._px(240), self.winfo_width() - self._px(300))
         self.hint.configure(wraplength=wrap)
 
     def _refresh_fields(self) -> None:
@@ -753,12 +834,16 @@ class PdfGui(_TkBase):
         hints = {
             "merge": "选一个放着 PDF 的文件夹，输出一个合并后的 PDF。" + drag,
             "split": "选 PDF 文件或文件夹，拆成单页 PDF。" + drag,
+            "extract": "选 PDF 文件或文件夹，按页码抽出新的 PDF。页码空着就是全部。" + drag,
             "rotate": "选 PDF 文件或文件夹，按顺时针旋转。" + drag,
             "img2pdf": "选一个放着 png/jpg 的文件夹，合成一个 PDF。不会改原图。" + drag,
             "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。需要 Poppler。" + drag,
+            "imagepdf": "把文字 PDF 按页做成图片版 PDF，适合打印时字体容易乱的情况。需要 Poppler。" + drag,
+            "papersize": "把每一页缩放并居中到指定纸张，保留原来的文字和线条。" + drag,
+            "even": "奇数页的 PDF 在末尾补一页空白，方便双面打印。不改原文件。" + drag,
         }
         self.hint.configure(text=hints[kind])
-        for row in (self.pages_row, self.dpi_row, self.angle_row, self.bookmark_row):
+        for row in (self.pages_row, self.dpi_row, self.angle_row, self.bookmark_row, self.paper_row, self.orient_row):
             row.pack_forget()
         if kind == "merge":
             self.bookmark_row.pack(anchor=tk.W)
@@ -767,12 +852,28 @@ class PdfGui(_TkBase):
         elif kind == "pdf2img":
             self.pages_row.pack(fill=tk.X, pady=self._px(3))
             self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+        elif kind == "extract":
+            self.pages_row.pack(fill=tk.X, pady=self._px(3))
+        elif kind == "imagepdf":
+            self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+            self.paper_row.pack(fill=tk.X, pady=self._px(3))
+            self.orient_row.pack(fill=tk.X, pady=self._px(3))
+        elif kind == "papersize":
+            self.paper_row.pack(fill=tk.X, pady=self._px(3))
+            self.orient_row.pack(fill=tk.X, pady=self._px(3))
         self._paint_nav()
         self._refresh_poppler()
         self._update_wrap()
 
+    def _orient_key(self) -> str:
+        label = self.orientation.get()
+        for key, text in ORIENT_LABELS:
+            if text == label:
+                return key
+        return "auto"
+
     def _refresh_poppler(self) -> None:
-        if self.func.get() == "pdf2img" and not pdf_ops.find_pdftoppm():
+        if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
             self.poppler_box.pack(fill=tk.BOTH, expand=False, pady=self._px(8), before=self.btns)
         else:
             self.poppler_box.pack_forget()
@@ -786,8 +887,9 @@ class PdfGui(_TkBase):
         box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(18))
         box.pack(fill=tk.BOTH, expand=True)
         ttk.Label(box, text=APP_TITLE, style="AboutTitle.TLabel").pack(anchor=tk.W)
-        ttk.Label(box, text=f"版本 {APP_VERSION}    作者 {APP_AUTHOR}", style="Muted.TLabel").pack(
-            anchor=tk.W, pady=(self._px(4), self._px(12))
+        ttk.Label(box, text=f"版本 {APP_VERSION}", style="Muted.TLabel").pack(anchor=tk.W, pady=(self._px(4), 0))
+        ttk.Label(box, text=f"Copyright (C) 2026 {APP_AUTHOR}", style="Muted.TLabel").pack(
+            anchor=tk.W, pady=(self._px(2), self._px(12))
         )
         ttk.Label(box, text="来源", style="Panel.TLabel").pack(anchor=tk.W)
         self._about_link(box, REPO_URL, REPO_URL)
@@ -804,7 +906,7 @@ class PdfGui(_TkBase):
         self._about_link(box, LICENSE_NAME, LICENSE_URL)
         ttk.Label(
             box,
-            text="合并 PDF、拆成单页、旋转、图片转 PDF、PDF 转图片。",
+            text="合并、拆页、抽取选页、旋转、图片互转、转图片版 PDF、统一纸张、补成偶数页。",
             style="Panel.TLabel",
             wraplength=self._px(460),
             justify=tk.LEFT,
@@ -909,7 +1011,7 @@ class PdfGui(_TkBase):
         kind = self.func.get()
         if len(paths) == 1:
             path = paths[0]
-            if kind in ("merge", "img2pdf") and os.path.isfile(path):
+            if kind in PDF_OUTPUT and os.path.isfile(path):
                 return os.path.dirname(path)
             return path
         parent = os.path.commonpath(paths)
@@ -931,9 +1033,9 @@ class PdfGui(_TkBase):
 
     def _browse_input(self) -> None:
         kind = self.func.get()
-        if kind in ("merge", "img2pdf"):
+        if kind in PDF_OUTPUT:
             path = filedialog.askdirectory(title="选择输入文件夹")
-        elif kind in ("pdf2img", "split", "rotate"):
+        elif kind in FILE_OR_DIR:
             path = filedialog.askopenfilename(
                 title="选择 PDF，取消后再选文件夹",
                 filetypes=[("PDF", "*.pdf"), ("全部", "*.*")],
@@ -949,7 +1051,9 @@ class PdfGui(_TkBase):
 
     def _browse_output(self) -> None:
         kind = self.func.get()
-        if kind in ("merge", "img2pdf"):
+        src = self.input_path.get().strip()
+        save_pdf = kind in PDF_OUTPUT or (kind in MAYBE_PDF_OUTPUT and os.path.isfile(src))
+        if save_pdf:
             path = filedialog.asksaveasfilename(
                 title="保存 PDF",
                 defaultextension=".pdf",
@@ -973,6 +1077,22 @@ class PdfGui(_TkBase):
             self.output_path.set(os.path.join(base, "rotated"))
         elif kind == "pdf2img":
             self.output_path.set(os.path.join(base, "pdf_images"))
+        elif kind == "extract":
+            if os.path.isfile(src):
+                stem = os.path.splitext(os.path.basename(src))[0]
+                self.output_path.set(os.path.join(base, f"{stem}_selected.pdf"))
+            else:
+                self.output_path.set(os.path.join(base, "selected_pages"))
+        elif kind == "imagepdf":
+            if os.path.isfile(src):
+                stem = os.path.splitext(os.path.basename(src))[0]
+                self.output_path.set(os.path.join(base, f"{stem}_image.pdf"))
+            else:
+                self.output_path.set(os.path.join(base, "image_pdfs"))
+        elif kind == "papersize":
+            self.output_path.set(os.path.join(base, "sized_pdfs"))
+        elif kind == "even":
+            self.output_path.set(os.path.join(base, "even_pages"))
 
     def _append(self, text: str) -> None:
         self.log.insert(tk.END, text + "\n")
@@ -987,7 +1107,7 @@ class PdfGui(_TkBase):
         if not src or not dst:
             messagebox.showwarning(APP_TITLE, "先选输入和输出。")
             return
-        if self.func.get() == "pdf2img" and not pdf_ops.find_pdftoppm():
+        if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
             self._refresh_poppler()
             messagebox.showerror(APP_TITLE, pdf_ops.poppler_help_text())
             return
@@ -996,6 +1116,8 @@ class PdfGui(_TkBase):
             "angle": self.angle.get(),
             "pages": self.pages.get().strip(),
             "dpi": self.dpi.get().strip() or "300",
+            "paper": self.paper.get().strip() or "A4",
+            "orientation": self._orient_key(),
         }
         self.busy = True
         self.start_btn.configure(state=tk.DISABLED)
@@ -1023,6 +1145,27 @@ class PdfGui(_TkBase):
                 pages = options["pages"] or None
                 dpi = int(options["dpi"])
                 pdf_ops.pdf_to_images(src, dst, pages=pages, dpi=dpi, progress=progress)
+            elif kind == "extract":
+                pdf_ops.extract_pages_pdf(src, dst, pages=options["pages"] or None, progress=progress)
+            elif kind == "imagepdf":
+                pdf_ops.pdfs_to_image_pdfs(
+                    src,
+                    dst,
+                    dpi=int(options["dpi"]),
+                    paper=options["paper"],
+                    orientation=options["orientation"],
+                    progress=progress,
+                )
+            elif kind == "papersize":
+                pdf_ops.resize_pdfs(
+                    src,
+                    dst,
+                    paper=options["paper"],
+                    orientation=options["orientation"],
+                    progress=progress,
+                )
+            elif kind == "even":
+                pdf_ops.make_even_pdfs(src, dst, progress=progress)
             self.after(0, self._done, True, "处理完成。")
         except Exception as exc:
             detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
@@ -1033,9 +1176,13 @@ class PdfGui(_TkBase):
         self.start_btn.configure(state=tk.NORMAL)
         self._append(message)
         if ok:
-            messagebox.showinfo(APP_TITLE, message)
+            if self.popup_on_done.get():
+                messagebox.showinfo(APP_TITLE, message)
         else:
             messagebox.showerror(APP_TITLE, message)
+
+    def _save_popup_pref(self) -> None:
+        save_gui_config(popup_on_done=bool(self.popup_on_done.get()))
 
     def _open_output(self) -> None:
         path = self.output_path.get().strip()

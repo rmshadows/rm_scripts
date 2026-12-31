@@ -36,6 +36,7 @@ jpgMaxSize = (14000, None)
 
 exportAsPDF = False
 outputPdf = "soutput.pdf"    # 单文件模式输出名
+selectedPdfDir = None        # 若指定，把选页结果写成新的 PDF
 
 # 日志配置（脚本内置）
 enable_log = False
@@ -118,6 +119,7 @@ def parse_cli():
     parser.add_argument("--pages", default=None, help='页码，例如 "2, 3-5"。默认全部')
     parser.add_argument("--dpi", type=int, default=None, help="DPI，默认 300")
     parser.add_argument("--pdf", action="store_true", help="拆成单页 PDF，不转图片")
+    parser.add_argument("--export-pdf", default=None, help="把选中的页合成一个新 PDF。单文件时是输出文件，目录时是输出目录")
     return parser.parse_args()
 
 
@@ -133,6 +135,14 @@ if __name__ == '__main__':
         jpgDPI = cli.dpi
     if cli.pdf:
         JpgMode = False
+    if cli.export_pdf:
+        selectedPdfDir = cli.export_pdf
+        exportAsPDF = False
+        JpgMode = False
+    if selectedPdfDir:
+        pdf_ops.extract_pages_pdf(targetPdf, selectedPdfDir, pages=pages_string)
+        print("选页 PDF 已写出！")
+        raise SystemExit(0)
     if JpgMode:
         try:
             pdf_ops.ensure_poppler()
