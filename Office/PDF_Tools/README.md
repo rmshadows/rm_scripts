@@ -16,7 +16,7 @@ python pack_gui.py
 
 得到 `dist/PDFTools.exe`。Linux 可直接运行 `pdf_gui.py`。
 
-三端一起打包：仓库 **Actions → PDF Tools packages → Run workflow**。会打原来的命令行程序，再加上窗口程序 `PDFTools`，发到 tag `pdf-tools-v版本号`。这个 Release **不会**标成 Latest，也不会动 `debian-init`。版本号留空则用当天 UTC 日期。
+多端一起打包：仓库 **Actions → PDF Tools packages → Run workflow**。会打 Windows x64、Linux x64、Linux ARM64、macOS ARM64，每个包里有原来的命令行程序，再加上窗口程序 `PDFTools`。发到 tag `pdf-tools-v版本号`。这个 Release **不会**标成 Latest，也不会动 `debian-init`。版本号留空则用当天 UTC 日期。
 
 第一版功能：合并 PDF、拆成单页、旋转、图片转 PDF、PDF 转图片。
 

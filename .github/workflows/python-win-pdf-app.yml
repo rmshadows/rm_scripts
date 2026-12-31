@@ -32,7 +32,11 @@ jobs:
             platform: windows-x64
           - os: ubuntu-latest
             platform: linux-x64
-          - os: macos-latest
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          # macos-latest 目前指向 macos-26 ARM，高峰期经常排不到机器。
+          # 钉在 macos-15，仍是 Apple Silicon。
+          - os: macos-15
             platform: macos-arm64
 
     steps:
@@ -179,6 +183,7 @@ jobs:
 
           - \`pdf-tools-windows-x64.zip\`
           - \`pdf-tools-linux-x64.zip\`
+          - \`pdf-tools-linux-arm64.zip\`
           - \`pdf-tools-macos-arm64.zip\`
 
           提交：\`${GITHUB_SHA}\`
@@ -188,10 +193,24 @@ jobs:
             notes="${notes}"$'\n\n'"${EXTRA_NOTES}"
           fi
 
-          mapfile -t assets < <(find bundles -type f -name 'pdf-tools-*.zip' | sort)
-          if [ "${#assets[@]}" -ne 3 ]; then
-            echo "需要 3 个压缩包，实际 ${#assets[@]}：" >&2
-            printf '  %s\n' "${assets[@]:-}" >&2
+          expected=(
+            pdf-tools-windows-x64.zip
+            pdf-tools-linux-x64.zip
+            pdf-tools-linux-arm64.zip
+            pdf-tools-macos-arm64.zip
+          )
+          assets=()
+          missing=()
+          for name in "${expected[@]}"; do
+            found="$(find bundles -type f -name "$name" | head -n 1)"
+            if [ -z "$found" ]; then
+              missing+=("$name")
+            else
+              assets+=("$found")
+            fi
+          done
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "缺少压缩包：${missing[*]}" >&2
             find bundles -type f >&2 || true
             exit 1
           fi
