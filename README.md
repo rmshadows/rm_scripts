@@ -9,7 +9,7 @@
 
 两种来源：
 
-- **Release 附件**（精简包，推荐日常部署）：不含 `archive/`、日志和凭据文件。一键 URL 用固定 tag **`debian-init`**，不是 `/releases/latest/`（仓库里的 latest 可能是你手动发的 PDF 工具）。发版：仓库 **Actions → Publish Init Release → Run workflow**（选要打包的分支；会同时打一个版本快照 tag，并覆盖 `debian-init`）。本地也可：`bash release/build.sh && bash release/publish.sh v0.1.6`。
+- **Release 附件**（精简包，推荐日常部署）：不含 `archive/`、日志和凭据文件。一键 URL 用固定 tag **`debian-init`**，不是 `/releases/latest/`。发版：仓库 **Actions → Publish Init Release → Run workflow**（选要打包的分支；会同时打一个版本快照 tag，并覆盖 `debian-init`）。PDF 工具另走 **Actions → PDF Tools packages**，tag 是 `pdf-tools-v…`，不标成 Latest。本地也可：`bash release/build.sh && bash release/publish.sh v0.1.6`。
 - **GitHub 分支压缩包**（`main` / `dev`，不用等发版）：拿最新代码。下载的是**整个仓库**，体积更大，且含 `archive/`。需要 GNU tar（Debian 自带）。
 
 **拉取后跑部署仍然可以**，但不再是完全无人值守：必须在**真实终端**里运行入口脚本，**首次输入 `y`**（直接回车 = 取消）。管道/`curl | bash`、没分配 TTY 的 SSH 会直接退出。GNOME 会先警告并检查；Server 不会再用默认 `admin`/`passwd`（太弱），确认后会问自动生成或自己输入，或用环境变量传入**足够强**的 `SET_USER_NAME` / `SET_USER_PASSWD`。

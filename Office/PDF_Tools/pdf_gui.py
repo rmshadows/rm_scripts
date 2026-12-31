@@ -13,6 +13,9 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
+APP_VERSION = "1.1.0"
+REPO_URL = "https://github.com/rmshadows/rm_scripts"
+REPO_DIR = "Office/PDF_Tools"
 FUNCTIONS = (
     ("merge", "合并 PDF"),
     ("split", "拆成单页"),
@@ -66,8 +69,20 @@ def _site_paths() -> list[str]:
     return paths
 
 
+def _add_venv_site() -> None:
+    """Office 的依赖装在 ~/.PythonVenv。系统 Python 重开窗口时也要能找到。"""
+    root = Path.home() / ".PythonVenv" / "lib"
+    if not root.is_dir():
+        return
+    for site in sorted(root.glob("python*/site-packages")):
+        text = str(site)
+        if site.is_dir() and text not in sys.path:
+            sys.path.append(text)
+
+
 def ensure_modern_tk() -> None:
     """conda 自带的 Tk 常常没有 Xft，中文字会变成又小又糊的点阵字。"""
+    _add_venv_site()
     if os.environ.get("PDFTOOLS_TK_REEXEC") == "1":
         return
     if not sys.platform.startswith("linux"):
@@ -202,8 +217,19 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 import pdf_ops
 
+_add_venv_site()
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
 
-class PdfGui(tk.Tk):
+    _TkBase = TkinterDnD.Tk
+    _DND = True
+except Exception:
+    DND_FILES = None
+    _TkBase = tk.Tk
+    _DND = False
+
+
+class PdfGui(_TkBase):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
@@ -334,6 +360,7 @@ class PdfGui(tk.Tk):
         header = ttk.Frame(outer)
         header.pack(fill=tk.X, pady=(0, self._px(12)))
         ttk.Label(header, text=APP_TITLE, style="Title.TLabel").pack(side=tk.LEFT)
+        ttk.Button(header, text="关于", command=self._show_about).pack(side=tk.LEFT, padx=(self._px(12), 0))
         zoom_bar = ttk.Frame(header)
         zoom_bar.pack(side=tk.RIGHT)
         ttk.Button(zoom_bar, text="−", width=3, command=lambda: self._change_zoom(-ZOOM_STEP)).pack(side=tk.LEFT)
@@ -464,6 +491,7 @@ class PdfGui(tk.Tk):
         self._paint_nav()
         if self.busy:
             self.start_btn.configure(state=tk.DISABLED)
+        self._enable_drop()
 
     def _path_row(self, parent, label, variable, command):
         row = ttk.Frame(parent, style="Panel.TFrame")
@@ -530,12 +558,13 @@ class PdfGui(tk.Tk):
 
     def _refresh_fields(self) -> None:
         kind = self.func.get()
+        drag = " 也可以把文件或文件夹拖进窗口。" if _DND else ""
         hints = {
-            "merge": "选一个放着 PDF 的文件夹，输出一个合并后的 PDF。",
-            "split": "选 PDF 文件或文件夹，拆成单页 PDF。",
-            "rotate": "选 PDF 文件或文件夹，按顺时针旋转。",
-            "img2pdf": "选一个放着 png/jpg 的文件夹，合成一个 PDF。不会改原图。",
-            "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。需要 Poppler。",
+            "merge": "选一个放着 PDF 的文件夹，输出一个合并后的 PDF。" + drag,
+            "split": "选 PDF 文件或文件夹，拆成单页 PDF。" + drag,
+            "rotate": "选 PDF 文件或文件夹，按顺时针旋转。" + drag,
+            "img2pdf": "选一个放着 png/jpg 的文件夹，合成一个 PDF。不会改原图。" + drag,
+            "pdf2img": "选 PDF 文件或文件夹，按页导出 JPG。需要 Poppler。" + drag,
         }
         self.hint.configure(text=hints[kind])
         for row in (self.pages_row, self.dpi_row, self.angle_row, self.bookmark_row):
@@ -556,6 +585,128 @@ class PdfGui(tk.Tk):
             self.poppler_box.pack(fill=tk.BOTH, expand=False, pady=self._px(8), before=self.btns)
         else:
             self.poppler_box.pack_forget()
+
+    def _show_about(self) -> None:
+        win = tk.Toplevel(self)
+        win.title("关于")
+        win.transient(self)
+        win.resizable(False, False)
+        win.configure(bg=COLORS["panel"])
+        box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(18))
+        box.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(box, text=APP_TITLE, style="Title.TLabel").pack(anchor=tk.W)
+        ttk.Label(box, text=f"版本 {APP_VERSION}", style="Muted.TLabel").pack(anchor=tk.W, pady=(self._px(4), self._px(12)))
+        ttk.Label(box, text="仓库", style="Panel.TLabel").pack(anchor=tk.W)
+        link = tk.Label(
+            box,
+            text=REPO_URL,
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=self.ui_font,
+            cursor="hand2",
+            anchor="w",
+        )
+        link.pack(anchor=tk.W, pady=(self._px(2), self._px(8)))
+        link.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
+        ttk.Label(box, text=f"目录  {REPO_DIR}", style="Muted.TLabel").pack(anchor=tk.W)
+        ttk.Label(
+            box,
+            text="合并 PDF、拆成单页、旋转、图片转 PDF、PDF 转图片。",
+            style="Panel.TLabel",
+            wraplength=self._px(420),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(self._px(12), 0))
+        drag = "可以把文件或文件夹拖进窗口，当作输入。" if _DND else "当前没有拖拽组件 tkinterdnd2，只能用「选择」。"
+        ttk.Label(box, text=drag, style="Muted.TLabel", wraplength=self._px(420), justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(self._px(6), self._px(14))
+        )
+        row = ttk.Frame(box, style="Panel.TFrame")
+        row.pack(anchor=tk.E)
+        ttk.Button(row, text="打开仓库", command=lambda: webbrowser.open(REPO_URL)).pack(side=tk.LEFT)
+        ttk.Button(row, text="关闭", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        win.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_width()) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_height()) // 3)
+        win.geometry(f"+{x}+{y}")
+        win.grab_set()
+        win.focus_set()
+
+    def _enable_drop(self) -> None:
+        if not _DND:
+            return
+        widgets = []
+
+        def walk(widget) -> None:
+            widgets.append(widget)
+            for child in widget.winfo_children():
+                walk(child)
+
+        walk(self)
+        for widget in widgets:
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                continue
+
+    def _split_drop(self, data: str) -> list[str]:
+        from urllib.parse import unquote, urlparse
+
+        paths: list[str] = []
+        buf = ""
+        brace = False
+        for ch in data or "":
+            if ch == "{" and not brace:
+                brace = True
+                buf = ""
+                continue
+            if ch == "}" and brace:
+                brace = False
+                paths.append(buf)
+                buf = ""
+                continue
+            if ch.isspace() and not brace:
+                if buf:
+                    paths.append(buf)
+                    buf = ""
+                continue
+            buf += ch
+        if buf:
+            paths.append(buf)
+        found = []
+        for raw in paths:
+            text = raw.strip().strip('"')
+            if text.startswith("file://"):
+                text = unquote(urlparse(text).path)
+            if text and os.path.exists(text):
+                found.append(os.path.abspath(text))
+        return found
+
+    def _choose_dropped(self, paths: list[str]) -> str:
+        if not paths:
+            return ""
+        kind = self.func.get()
+        if len(paths) == 1:
+            path = paths[0]
+            if kind in ("merge", "img2pdf") and os.path.isfile(path):
+                return os.path.dirname(path)
+            return path
+        parent = os.path.commonpath(paths)
+        if os.path.isfile(parent):
+            parent = os.path.dirname(parent)
+        return parent
+
+    def _on_drop(self, event) -> None:
+        if self.busy:
+            return
+        paths = self._split_drop(getattr(event, "data", "") or "")
+        chosen = self._choose_dropped(paths)
+        if not chosen:
+            return
+        self.input_path.set(chosen)
+        if not self.output_path.get().strip():
+            self._guess_output(chosen)
+        self._append("已拖入：" + chosen)
 
     def _browse_input(self) -> None:
         kind = self.func.get()

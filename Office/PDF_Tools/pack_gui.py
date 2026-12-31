@@ -24,13 +24,20 @@ def main() -> None:
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--onefile",
         "--windowed",
         "--name",
         "PDFTools",
         "--paths",
         HERE,
-        "pdf_gui.py",
     ]
+    try:
+        import tkinterdnd2  # noqa: F401
+
+        cmd.extend(["--collect-all", "tkinterdnd2"])
+    except ImportError:
+        pass
+    cmd.append("pdf_gui.py")
     print(" ".join(cmd))
     raise SystemExit(subprocess.call(cmd))
 

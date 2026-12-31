@@ -1,48 +1,211 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
-# 生成Windows下的可执行文件
-
-name: Python windows pdf application
+# 手动打包 PDF 工具（Windows / Linux / macOS）。
+# 产物：原来的命令行可执行文件，再加上 PDF 窗口（PDFTools）。
+# 发到 GitHub Release，tag 以 pdf-tools- 开头，不标成 latest，避免盖过 debian-init。
+name: PDF Tools packages
 
 on:
   workflow_dispatch:
-  # push:
-  #   branches: [ "main" ]
+    inputs:
+      version:
+        description: '版本号，如 1.1.0。留空则用 UTC 日期。不会标成 latest'
+        required: false
+        type: string
+        default: ''
+      notes:
+        description: '额外说明（可选）'
+        required: false
+        type: string
+        default: ''
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
-
-    runs-on: windows-latest
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: macos-latest
+            platform: macos-arm64
 
     steps:
-    - uses: actions/checkout@v5
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
-    
-    - name: Install dependencies
-      working-directory: Office/PDF_Tools
-      shell: powershell
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install pyinstaller
-        if (Test-Path "requirements.txt") { pip install -r requirements.txt }
+      - name: Checkout
+        uses: actions/checkout@v5
 
-    - name: build
-      working-directory: Office/PDF_Tools
-      run: |
-        pyinstaller -F image2Pdf.py
-        pyinstaller -F mergePdf.py
-        pyinstaller -F rotatePdf.py
-        pyinstaller -F pdf_select_pages_to_jpg.py
-        pyinstaller -F pdf_select_pages_to_jpg_WIN_TEST.py
-        pyinstaller -F splitPDFPages.py
-    - name: Upload exe
-      uses: actions/upload-artifact@v4
-      with:
-          name: pdf-tools-exe
-          path: Office/PDF_Tools/dist/*.exe
+      - name: Linux 使用带 Tk 的系统 Python
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-pip python3-venv tk
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/py"
+          echo "PY=$RUNNER_TEMP/py/bin/python" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 记住 Python
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "PY=python" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        working-directory: Office/PDF_Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install pyinstaller
+          "$PY" -m pip install -r requirements.txt
+          "$PY" -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+
+      - name: Build CLI and GUI
+        working-directory: Office/PDF_Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist build
+          for script in \
+            image2Pdf.py \
+            mergePdf.py \
+            rotatePdf.py \
+            pdf_select_pages_to_jpg.py \
+            pdf_select_pages_to_jpg_WIN_TEST.py \
+            splitPDFPages.py
+          do
+            "$PY" -m PyInstaller --noconfirm --clean -F "$script"
+          done
+          "$PY" pack_gui.py
+          echo "---- dist ----"
+          ls -la dist
+
+      - name: Pack zip
+        shell: bash
+        env:
+          ZIP_NAME: pdf-tools-${{ matrix.platform }}.zip
+        run: |
+          set -euo pipefail
+          "$PY" - <<'PY'
+          import os
+          import stat
+          import zipfile
+
+          src = os.path.join("Office", "PDF_Tools", "dist")
+          out = os.environ["ZIP_NAME"]
+          if not os.path.isdir(src):
+              raise SystemExit(f"找不到打包目录：{src}")
+
+          names = []
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(src):
+                  dirs.sort()
+                  for name in sorted(files):
+                      path = os.path.join(root, name)
+                      arc = os.path.relpath(path, src).replace(os.sep, "/")
+                      info = zipfile.ZipInfo.from_file(path, arc)
+                      mode = os.stat(path).st_mode
+                      if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) or name.lower().endswith(".exe"):
+                          info.external_attr = (mode | 0o755) << 16
+                      zf.writestr(info, open(path, "rb").read())
+                      names.append(arc)
+
+          if not names:
+              raise SystemExit("打包目录是空的")
+          print(f"{out}:")
+          for name in names:
+              print(f"  {name}")
+          PY
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-tools-${{ matrix.platform }}
+          path: pdf-tools-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish PDF Tools release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: bundles
+          pattern: pdf-tools-*
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          raw="$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')"
+          raw="${raw#pdf-tools-}"
+          raw="${raw#v}"
+          if [ -z "$raw" ]; then
+            raw="$(date -u +%Y.%m.%d)"
+          fi
+          case "$raw" in
+            *[!0-9A-Za-z._-]*)
+              echo "版本号只允许字母、数字、点、下划线和连字符：$raw" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$raw" = "debian-init" ]; then
+            echo "不要用 debian-init。那是 Init 的滚动通道。" >&2
+            exit 1
+          fi
+          tag="pdf-tools-v${raw}"
+          title="PDF Tools v${raw}"
+          notes="$(cat <<EOF
+          PDF Tools 打包（不是 Debian Init）。
+
+          未标成 Latest。一键部署 Init 请继续用 tag \`debian-init\`，不要用 /releases/latest/。
+
+          每个压缩包里有原来的命令行程序，以及窗口程序 PDFTools：
+
+          - \`pdf-tools-windows-x64.zip\`
+          - \`pdf-tools-linux-x64.zip\`
+          - \`pdf-tools-macos-arm64.zip\`
+
+          提交：\`${GITHUB_SHA}\`
+          EOF
+          )"
+          if [ -n "${EXTRA_NOTES:-}" ]; then
+            notes="${notes}"$'\n\n'"${EXTRA_NOTES}"
+          fi
+
+          mapfile -t assets < <(find bundles -type f -name 'pdf-tools-*.zip' | sort)
+          if [ "${#assets[@]}" -ne 3 ]; then
+            echo "需要 3 个压缩包，实际 ${#assets[@]}：" >&2
+            printf '  %s\n' "${assets[@]:-}" >&2
+            find bundles -type f >&2 || true
+            exit 1
+          fi
+          echo "发布 $tag"
+          printf '  %s\n' "${assets[@]}"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --latest=false --title "$title" --notes "$notes"
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --latest=false \
+              --title "$title" \
+              --notes "$notes"
+          fi
+          gh release view "$tag" --json url,isLatest,tagName,name \
+            -q '{url:.url,tag:.tagName,name:.name,latest:.isLatest}'

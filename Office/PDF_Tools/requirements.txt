@@ -6,3 +6,4 @@ pdf2image
 Pillow
 pypdf
 PyPDF2
+tkinterdnd2
