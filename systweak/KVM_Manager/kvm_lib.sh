@@ -940,6 +940,62 @@ kvm_pool_names() {
     kvm_virsh pool-list --all --name 2>/dev/null | sed '/^$/d'
 }
 
+# 每行：池名|目录。供首页把磁盘归到存储池。
+kvm_pool_places() {
+    local pool path
+    while IFS= read -r pool; do
+        [ -n "$pool" ] || continue
+        path=$(kvm_pool_path "$pool")
+        [ -n "$path" ] || continue
+        printf '%s|%s\n' "$pool" "$(kvm_realpath "$path")"
+    done < <(kvm_pool_names)
+}
+
+# 磁盘属于哪个存储池。成功时打印「池名|池目录」。
+# 不在任何池里时打印「未入池|所在目录」。
+kvm_disk_pool_place() {
+    local disk="$1" line name path best_name="" best_path="" best_len=0
+    disk=$(kvm_realpath "$disk")
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        name="${line%%|*}"
+        path="${line#*|}"
+        [ -n "$path" ] || continue
+        case "$disk" in
+            "$path"|"$path"/*)
+                if [ "${#path}" -gt "$best_len" ]; then
+                    best_len=${#path}
+                    best_name="$name"
+                    best_path="$path"
+                fi
+                ;;
+        esac
+    done
+    if [ -n "$best_name" ]; then
+        printf '%s|%s\n' "$best_name" "$best_path"
+    else
+        printf '未入池|%s\n' "$(dirname "$disk")"
+    fi
+}
+
+# 虚拟机主磁盘所在存储池。打印「池名|位置」。没有硬盘时打印「无硬盘|」。
+kvm_domain_storage_place() {
+    local domain="$1" disk
+    if [ -z "${KVM_POOL_PLACES+x}" ]; then
+        KVM_POOL_PLACES=$(kvm_pool_places)
+    fi
+    disk=$(kvm_domain_primary_disk "$domain")
+    if [ -z "$disk" ]; then
+        printf '无硬盘|\n'
+        return 0
+    fi
+    if [[ "$disk" == \[volume:* ]]; then
+        printf '卷|%s\n' "$disk"
+        return 0
+    fi
+    printf '%s\n' "${KVM_POOL_PLACES:-}" | kvm_disk_pool_place "$disk"
+}
+
 kvm_pool_path() {
     local pool="$1"
     kvm_virsh pool-dumpxml "$pool" 2>/dev/null | awk '

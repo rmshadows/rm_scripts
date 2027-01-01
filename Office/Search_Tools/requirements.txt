@@ -3,5 +3,6 @@
 python-docx
 openpyxl
 pypdf
+xlrd
 Pillow
 tkinterdnd2

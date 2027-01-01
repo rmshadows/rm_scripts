@@ -6,6 +6,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kvm_lib.sh
 source "$SCRIPT_DIR/kvm_lib.sh"
+# shellcheck source=kvm_hw.sh
+source "$SCRIPT_DIR/kvm_hw.sh"
 
 VM_SCRIPT_NAME="$(basename "$0")"
 
@@ -23,9 +25,10 @@ usage() {
   destroy              强制断电（需确认）
   status               显示状态
   autostart on|off     设置开机自启
-  config [VM]          查看并修改内存、CPU（需关机）
+  config [VM]          查看并修改内存、CPU、固件、磁盘、网卡、显卡、TPM（需关机）
   memory [VM] <GiB>    改内存
   cpu [VM] <数量>      改 CPU
+  hardware [VM]        查看并修改固件、磁盘总线、网卡、显卡、TPM
 
 示例:
   ${VM_SCRIPT_NAME}                          # 交互菜单
@@ -51,6 +54,7 @@ cmd_start() {
     kvm_info "启动: $domain"
     kvm_ensure_domain_networks "$domain"
     kvm_preflight_start_storage "$domain"
+    kvm_preflight_start_env "$domain"
     kvm_virsh start "$domain"
     if kvm_wait_state "$domain" running 30; then
         kvm_ok "已启动: $domain"
@@ -181,15 +185,176 @@ kvm_vm_current_mem_kib() {
 }
 
 cmd_config_show() {
-    local domain="$1" cpu mem
+    local domain="$1" cpu mem blob
     cpu=$(kvm_vm_current_cpu "$domain")
     mem=$(kvm_vm_current_mem_kib "$domain")
+    blob=$(kvm_hw_inspect "$domain" 2>/dev/null || true)
     kvm_heading "虚拟机配置: $domain"
+    kvm_kv "系统:" "$(kvm_os_label "$(kvm_hw_field "$blob" os)")"
     kvm_kv "CPU:" "${cpu:-?}" value
     kvm_kv "内存:" "$(kvm_format_kib "${mem:-0}")" value
+    kvm_kv "固件:" "$(kvm_firmware_label "$(kvm_hw_field "$blob" firmware)")"
+    kvm_kv "系统盘:" "$(kvm_hw_field "$blob" disk_target) / $(kvm_hw_field "$blob" disk_bus)"
+    kvm_kv "网卡:" "$(kvm_hw_field "$blob" nic)"
+    kvm_kv "显卡:" "$(kvm_hw_field "$blob" video)"
+    kvm_kv "TPM:" "$([ "$(kvm_hw_field "$blob" tpm)" = 1 ] && echo 2.0 || echo 无)"
+    kvm_kv "virtio-win:" "$(kvm_hw_field "$blob" virtio_iso)" path
     kvm_kv "自启:" "$(kvm_virsh dominfo "$domain" 2>/dev/null | awk '/Autostart|自动启动/ && !done { print $NF; done=1 }' || true)" onoff
     echo
-    kvm_info "网卡: 该机菜单 n；共享: 10/11；开关机自启: a"
+    kvm_info "上网方式（NAT/桥接）仍用该机菜单 n；共享: 10/11；开关机自启: a"
+}
+
+kvm_hw_define_firmware() {
+    local domain="$1" mode="$2"
+    local loader="" tmpl="" nvram="" found=""
+    if [ "$mode" != "bios" ]; then
+        kvm_require_ovmf "$mode"
+        found=$(kvm_find_ovmf "$mode")
+        loader=$(printf '%s\n' "$found" | sed -n '1p')
+        tmpl=$(printf '%s\n' "$found" | sed -n '2p')
+        [ -n "$tmpl" ] || tmpl="$loader"
+        nvram=$(kvm_nvram_path "$domain")
+        kvm_hw_apply_dump "$domain" set-firmware --mode "$mode" --loader "$loader" --nvram-template "$tmpl" --nvram "$nvram"
+    else
+        kvm_hw_apply_dump "$domain" set-firmware --mode bios
+    fi
+}
+
+cmd_hardware() {
+    local domain="$1"
+    local choice blob firmware disk_bus nic video tpm virtio iso mode
+    kvm_require_shutoff "$domain"
+    while true; do
+        blob=$(kvm_hw_inspect "$domain")
+        firmware=$(kvm_hw_field "$blob" firmware)
+        disk_bus=$(kvm_hw_field "$blob" disk_bus)
+        nic=$(kvm_hw_field "$blob" nic)
+        video=$(kvm_hw_field "$blob" video)
+        tpm=$(kvm_hw_field "$blob" tpm)
+        virtio=$(kvm_hw_field "$blob" virtio_iso)
+        echo
+        cmd_config_show "$domain"
+        echo
+        kvm_print_menu_1col \
+            "1) 改内存" \
+            "2) 改 CPU" \
+            "3) 改固件" \
+            "4) 改系统盘总线" \
+            "5) 改网卡型号" \
+            "6) 改显卡" \
+            "7) TPM 2.0 开/关" \
+            "8) 挂上或卸下 virtio-win.iso" \
+            "h) virtio-win 帮助" \
+            "q) 返回"
+        echo -n "请选择: "
+        kvm_read_choice choice
+        case "$choice" in
+            1)
+                echo -n "内存 GiB: "
+                read -r mode || true
+                cmd_set_memory "$domain" "$mode"
+                ;;
+            2)
+                echo -n "CPU 数量: "
+                read -r mode || true
+                cmd_set_cpu "$domain" "$mode"
+                ;;
+            3)
+                echo "当前固件: $(kvm_firmware_label "$firmware")"
+                kvm_print_menu_1col "1) BIOS" "2) UEFI" "3) UEFI + Secure Boot"
+                echo -n "请选择: "
+                kvm_read_choice mode
+                case "$mode" in
+                    1) mode="bios" ;;
+                    2) mode="uefi" ;;
+                    3) mode="uefi-sb" ;;
+                    *) kvm_warn "无效选择"; continue ;;
+                esac
+                if [ "$firmware" = "bios" ] && [ "$mode" != "bios" ]; then
+                    kvm_warn "从 BIOS 改到 UEFI 后，已经装好的系统可能要重装或修复引导。"
+                    kvm_confirm "继续改固件?" || continue
+                fi
+                kvm_hw_define_firmware "$domain" "$mode"
+                kvm_ok "固件已改为 $(kvm_firmware_label "$mode")，下次启动生效"
+                ;;
+            4)
+                echo "当前系统盘: $disk_bus"
+                kvm_print_menu_1col "1) VirtIO" "2) SATA"
+                echo -n "请选择: "
+                kvm_read_choice mode
+                case "$mode" in
+                    1) mode="virtio" ;;
+                    2) mode="sata" ;;
+                    *) kvm_warn "无效选择"; continue ;;
+                esac
+                if [ "$mode" = "virtio" ]; then
+                    kvm_warn "Windows 若还没装 VirtIO 驱动，改完后可能开不了机或看不见磁盘。"
+                fi
+                kvm_hw_apply_dump "$domain" set-disk-bus --bus "$mode"
+                kvm_ok "系统盘总线已改为 $mode，下次启动生效"
+                ;;
+            5)
+                echo "当前网卡: $nic"
+                kvm_print_menu_1col "1) virtio" "2) e1000e"
+                echo -n "请选择: "
+                kvm_read_choice mode
+                case "$mode" in
+                    1) mode="virtio" ;;
+                    2) mode="e1000e" ;;
+                    *) kvm_warn "无效选择"; continue ;;
+                esac
+                kvm_hw_apply_dump "$domain" set-nic --model "$mode"
+                kvm_ok "网卡已改为 $mode，下次启动生效"
+                ;;
+            6)
+                echo "当前显卡: $video"
+                kvm_print_menu_1col "1) virtio" "2) qxl"
+                echo -n "请选择: "
+                kvm_read_choice mode
+                case "$mode" in
+                    1) mode="virtio" ;;
+                    2) mode="qxl" ;;
+                    *) kvm_warn "无效选择"; continue ;;
+                esac
+                kvm_hw_apply_dump "$domain" set-video --model "$mode"
+                kvm_ok "显卡已改为 $mode，下次启动生效"
+                ;;
+            7)
+                if [ "$tpm" = "1" ]; then
+                    kvm_hw_apply_dump "$domain" set-tpm --enabled 0
+                    kvm_ok "已关闭 TPM，下次启动生效"
+                else
+                    kvm_require_swtpm
+                    kvm_hw_apply_dump "$domain" set-tpm --enabled 1
+                    kvm_ok "已打开 TPM 2.0，下次启动生效"
+                fi
+                ;;
+            8)
+                if [ -n "$virtio" ]; then
+                    kvm_info "当前已挂: $virtio"
+                    kvm_confirm "卸下 virtio-win.iso?" || continue
+                    kvm_hw_apply_dump "$domain" detach-virtio-iso
+                    kvm_ok "已卸下 virtio-win.iso"
+                else
+                    iso=$(kvm_find_virtio_win || true)
+                    echo -n "virtio-win.iso 路径${iso:+ [$iso]}: "
+                    read -r mode || true
+                    mode="${mode:-$iso}"
+                    [ -n "$mode" ] || { kvm_virtio_win_help; continue; }
+                    mode=$(kvm_realpath "$mode")
+                    [ -f "$mode" ] || { kvm_warn "文件不存在: $mode"; continue; }
+                    kvm_path_access_report "$mode" 0 || true
+                    kvm_hw_apply_dump "$domain" attach-virtio-iso --path "$mode"
+                    kvm_ok "已挂上: $mode"
+                fi
+                ;;
+            h)
+                kvm_virtio_win_help
+                ;;
+            ""|q|Q) return 0 ;;
+            *) kvm_warn "无效选择: $choice" ;;
+        esac
+    done
 }
 
 cmd_set_memory() {
@@ -226,27 +391,13 @@ cmd_set_cpu() {
 
 cmd_config() {
     local domain="$1"
-    local choice mem_gb vcpus
     cmd_config_show "$domain"
     [ -t 0 ] || return 0
-    echo
-    kvm_print_menu_1col "1) 改内存" "2) 改 CPU" "q) 返回"
-    echo -n "请选择: "
-    kvm_read_choice choice
-    case "$choice" in
-        1)
-            echo -n "内存 GiB: "
-            read -r mem_gb || true
-            cmd_set_memory "$domain" "$mem_gb"
-            ;;
-        2)
-            echo -n "CPU 数量: "
-            read -r vcpus || true
-            cmd_set_cpu "$domain" "$vcpus"
-            ;;
-        ""|q|Q) return 0 ;;
-        *) kvm_warn "无效选择: $choice" ;;
-    esac
+    if kvm_domain_is_running "$domain"; then
+        kvm_warn "虚拟机正在运行。关机后才能改内存、CPU 和硬件。"
+        return 0
+    fi
+    cmd_hardware "$domain"
 }
 
 kvm_vm_run() {
@@ -384,7 +535,7 @@ main() {
             domain=$(kvm_resolve_domain "${1:-}")
             kvm_vm_run "$cmd" "$domain"
             ;;
-        config)
+        config|hardware)
             domain=$(kvm_resolve_domain "${1:-}")
             cmd_config "$domain"
             ;;

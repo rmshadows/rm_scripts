@@ -37,9 +37,9 @@ def main() -> None:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "tkinterdnd2"])
         import tkinterdnd2  # noqa: F401
     cmd.extend(["--collect-all", "tkinterdnd2"])
-    for package in ("docx", "openpyxl", "pypdf"):
+    for package in ("docx", "openpyxl", "pypdf", "xlrd"):
         cmd.extend(["--collect-all", package])
-    cmd.extend(["--hidden-import", "search_ops", "--hidden-import", "docx", "--hidden-import", "openpyxl", "--hidden-import", "pypdf", "--hidden-import", "PIL"])
+    cmd.extend(["--hidden-import", "search_ops", "--hidden-import", "docx", "--hidden-import", "openpyxl", "--hidden-import", "pypdf", "--hidden-import", "xlrd", "--hidden-import", "PIL"])
     for module in ("matplotlib", "numpy", "pandas", "scipy"):
         cmd.extend(["--exclude-module", module])
     sep = ";" if sys.platform.startswith("win") else ":"

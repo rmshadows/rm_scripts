@@ -22,6 +22,8 @@ FILES=(
 	kvm.sh
 	kvm-guide.sh
 	kvm_lib.sh
+	kvm_hw.sh
+	kvm_xml.py
 	kvm_snapshot.sh
 	kvm_completion.bash
 	kvm.conf.example

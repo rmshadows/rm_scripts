@@ -24,6 +24,7 @@ usage() {
                                      --copy  复制成副本：目标池生成新盘和新 VM，原 VM 不动
   pool list                        列出存储池
   pool create                      把一个目录注册成新存储池
+  pool delete [池名]               取消登记存储池，不删目录和磁盘
 
 create / migrate 选项:
   -p, --pool POOL    存储池（如 KVM、KVM_W）；省略则交互选择
@@ -85,6 +86,67 @@ cmd_pool_create() {
     read -r p || true
     p="${p:-$(basename "$dir")}"
     kvm_pool_register_dir "$p" "$dir"
+}
+
+kvm_pool_using_domains() {
+    local pool="$1" dir domain path rp
+    dir=$(kvm_pool_path "$pool")
+    [ -n "$dir" ] || return 0
+    dir=$(kvm_realpath "$dir")
+    while IFS= read -r domain; do
+        [ -n "$domain" ] || continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            [[ "$path" == \[volume:* ]] && continue
+            rp=$(kvm_realpath "$path")
+            case "$rp" in
+                "$dir"|"$dir"/*)
+                    printf '%s\n' "$domain"
+                    break
+                    ;;
+            esac
+        done < <(kvm_domain_disk_paths "$domain")
+    done < <(kvm_list_domains)
+}
+
+cmd_pool_delete() {
+    local pool="${1:-}" dir
+    local -a users=()
+    kvm_require_libvirt_write
+    if [ -z "$pool" ]; then
+        [ -t 0 ] || kvm_die "请指定存储池名称"
+        pool=$(kvm_pool_pick) || return 0
+    fi
+    kvm_virsh pool-info "$pool" &>/dev/null || kvm_die "存储池不存在: $pool"
+    dir=$(kvm_pool_path "$pool")
+    mapfile -t users < <(kvm_pool_using_domains "$pool")
+    if [ "${#users[@]}" -gt 0 ]; then
+        kvm_warn "还有虚拟机在用这个存储池里的磁盘，先停下来："
+        local d
+        for d in "${users[@]}"; do
+            printf '  %s\n' "$d"
+        done
+        kvm_die "请先把这些虚拟机移走或删除后再取消登记"
+    fi
+    echo
+    kvm_heading "取消登记存储池"
+    kvm_kv "池名:" "$pool"
+    kvm_kv "目录:" "${dir:-?}" path
+    kvm_info "只取消 libvirt 登记。目录和里面的 qcow2、ISO 都会留下。"
+    echo
+    if [ "$pool" = "default" ]; then
+        kvm_warn "这是名为 default 的存储池。"
+        kvm_confirm "仍要取消登记 default?" || { kvm_warn "已取消"; return 0; }
+    fi
+    kvm_confirm "确认取消登记存储池 $pool?" || { kvm_warn "已取消"; return 0; }
+
+    kvm_virsh pool-autostart "$pool" --disable >/dev/null 2>&1 || true
+    if kvm_pool_is_active "$pool"; then
+        kvm_virsh pool-destroy "$pool"
+    fi
+    kvm_virsh pool-undefine "$pool"
+    kvm_ok "已取消登记: $pool"
+    [ -n "$dir" ] && kvm_info "目录还在: $dir"
 }
 
 kvm_disk_normalize_name() {
@@ -181,14 +243,29 @@ cmd_create() {
 }
 
 cmd_attach() {
-    local domain="$1" disk_path="$2" target="${3:-vdb}"
+    local domain="$1" disk_path="$2" target="${3:-}"
+    local bus="virtio" blob
 
     [ -f "$disk_path" ] || kvm_die "磁盘不存在: $disk_path"
     kvm_require_shutoff "$domain"
+    if [ -f "$SCRIPT_DIR/kvm_hw.sh" ]; then
+        # shellcheck source=kvm_hw.sh
+        source "$SCRIPT_DIR/kvm_hw.sh"
+        blob=$(kvm_hw_inspect "$domain" 2>/dev/null || true)
+        bus=$(kvm_hw_field "$blob" disk_bus)
+        [ -n "$bus" ] || bus="virtio"
+    fi
+    if [ -z "$target" ]; then
+        if [ "$bus" = "sata" ]; then
+            target="sdc"
+        else
+            target="vdb"
+        fi
+    fi
 
-    kvm_info "挂载: $disk_path -> $domain ($target)"
+    kvm_info "挂载: $disk_path -> $domain ($target, $bus)"
     kvm_virsh attach-disk "$domain" "$disk_path" "$target" \
-        --driver qemu --subdriver qcow2 --targetbus virtio --persistent --config
+        --driver qemu --subdriver qcow2 --targetbus "$bus" --persistent --config
     kvm_ok "已挂载（下次启动生效）: $target <- $disk_path"
 }
 
@@ -588,8 +665,9 @@ menu_interactive() {
             "2) 查看磁盘占用（virtual vs disk size）" \
             "3) 挂载到已有 VM" \
             "4) 列出存储池" \
-            "5) 移动 VM 磁盘到其他存储池（删源文件）" \
-            "6) 复制成副本到其他存储池（原 VM 不动）" \
+            "5) 取消登记存储池（不删文件）" \
+            "6) 移动 VM 磁盘到其他存储池（删源文件）" \
+            "7) 复制成副本到其他存储池（原 VM 不动）" \
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
@@ -612,9 +690,9 @@ menu_interactive() {
                 domain=$(kvm_resolve_domain "") || continue
                 echo -n "qcow2 路径: "
                 read -r disk || true
-                echo -n "设备名 [vdb]: "
+                echo -n "设备名（空回车按系统盘总线自动选）: "
                 read -r target || true
-                cmd_attach "$domain" "$disk" "${target:-vdb}"
+                cmd_attach "$domain" "$disk" "$target"
                 kvm_menu_pause || break
                 ;;
             4)
@@ -622,10 +700,14 @@ menu_interactive() {
                 kvm_menu_pause || break
                 ;;
             5)
-                cmd_migrate --move
+                cmd_pool_delete
                 kvm_menu_pause || break
                 ;;
             6)
+                cmd_migrate --move
+                kvm_menu_pause || break
+                ;;
+            7)
                 cmd_migrate --copy
                 kvm_menu_pause || break
                 ;;
@@ -700,7 +782,8 @@ main() {
             case "${1:-list}" in
                 list) cmd_pool_list ;;
                 create) cmd_pool_create ;;
-                *) kvm_die "用法: ${DISK_SCRIPT_NAME} pool list|create" ;;
+                delete|undefine) shift; cmd_pool_delete "${1:-}" ;;
+                *) kvm_die "用法: ${DISK_SCRIPT_NAME} pool list|create|delete" ;;
             esac
             ;;
         migrate)

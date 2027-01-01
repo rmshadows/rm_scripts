@@ -30,9 +30,9 @@ def main() -> None:
         "--paths",
         HERE,
     ]
-    for package in ("docx", "openpyxl", "pypdf"):
+    for package in ("docx", "openpyxl", "pypdf", "xlrd"):
         cmd.extend(["--collect-all", package])
-    cmd.extend(["--hidden-import", "docx", "--hidden-import", "openpyxl", "--hidden-import", "pypdf"])
+    cmd.extend(["--hidden-import", "docx", "--hidden-import", "openpyxl", "--hidden-import", "pypdf", "--hidden-import", "xlrd"])
     for module in ("matplotlib", "numpy", "pandas", "scipy"):
         cmd.extend(["--exclude-module", module])
     icon = os.path.join(HERE, "search_tools.ico")

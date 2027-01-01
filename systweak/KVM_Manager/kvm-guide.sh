@@ -13,6 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/kvm_lib.sh"
 # shellcheck source=6-kvm_create.sh
 source "$SCRIPT_DIR/6-kvm_create.sh"
+# shellcheck source=kvm_hw.sh
+source "$SCRIPT_DIR/kvm_hw.sh"
 
 gui_err() {
     zenity --error --title="虚拟机" --width=420 --text="$1" || true
@@ -138,37 +140,93 @@ gui_close() {
 }
 
 gui_create() {
-    local line vm_name mem cpu disk iso pool
+    local line vm_name="" mem="" cpu="" disk="" iso="" pool="" os_id="" bus="" virtio=""
     local -a pools=() pool_args=()
-    local p path err
+    local p path err disk_path pool_dir
 
-    line=$(zenity --forms --title="新建虚拟机" --width=420 \
-        --text="名字用英文和数字，不要空格。\n内存、处理器、硬盘可以直接用默认值。" \
-        --add-entry="名字" \
-        --add-entry="内存（GB）" \
-        --add-entry="处理器数量" \
-        --add-entry="硬盘（GB）" \
-        --separator="|") || return 0
-    IFS='|' read -r vm_name mem cpu disk <<<"$line"
-    mem="${mem:-4}"
-    cpu="${cpu:-2}"
-    disk="${disk:-32}"
-    if ! [[ "$vm_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
-        gui_err "名字要以英文字母或数字开头，只能含字母、数字、点、下划线和短横线。"
-        return 0
-    fi
-    if ! [[ "$mem" =~ ^[0-9]+$ && "$cpu" =~ ^[0-9]+$ && "$disk" =~ ^[0-9]+$ ]]; then
-        gui_err "内存、处理器数量、硬盘大小都要填正整数。"
-        return 0
+    os_id=$(zenity --list --title="新建虚拟机" --width=480 --height=260 \
+        --text="先选要安装的系统。" \
+        --column="系统" --column="说明" \
+        "Linux" "默认 VirtIO，适合 Debian、Ubuntu 等" \
+        "Windows 10" "默认 SATA，安装盘能直接看到硬盘" \
+        "Windows 11" "UEFI、Secure Boot 和 TPM 2.0") || return 0
+    case "$os_id" in
+        Linux) os_id="linux" ;;
+        "Windows 10") os_id="win10" ;;
+        "Windows 11") os_id="win11" ;;
+        *) return 0 ;;
+    esac
+    kvm_hw_defaults "$os_id"
+
+    if [[ "$os_id" == win* ]]; then
+        bus=$(zenity --list --title="Windows 系统盘" --width=560 --height=240 \
+            --text="安装盘能不能直接看到硬盘，取决于这一项。" \
+            --column="方式" --column="说明" \
+            "SATA" "安装盘能直接看到硬盘，不需要额外驱动" \
+            "VirtIO" "性能更好，安装时要再挂 virtio-win.iso") || return 0
+        if [ "$bus" = "VirtIO" ]; then
+            KVM_HW_DISK_BUS="virtio"
+            virtio=$(kvm_find_virtio_win || true)
+            if [ -z "$virtio" ] || ! zenity --question --title="virtio-win.iso" --width=520 \
+                --text="将使用这份驱动光盘：\n${virtio}\n\n如果不是这份，点取消后另选。"; then
+                zenity --info --title="virtio-win.iso" --width=560 --text="$(kvm_virtio_win_help | sed 's/\x1b\[[0-9;]*m//g')" || true
+                virtio=$(zenity --file-selection --title="选择 virtio-win.iso" \
+                    --file-filter="光盘镜像 (ISO) | *.iso *.ISO") || {
+                    gui_err "没有选到 virtio-win.iso。可以改用 SATA，或先按说明下载。"
+                    return 0
+                }
+            fi
+            if [ ! -f "$virtio" ]; then
+                gui_err "没有选到 virtio-win.iso。"
+                return 0
+            fi
+            KVM_HW_VIRTIO_ISO="$virtio"
+        else
+            KVM_HW_DISK_BUS="sata"
+            KVM_HW_VIRTIO_ISO=""
+        fi
     fi
 
-    iso=$(zenity --file-selection --title="选择安装光盘" \
-        --file-filter="光盘镜像 (ISO) | *.iso *.ISO" \
-        --file-filter="所有文件 | *") || return 0
-    if [ ! -f "$iso" ]; then
+    while true; do
+        line=$(zenity --forms --title="新建虚拟机" --width=460 \
+            --text="名字用英文和数字，不要空格。\n上次填写：名字 ${vm_name:-（空）}，内存 ${mem:-$KVM_HW_MEM}，处理器 ${cpu:-$KVM_HW_CPU}，硬盘 ${disk:-$KVM_HW_DISK}。" \
+            --add-entry="名字" \
+            --add-entry="内存（GB）" \
+            --add-entry="处理器数量" \
+            --add-entry="硬盘（GB）" \
+            --separator="|") || return 0
+        IFS='|' read -r vm_name mem cpu disk <<<"$line"
+        mem="${mem:-$KVM_HW_MEM}"
+        cpu="${cpu:-$KVM_HW_CPU}"
+        disk="${disk:-$KVM_HW_DISK}"
+        if ! [[ "$vm_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+            gui_err "名字要以英文字母或数字开头，只能含字母、数字、点、下划线和短横线。"
+            continue
+        fi
+        if kvm_domain_exists "$vm_name"; then
+            gui_err "已经有一台叫「${vm_name}」的虚拟机。请换一个名字。"
+            continue
+        fi
+        if ! [[ "$mem" =~ ^[0-9]+$ && "$cpu" =~ ^[0-9]+$ && "$disk" =~ ^[0-9]+$ ]]; then
+            gui_err "内存、处理器数量、硬盘大小都要填正整数。"
+            continue
+        fi
+        if [ "$os_id" = "win11" ] && { [ "$mem" -lt 4 ] || [ "$cpu" -lt 2 ] || [ "$disk" -lt 64 ]; }; then
+            gui_err "Windows 11 至少需要 4 GB 内存、2 个处理器、64 GB 硬盘。"
+            continue
+        fi
+        break
+    done
+
+    while true; do
+        iso=$(zenity --file-selection --title="选择安装光盘" \
+            --file-filter="光盘镜像 (ISO) | *.iso *.ISO" \
+            --file-filter="所有文件 | *") || return 0
+        if [ -f "$iso" ]; then
+            break
+        fi
         gui_err "没有选到光盘文件。"
-        return 0
-    fi
+    done
 
     mapfile -t pools < <(kvm_pool_names)
     if [ "${#pools[@]}" -eq 0 ]; then
@@ -184,9 +242,15 @@ gui_create() {
         --column="名称" --column="目录" \
         "${pool_args[@]}") || return 0
     [ -n "$pool" ] || return 0
+    pool_dir=$(kvm_pool_path "$pool")
+    disk_path="${pool_dir}/${vm_name}.qcow2"
+    if [ -e "$disk_path" ]; then
+        gui_err "这个位置已经有同名硬盘：\n${disk_path}\n请换名字或换存放位置后重新新建。"
+        return 0
+    fi
 
-    zenity --question --title="确认新建" --width=460 \
-        --text="名字：${vm_name}\n内存：${mem} GB\n处理器：${cpu}\n硬盘：${disk} GB\n光盘：${iso}\n位置：${pool}\n\n建好后会跟着这台电脑上网。" || return 0
+    zenity --question --title="确认新建" --width=500 \
+        --text="系统：$(kvm_os_label "$os_id")\n名字：${vm_name}\n内存：${mem} GB\n处理器：${cpu}\n硬盘：${disk} GB\n系统盘：${KVM_HW_DISK_BUS}\n固件：$(kvm_firmware_label "$KVM_HW_FIRMWARE")\n光盘：${iso}\n位置：${pool}\n\n建好后会跟着这台电脑上网。" || return 0
 
     err=$(mktemp)
     if (
@@ -200,8 +264,17 @@ gui_create() {
                 gui_err "虚拟机已建好，但窗口没有打开。可以回到主窗口点「打开」。"
         fi
     else
-        gui_err "$(sed 's/\x1b\[[0-9;]*m//g' "$err")"
+        local msg
+        msg=$(sed 's/\x1b\[[0-9;]*m//g' "$err")
         rm -f "$err"
+        if [ -e "$disk_path" ] && ! kvm_domain_exists "$vm_name"; then
+            msg="${msg}\n\n硬盘文件还在：\n${disk_path}"
+        fi
+        gui_err "$msg"
+        if zenity --question --title="新建虚拟机" --width=420 \
+            --text="要保留刚才填的内容，重新新建吗？"; then
+            gui_create
+        fi
     fi
 }
 

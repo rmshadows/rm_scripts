@@ -16,7 +16,9 @@
 ## 依赖
 
 ```bash
-sudo apt install libvirt-clients qemu-utils virt-viewer
+sudo apt install libvirt-clients qemu-utils virt-viewer python3
+# Windows 11 还需要：
+# sudo apt install ovmf swtpm swtpm-tools
 sudo systemctl enable --now libvirtd
 
 # 可选：少输 sudo（改完后需重新登录）
@@ -28,6 +30,9 @@ sudo usermod -aG libvirt "$USER"
 | `libvirt-clients` | `virsh` 管理 VM / 网络 / 存储池 |
 | `qemu-utils` | `qemu-img` 创建 qcow2、查看占用 |
 | `virt-viewer` | Spice 图形界面、**宿主机↔Guest 剪贴板** |
+| `python3` | 改虚拟机 XML、系统选择过滤 |
+| `ovmf` | Windows 11 / UEFI 固件 |
+| `swtpm` | Windows 11 需要的 TPM 2.0 |
 
 `3-kvm_vm.sh start` 启动 VM 时会**自动尝试拉起**其依赖的虚拟网络（如 `default`）。
 
@@ -75,10 +80,10 @@ kvm-guide
 
 ### 菜单交互（`sudo kvm-manager`）
 
-- **首页**直接列出虚拟机，输入序号进入该机
+- **首页**直接列出虚拟机、状态、所在存储池和目录，输入序号进入该机
 - 存储池里若有尚未登记的 qcow2，首页会列出路径；按 `d` 按原路径登记后再打开
-- **该机页**：打开、关闭、重启、快照、改内存/CPU、移动/复制到其他存储池、共享
-- 首页另有：`n` 新建、`d` 登记已有硬盘、`p` 存储池（新建池、转移到某个池）、`w` 网络、`c` 连接
+- **该机页**：上方显示固件、系统盘、网卡、显卡、TPM。操作按电源、快照、配置、磁盘、共享分类，序号不变
+- 首页另有：`n` 新建、`d` 登记已有硬盘、`p` 存储池（新建池、取消登记、转移到某个池）、`w` 网络、`c` 连接
 - `q` 返回上一层；首页空回车只刷新列表
 - 单独脚本的命令行仍保留（如 `3-kvm_vm.sh start debian11`）
 
@@ -92,7 +97,7 @@ kvm-guide
 |------|--------|
 | 打开 | 启动虚拟机并弹出画面。会先打开 `default` 网络，虚拟机跟着这台电脑上网 |
 | 关闭 | 正常关机。强制断电不在这里 |
-| 新建 | 填名字、内存、硬盘，选 ISO 和存放位置 |
+| 新建 | 先选 Linux 或 Windows，再填名字、内存、硬盘，选 ISO 和存放位置。Windows 11 会用 UEFI 和 TPM |
 | 共享文件夹 | 虚拟机必须已关闭。默认打开 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/Share`，也可选 `/mnt/Share`。完成后给出虚拟机内要执行的命令，并可尝试自动挂载 |
 
 快照、网桥、加硬盘、磁盘**移动 / 复制成副本**、改 libvirt 连接，只在管理员的 `kvm.sh` 里。
@@ -107,15 +112,15 @@ kvm-guide
 | 该机 `1`～`3` | 打开虚拟机、关闭虚拟机、重启 |
 | 该机 `5`～`7` | 创建 / 恢复 / 删除快照 |
 | 该机 `8`～`9` | 移动到其他存储池、复制到其他存储池 |
-| 该机页上方 | 先显示共享、剪贴板是否已配置 |
+| 该机页上方 | 先显示固件、系统盘、网卡、显卡、TPM，以及共享、剪贴板是否已配置。操作按电源、快照、配置、磁盘、共享分类，序号不变 |
 | 该机 `10`～`11` | 共享文件夹、移除共享。会先显示当前配置，再问要不要改。默认宿主机目录 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/<标签>`，也可选 `/mnt/<标签>` |
-| 该机 `e` | 改内存、CPU（需关机） |
+| 该机 `e` | 改内存、CPU、固件、磁盘总线、网卡、显卡、TPM（需关机） |
 | 该机 `g` / `u` | 打印虚拟机里的挂载命令；尝试自动挂载共享 |
 | 该机 `s` | 先显示剪贴板是否已配置，未配置再询问是否打开 |
 | 该机 `f/a/n/v` | 强制断电、自启、网卡、只开画面 |
 | 首页 `n` | 新建向导 |
 | 首页 `d` | 登记已有 qcow2（其他路径上的硬盘，按原文件打开） |
-| 首页 `p` | 新建存储池、空硬盘、挂盘、把虚拟机移动/复制到某个池 |
+| 首页 `p` | 新建存储池、取消登记存储池、空硬盘、挂盘、把虚拟机移动/复制到某个池 |
 | 首页 `w` | 网络开关：打开 / 关闭 / 自启，以及改某台 NAT 或桥接 |
 | 首页 `c` | 改 libvirt 连接 |
 
@@ -133,6 +138,8 @@ kvm-guide
 | `kvm.sh` | **管理员的终端功能菜单**（安装后命令名：`kvm-manager`） |
 | `kvm-guide.sh` | **办公人员的桌面窗口**（安装后命令名：`kvm-guide`） |
 | `kvm_lib.sh` | 公共库（virsh 封装、中文兼容、菜单 helper） |
+| `kvm_hw.sh` | 系统类型、固件、路径权限、virtio-win 帮助 |
+| `kvm_xml.py` | 生成和改写虚拟机 XML |
 | `0-kvm_info.sh` | 信息查看 |
 | `1-kvm_net.sh` | 网络管理 |
 | `2-kvm_disk.sh` | qcow2 磁盘 |
@@ -198,6 +205,7 @@ sudo ./1-kvm_net.sh start default
 | `migrate --copy` | **复制成副本**：目标池生成新盘并注册新 VM；原 VM、原盘不动 |
 | `pool list` | 存储池与容量 |
 | `pool create` | 把一个目录注册成新存储池 |
+| `pool delete` | 取消登记存储池。不删目录，不删里面的 qcow2、ISO |
 
 ### 把虚拟机迁到另一块硬盘
 
@@ -256,7 +264,7 @@ sudo ./2-kvm_disk.sh migrate --copy -p KVM_W debian13 --name debian13-bak
 | `reboot` / `destroy` | 重启 / 强制断电 |
 | `status` | 状态与自启动 |
 | `autostart on\|off` | 宿主机重启后是否自动启动 VM |
-| `config [VM]` | 查看并修改内存、CPU（需关机） |
+| `config [VM]` | 查看并修改内存、CPU、固件、磁盘总线、网卡、显卡、TPM（需关机） |
 | `memory [VM] <GiB>` / `cpu [VM] <数量>` | 直接改内存或 CPU |
 
 ### 4 — 共享 `4-kvm_share.sh`
@@ -311,7 +319,23 @@ sudo ./5-kvm_snapshot.sh create debian11 before-upgrade --desc "升级前"
 
 ### 6 — 新建 VM `6-kvm_create.sh`
 
-向导步骤：**名称 → 安装方式 → 存储池 → 大小/内存/CPU → 确认**
+向导步骤：**系统 → 名称 → 安装方式 → 存储池 → 大小/内存/CPU → 确认**
+
+先选 Linux、Windows 10 或 Windows 11。输入文字会过滤，例如输入 `win` 只留下两套 Windows。某一步填错会停在这一步重问，前面已经填对的内容还在。
+
+| 系统 | 默认固件 | 默认磁盘 | 默认网卡 | 默认显卡 | TPM |
+|------|----------|----------|----------|----------|-----|
+| Linux | BIOS | VirtIO | virtio | virtio | 无 |
+| Windows 10 | BIOS，可改 UEFI | 由你选 SATA 或 VirtIO | e1000e | QXL | 无 |
+| Windows 11 | UEFI + Secure Boot | 由你选 SATA 或 VirtIO | e1000e | QXL | TPM 2.0 |
+
+Windows 11 至少 4 GiB 内存、2 核、64 GiB 磁盘。系统盘选 VirtIO 时还要挂 `virtio-win.iso`。没有这份文件时，向导会给出下载地址：
+
+https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+
+也可以：`sudo ./6-kvm_create.sh virtio-help`
+
+没有 `virtio-win.iso` 时，系统盘改用 SATA，Windows 安装盘就能直接看到硬盘。
 
 | 创建方式 | 说明 |
 |----------|------|
@@ -329,6 +353,7 @@ sudo ./5-kvm_snapshot.sh create debian11 before-upgrade --desc "升级前"
 ```bash
 sudo kvm-manager          # 首页 d，或存储池菜单 6
 sudo ./6-kvm_create.sh register /media/jessie/TOSHIBA3T/KVM_W/debian13.qcow2
+sudo ./6-kvm_create.sh register --os win11 /path/Windows.qcow2
 ```
 
 登记后回首页选这台机，按 `1` 打开。磁盘文件仍留在原路径。
@@ -378,7 +403,13 @@ source /path/to/systweak/KVM_Manager/kvm_completion.bash
 ## 常见问题
 
 **Q: 新建 VM 后列表里没有？**  
-A: 多半未用 `sudo`，`virsh define` 失败但可能已建 qcow2。请 `sudo ./kvm.sh` 重试，或 `0-kvm_info.sh` 确认连接 URI。
+A: 多半未用 `sudo`，`virsh define` 失败但可能已建 qcow2。请 `sudo ./kvm.sh` 重试，或 `0-kvm_info.sh` 确认连接 URI。向导失败时会说明磁盘文件还在不在。
+
+**Q: 启动时报权限不够，路径在 `/media/用户名/...`？**  
+A: QEMU 以 `libvirt-qemu` 运行。启动前检查会指出进不去的那一层目录，并给出 `sudo setfacl -m u:libvirt-qemu:--x <目录>`。
+
+**Q: Windows 安装时看不见硬盘？**  
+A: 系统盘如果是 VirtIO，原版安装盘没有驱动。改成 SATA，或挂上 `virtio-win.iso` 后在选盘界面加载 `viostor`。
 
 **Q: 硬盘在其他路径，首页看不到这台机？**  
 A: 管理脚本打开的是已登记的虚拟机，不是任意 qcow2 文件。首页若列出「未登记的硬盘」，按 `d` 登记。不要用新建里的「导入」，那会复制一份并丢掉内部快照。

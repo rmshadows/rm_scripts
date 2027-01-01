@@ -97,8 +97,10 @@ def ensure_modern_tk() -> None:
 _add_venv_site()
 import search_ops
 
+search_ops.add_local_site()
+
 APP_TITLE = "文档搜索"
-APP_VERSION = "0.4.10"
+APP_VERSION = "0.4.11"
 QUERY_MODE_TIP = (
     "多个词时：全部都有 (and) 表示每个词都要出现；任一即可 (or) 表示出现其中一个就算。\n"
     "只输入一个词时，选哪一项结果都一样。打开高级后，这里会禁用，关系改在高级条件里选。"
@@ -605,6 +607,11 @@ class SearchGui(_TkBase):
         self.font_family = pick_font_family(self)
         saved = load_gui_config()
         remember = load_remember_search()
+        saved_proxy = str(saved.get("download_proxy") or "").strip()
+        if not saved_proxy and search_ops.resolve_download_proxy() == "http://127.0.0.1:10808":
+            saved_proxy = "10808"
+        self.download_proxy = tk.StringVar(value=saved_proxy)
+        self._deps_busy = False
         self.remember_search = tk.BooleanVar(value=remember)
         self.query = tk.StringVar(value=str(saved.get("query") or "") if remember else "")
         query_mode = str(saved.get("query_mode") or "all") if remember else "all"
@@ -1948,25 +1955,60 @@ class SearchGui(_TkBase):
         link.bind("<Button-1>", lambda _event: webbrowser.open(url))
 
     def _env_lines(self) -> list[str]:
-        rg = search_ops.find_rg() or "没有"
-        soffice = search_ops.find_soffice() or "没有"
         lines = [
             f"屏幕 DPI：{int(round(self.system_dpi))}",
-            f"rg：{rg}",
-            f"LibreOffice：{soffice}",
             f"线程：{search_ops.default_workers()}",
             f"本机数据：{search_ops.data_dir()}",
         ]
-        if not search_ops.find_soffice() and not any(shutil_which(name) for name in ("antiword", "catdoc")):
-            lines.append(".doc / .wps：功能受限，缺抽取工具")
-        try:
-            import xlrd  # noqa: F401
-        except ImportError:
-            if soffice == "没有":
-                lines.append(".xls / .et：功能受限，缺抽取工具")
+        lines.extend(search_ops.check_deps())
         if not _DND:
             lines.append("拖拽：功能受限，请用「选文件夹」")
         return lines
+
+    def _current_proxy(self) -> str:
+        value = self.download_proxy.get().strip()
+        save_gui_config(download_proxy=value)
+        return value
+
+    def _refresh_about_env(self) -> None:
+        if hasattr(self, "about_env") and self.about_env.winfo_exists():
+            self.about_env.configure(text="\n".join(self._env_lines()))
+
+    def _set_deps_status(self, text: str) -> None:
+        if hasattr(self, "deps_status") and self.deps_status.winfo_exists():
+            self.deps_status.configure(text=text)
+
+    def _check_deps(self) -> None:
+        self._refresh_about_env()
+        self._set_deps_status("已重新检查。")
+
+    def _fix_deps(self) -> None:
+        if self._deps_busy:
+            return
+        self._deps_busy = True
+        if hasattr(self, "deps_fix_btn"):
+            self.deps_fix_btn.configure(state=tk.DISABLED)
+        proxy = self._current_proxy()
+        self._set_deps_status("正在补齐依赖…")
+
+        def progress(_done, _total, message) -> None:
+            self.after(0, self._set_deps_status, message)
+
+        def work() -> None:
+            try:
+                notes = search_ops.fix_deps(progress=progress, proxy=proxy or None)
+                self.after(0, self._fix_deps_done, True, "\n".join(notes))
+            except Exception as exc:
+                self.after(0, self._fix_deps_done, False, str(exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fix_deps_done(self, ok: bool, message: str) -> None:
+        self._deps_busy = False
+        if hasattr(self, "deps_fix_btn") and self.deps_fix_btn.winfo_exists():
+            self.deps_fix_btn.configure(state=tk.NORMAL)
+        self._refresh_about_env()
+        self._set_deps_status(message if ok else f"补齐失败：{message}")
 
     def show_about(self) -> None:
         win = tk.Toplevel(self)
@@ -2013,7 +2055,7 @@ class SearchGui(_TkBase):
             anchor="w",
         ).pack(anchor="w", pady=(self._px(6), 0))
         tk.Label(box, text="本机环境", bg=COLORS["panel"], fg=COLORS["text"], font=self.ui_font, anchor="w").pack(anchor="w", pady=(self._px(12), 0))
-        tk.Label(
+        self.about_env = tk.Label(
             box,
             text="\n".join(self._env_lines()),
             bg=COLORS["panel"],
@@ -2021,7 +2063,30 @@ class SearchGui(_TkBase):
             font=self.small_font,
             justify=tk.LEFT,
             anchor="w",
-        ).pack(anchor="w", pady=(self._px(4), self._px(10)))
+        )
+        self.about_env.pack(anchor="w", pady=(self._px(4), self._px(8)))
+        proxy_row = tk.Frame(box, bg=COLORS["panel"])
+        proxy_row.pack(anchor="w", fill=tk.X)
+        tk.Label(proxy_row, text="代理", bg=COLORS["panel"], fg=COLORS["text"], font=self.ui_font).pack(side=tk.LEFT)
+        ttk.Entry(proxy_row, textvariable=self.download_proxy, width=28).pack(side=tk.LEFT, padx=self._px(8))
+        tk.Label(proxy_row, text="可填 10808，空着则自动", bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font).pack(side=tk.LEFT)
+        deps_row = tk.Frame(box, bg=COLORS["panel"])
+        deps_row.pack(anchor="w", pady=(self._px(8), 0))
+        ttk.Button(deps_row, text="检查依赖", command=self._check_deps).pack(side=tk.LEFT)
+        self.deps_fix_btn = ttk.Button(deps_row, text="尝试解决", command=self._fix_deps)
+        self.deps_fix_btn.pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Button(deps_row, text="LibreOffice 下载页", command=lambda: webbrowser.open(search_ops.LIBREOFFICE_DOWNLOAD)).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        self.deps_status = tk.Label(
+            box,
+            text="缺 Python 包、rg 或 pdftotext 时，可点「尝试解决」。LibreOffice 需要自行安装。",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=self.small_font,
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+            anchor="w",
+        )
+        self.deps_status.pack(anchor="w", pady=(self._px(6), self._px(10)))
         row = tk.Frame(box, bg=COLORS["panel"])
         row.pack(anchor="e")
         ttk.Button(row, text="清除本机数据", command=lambda: self._clear_data(win)).pack(side=tk.LEFT)

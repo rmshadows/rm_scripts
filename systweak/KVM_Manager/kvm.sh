@@ -10,6 +10,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=kvm_lib.sh
 source "$SCRIPT_DIR/kvm_lib.sh"
+# shellcheck source=kvm_hw.sh
+source "$SCRIPT_DIR/kvm_hw.sh"
 
 kvm_brief_pause() {
     echo
@@ -148,7 +150,7 @@ kvm_domain_autostart_is_on() {
 
 # 首页：虚拟机列表 + 少量全局操作
 kvm_main_menu() {
-    local choice domains=() unused_disks=() i name state
+    local choice domains=() unused_disks=() i name state place pool loc
 
     kvm_require_tty
     kvm_ensure_config
@@ -163,13 +165,25 @@ kvm_main_menu() {
         if [ "${#domains[@]}" -eq 0 ]; then
             kvm_hint "  （还没有虚拟机）"; printf "\n"
         else
+            KVM_POOL_PLACES=$(kvm_pool_places)
             i=1
             for name in "${domains[@]}"; do
                 state=$(kvm_domain_state "$name" 2>/dev/null || echo "?")
+                place=$(kvm_domain_storage_place "$name")
+                pool="${place%%|*}"
+                loc="${place#*|}"
                 printf "  %s) " "$(kvm_idx "$(printf '%2d' "$i")")"
                 kvm_name "$(printf '%-22s' "$name")"
                 printf "  "
-                kvm_state_paint "$state"
+                kvm_state_paint "$(printf '%-6s' "$state")"
+                printf "  "
+                if [ "$pool" = "无硬盘" ]; then
+                    kvm_hint "无硬盘"
+                else
+                    kvm_name "$(printf '%-10s' "$pool")"
+                    printf "  "
+                    kvm_path "$loc"
+                fi
                 printf "\n"
                 ((i++)) || true
             done
@@ -190,7 +204,7 @@ kvm_main_menu() {
         kvm_hint "  选序号进入虚拟机：打开、关闭、重启、快照、移动/复制到存储池"
         printf "\n  %s 新建虚拟机\n" "$(kvm_idx 'n)')"
         printf "  %s 登记已有硬盘\n" "$(kvm_idx 'd)')"
-        printf "  %s 存储池：新建池、转移到某个池\n" "$(kvm_idx 'p)')"
+        printf "  %s 存储池：新建池、取消登记、转移到某个池\n" "$(kvm_idx 'p)')"
         printf "  %s 网络\n" "$(kvm_idx 'w)')"
         printf "  %s 连接设置\n" "$(kvm_idx 'c)')"
         printf "  %s 退出\n" "$(kvm_idx 'q)')"
@@ -249,6 +263,8 @@ kvm_pool_menu() {
             "4) 把虚拟机移动到某个存储池" \
             "5) 把虚拟机复制到某个存储池" \
             "6) 登记已有硬盘（按原路径打开）" \
+            "7) 取消登记存储池（不删文件）" \
+            "h) virtio-win 下载和用法" \
             "q) 返回"
         echo
         echo -n "请选择: "
@@ -269,6 +285,8 @@ kvm_pool_menu() {
                 kvm_brief_pause
                 ;;
             6) kvm_run "$SCRIPT_DIR/6-kvm_create.sh" register; kvm_brief_pause ;;
+            7) kvm_run "$SCRIPT_DIR/2-kvm_disk.sh" pool delete; kvm_brief_pause ;;
+            h) kvm_run "$SCRIPT_DIR/6-kvm_create.sh" virtio-help; kvm_brief_pause ;;
             ""|q) return 0 ;;
             *)
                 kvm_warn "无效选择: $choice"
@@ -435,7 +453,61 @@ kvm_vm_toggle_autostart() {
     fi
 }
 
-# 单台虚拟机：常用操作全部摊在这一页
+kvm_vm_print_hw() {
+    local domain="$1"
+    local blob os firmware disk_target disk_bus nic video tpm virtio cpu mem place pool loc
+    blob=$(kvm_hw_inspect "$domain" 2>/dev/null || true)
+    os=$(kvm_hw_field "$blob" os)
+    firmware=$(kvm_hw_field "$blob" firmware)
+    disk_target=$(kvm_hw_field "$blob" disk_target)
+    disk_bus=$(kvm_hw_field "$blob" disk_bus)
+    nic=$(kvm_hw_field "$blob" nic)
+    video=$(kvm_hw_field "$blob" video)
+    tpm=$(kvm_hw_field "$blob" tpm)
+    virtio=$(kvm_hw_field "$blob" virtio_iso)
+    cpu=$(kvm_virsh dominfo "$domain" 2>/dev/null | awk '/CPU/ && !/时间/ && !/time/ && !done { if (match($0, /[0-9]+/)) { print substr($0, RSTART, RLENGTH); done=1 } }')
+    mem=$(kvm_virsh dominfo "$domain" 2>/dev/null | awk '/Max memory|最大内存/ && !done { if (match($0, /[0-9]+/)) { print substr($0, RSTART, RLENGTH); done=1 } }')
+
+    printf "  "
+    kvm_label "配置"
+    printf "\n"
+    kvm_kv "系统:" "$(kvm_os_label "${os:-unknown}")"
+    kvm_kv "固件:" "$(kvm_firmware_label "${firmware:-bios}")"
+    kvm_kv "系统盘:" "${disk_target:-?} / ${disk_bus:-?}"
+    place=$(kvm_domain_storage_place "$domain")
+    pool="${place%%|*}"
+    loc="${place#*|}"
+    if [ "$pool" = "无硬盘" ]; then
+        kvm_kv "存储池:" "无硬盘" hint
+    else
+        kvm_kv "存储池:" "$pool"
+        kvm_kv "位置:" "$loc" path
+    fi
+    kvm_kv "网卡:" "${nic:-?}"
+    kvm_kv "显卡:" "${video:-?}"
+    kvm_kv "TPM:" "$([ "${tpm:-0}" = 1 ] && echo 2.0 || echo 无)"
+    if [ -n "$virtio" ]; then
+        kvm_kv "virtio-win:" "$virtio" path
+    fi
+    kvm_kv "CPU:" "${cpu:-?}" value
+    if [ -n "$mem" ]; then
+        kvm_kv "内存:" "$(kvm_format_kib "$mem")" value
+    else
+        kvm_kv "内存:" "?" value
+    fi
+}
+
+kvm_vm_menu_section() {
+    local title="$1"
+    shift
+    echo
+    printf "  "
+    kvm_paint "${_C_BOLD}${_C_CYAN}" "$title"
+    printf "\n"
+    kvm_print_menu_2col "$@"
+}
+
+# 单台虚拟机：常用操作全部摊在这一页。序号不变，按类分开。
 kvm_vm_menu() {
     local domain="$1"
     local choice state autostart
@@ -455,31 +527,38 @@ kvm_vm_menu() {
         kvm_onoff_paint "${autostart:-?}"
         printf "\n"
         echo
+        kvm_vm_print_hw "$domain"
+        echo
         kvm_run "$SCRIPT_DIR/5-kvm_snapshot.sh" list "$domain"
         echo
         kvm_run "$SCRIPT_DIR/4-kvm_share.sh" status "$domain"
-        echo
-        kvm_print_menu_2col \
+
+        kvm_vm_menu_section "电源" \
             "1) 打开虚拟机" \
             "2) 关闭虚拟机" \
             "3) 重启" \
-            "4) 详情" \
+            "f) 强制断电" \
+            "v) 只开画面" \
+            "a) 自启开/关"
+        kvm_vm_menu_section "快照" \
             "5) 创建快照" \
             "6) 恢复快照" \
-            "7) 删除快照" \
+            "7) 删除快照"
+        kvm_vm_menu_section "配置" \
+            "e) 改配置" \
+            "n) 改上网方式" \
+            "4) 详情"
+        kvm_vm_menu_section "磁盘" \
             "8) 移动到其他存储池" \
-            "9) 复制到其他存储池" \
+            "9) 复制到其他存储池"
+        kvm_vm_menu_section "共享" \
             "10) 共享文件夹" \
             "11) 移除共享" \
-            "f) 强制断电" \
-            "a) 自启开/关" \
-            "n) 改网卡" \
-            "e) 改配置（内存 / CPU）" \
             "u) 自动配置共享" \
-            "v) 只开画面" \
             "g) 挂载共享说明" \
-            "s) 剪贴板" \
-            "q) 返回列表"
+            "s) 剪贴板"
+        echo
+        kvm_menu_item "q) 返回列表"
         echo
         echo -n "请选择: "
         kvm_read_choice choice

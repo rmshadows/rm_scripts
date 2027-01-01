@@ -11,12 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
+import urllib.request
+import zipfile
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +100,101 @@ def clear_data() -> None:
         shutil.rmtree(root)
 
 
+def local_site() -> Path:
+    return data_dir() / "site-packages"
+
+
+def add_local_site() -> None:
+    path = local_site()
+    text = str(path)
+    if path.is_dir() and text not in sys.path:
+        sys.path.insert(0, text)
+
+
+add_local_site()
+
+RG_VERSION = "16.0.0"
+POPPLER_WINDOWS_VERSION = "v26.09.0-0"
+POPPLER_WINDOWS_ZIP = "Release-26.09.0-0.zip"
+POPPLER_WINDOWS_URL = (
+    f"https://github.com/oschwartz10612/poppler-windows/releases/download/"
+    f"{POPPLER_WINDOWS_VERSION}/{POPPLER_WINDOWS_ZIP}"
+)
+LIBREOFFICE_DOWNLOAD = "https://www.libreoffice.org/download/download-libreoffice/"
+PYTHON_PACKAGES = (
+    ("docx", "python-docx"),
+    ("openpyxl", "openpyxl"),
+    ("pypdf", "pypdf"),
+    ("xlrd", "xlrd"),
+    ("tkinterdnd2", "tkinterdnd2"),
+)
+
+
+def normalize_proxy(text: Optional[str]) -> Optional[str]:
+    value = (text or "").strip()
+    if not value:
+        return None
+    if value.isdigit():
+        return f"http://127.0.0.1:{value}"
+    if "://" not in value:
+        return "http://" + value
+    return value
+
+
+def resolve_download_proxy(user_proxy: Optional[str] = None) -> Optional[str]:
+    chosen = normalize_proxy(user_proxy)
+    if chosen:
+        return chosen
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value
+    try:
+        sock = socket.create_connection(("127.0.0.1", 10808), 0.3)
+        sock.close()
+        return "http://127.0.0.1:10808"
+    except OSError:
+        return None
+
+
+def download_file(url: str, dest: Path, progress: Progress = None, proxy: Optional[str] = None) -> None:
+    chosen = resolve_download_proxy(proxy)
+    if progress:
+        progress(0, 0, url)
+        if chosen:
+            progress(0, 0, f"下载走代理：{chosen}")
+    try:
+        if chosen:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": chosen, "https": chosen}))
+            resp_cm = opener.open(url, timeout=60)
+        else:
+            resp_cm = urllib.request.urlopen(url, timeout=60)
+        with resp_cm as resp, dest.open("wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if progress and total:
+                    progress(done, total, f"已下载 {done // (1024 * 1024)} / {max(1, total // (1024 * 1024))} MB")
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"下载失败：{exc}") from exc
+
+
+def _find_named_file(root: Path, names: tuple[str, ...]) -> str:
+    want = {name.lower() for name in names}
+    if not root.is_dir():
+        return ""
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.lower() in want:
+                return str(Path(dirpath) / name)
+    return ""
+
+
 def find_rg() -> str:
     found = shutil.which("rg")
     if found:
@@ -103,6 +203,158 @@ def find_rg() -> str:
     if local.is_file():
         return str(local)
     return ""
+
+
+def pdf_tools_poppler_dir() -> Path:
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "PDF_Tools" / "poppler"
+    return Path.home() / ".local" / "share" / "PDF_Tools" / "poppler"
+
+
+def find_pdftotext() -> str:
+    found = shutil.which("pdftotext") or shutil.which("pdftotext.exe")
+    if found:
+        return found
+    for root in (data_dir() / "poppler", pdf_tools_poppler_dir()):
+        hit = _find_named_file(root, ("pdftotext", "pdftotext.exe"))
+        if hit:
+            return hit
+    return ""
+
+
+def _windows_rg_url() -> str:
+    machine = platform.machine().lower()
+    arch = "aarch64" if machine in {"arm64", "aarch64"} else "x86_64"
+    name = f"ripgrep-{RG_VERSION}-{arch}-pc-windows-msvc.zip"
+    return f"https://github.com/BurntSushi/ripgrep/releases/download/{RG_VERSION}/{name}"
+
+
+def download_rg(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("自动下载 rg 目前只做了 Windows。Linux 可用 apt 安装 ripgrep。")
+    data_dir().mkdir(parents=True, exist_ok=True)
+    dest = data_dir() / "rg.exe"
+    with tempfile.TemporaryDirectory(prefix="search-rg-") as tmp:
+        zip_path = Path(tmp) / "rg.zip"
+        download_file(_windows_rg_url(), zip_path, progress=progress, proxy=proxy)
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(tmp)
+        found = _find_named_file(Path(tmp), ("rg.exe",))
+        if not found:
+            raise RuntimeError("压缩包里没有找到 rg.exe")
+        shutil.copy2(found, dest)
+    if progress:
+        progress(0, 0, f"rg 已放到 {dest}")
+    return str(dest)
+
+
+def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("自动下载 Poppler 目前只做了 Windows。Linux 可用 apt 安装 poppler-utils。")
+    dest_dir = data_dir() / "poppler"
+    with tempfile.TemporaryDirectory(prefix="search-poppler-") as tmp:
+        zip_path = Path(tmp) / POPPLER_WINDOWS_ZIP
+        download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(tmp)
+        found = _find_named_file(Path(tmp), ("pdftotext.exe", "pdftotext"))
+        if not found:
+            raise RuntimeError("压缩包里没有找到 pdftotext.exe")
+        src_root = Path(found).parent
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        shutil.copytree(src_root, dest_dir)
+    exe = find_pdftotext()
+    if not exe:
+        raise RuntimeError("Poppler 已解压，但仍找不到 pdftotext.exe")
+    if progress:
+        progress(0, 0, f"pdftotext 已就绪：{exe}")
+    return exe
+
+
+def missing_python_packages() -> list[str]:
+    add_local_site()
+    missing = []
+    for module, package in PYTHON_PACKAGES:
+        try:
+            __import__(module)
+        except Exception:
+            missing.append(package)
+    return missing
+
+
+def install_python_packages(packages: list[str], progress: Progress = None, proxy: Optional[str] = None) -> None:
+    if getattr(sys, "frozen", False):
+        raise RuntimeError("打包后的程序已带上常用 Python 包。缺的包请重新打包，或改用 python search_gui.py。")
+    if not packages:
+        return
+    local_site().mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--target", str(local_site()), *packages]
+    env = os.environ.copy()
+    chosen = resolve_download_proxy(proxy)
+    if chosen:
+        env["http_proxy"] = chosen
+        env["https_proxy"] = chosen
+        env["HTTP_PROXY"] = chosen
+        env["HTTPS_PROXY"] = chosen
+        if progress:
+            progress(0, 0, f"安装走代理：{chosen}")
+    if progress:
+        progress(0, 0, "安装 " + "、".join(packages))
+    try:
+        subprocess.check_call(cmd, env=env)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"安装 Python 包失败：{exc}") from exc
+    add_local_site()
+
+
+def check_deps() -> list[str]:
+    add_local_site()
+    lines = []
+    missing = missing_python_packages()
+    if missing:
+        lines.append("Python 包缺少：" + "、".join(missing))
+    else:
+        lines.append("Python 包：已齐")
+    lines.append("rg：" + (find_rg() or "没有，纯文本会改用 Python 扫"))
+    lines.append("pdftotext：" + (find_pdftotext() or "没有，PDF 先用 pypdf"))
+    lines.append("LibreOffice：" + (find_soffice() or "没有"))
+    if not find_soffice() and not any(shutil.which(name) for name in ("antiword", "catdoc")):
+        lines.append(".doc / .wps：功能受限，缺抽取工具")
+    try:
+        import xlrd  # noqa: F401
+        xls_ok = True
+    except Exception:
+        xls_ok = False
+    if not xls_ok and not find_soffice() and not shutil.which("xls2csv"):
+        lines.append(".xls / .et：功能受限，缺抽取工具")
+    return lines
+
+
+def fix_deps(progress: Progress = None, proxy: Optional[str] = None) -> list[str]:
+    notes = []
+    missing = missing_python_packages()
+    if missing:
+        if getattr(sys, "frozen", False):
+            notes.append("打包程序里缺少：" + "、".join(missing))
+        else:
+            install_python_packages(missing, progress=progress, proxy=proxy)
+            notes.append("已安装 Python 包：" + "、".join(missing))
+    if sys.platform == "win32" and not find_rg():
+        download_rg(progress=progress, proxy=proxy)
+        notes.append("已下载 rg")
+    elif not find_rg():
+        notes.append("没有 rg。Linux 可执行：sudo apt install ripgrep")
+    if sys.platform == "win32" and not find_pdftotext():
+        download_poppler(progress=progress, proxy=proxy)
+        notes.append("已下载 Poppler")
+    elif not find_pdftotext():
+        notes.append("没有 pdftotext。Linux 可执行：sudo apt install poppler-utils")
+    if not find_soffice():
+        notes.append("没有 LibreOffice。请自行安装后再检查。")
+    notes.extend(check_deps())
+    return notes
 
 
 def _cancelled(cancel: Cancel) -> bool:
@@ -184,7 +436,7 @@ def extract_pdf(path: Path) -> str:
     text = "\n".join(parts)
     if text.strip():
         return text
-    tool = shutil.which("pdftotext")
+    tool = find_pdftotext()
     if not tool:
         return ""
     try:
@@ -397,7 +649,7 @@ def _file_text(path: Path) -> str:
         except OSError:
             return ""
     if kind:
-        text, _reason = extract_office(path)
+        text, _reason = extract_office(path, allow_libreoffice=True)
         return text
     return ""
 
@@ -1068,7 +1320,7 @@ def search(
             except OSError as exc:
                 return [], f"读不了：{path}（{exc}）", False
         else:
-            text, reason = extract_office(path)
+            text, reason = extract_office(path, allow_libreoffice=True)
             if reason:
                 return [], f"{path.name}：{reason}", False
             if kind == "pdf" and not text.strip():

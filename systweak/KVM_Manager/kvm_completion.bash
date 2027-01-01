@@ -54,7 +54,7 @@ _kvm_vm_complete() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local commands="start console view shutdown reboot destroy status autostart list info create revert delete help -h --help"
+    local commands="start console view shutdown reboot destroy status autostart config hardware memory cpu list info create revert delete help -h --help"
     local autostart_opts="on off enable disable"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
@@ -109,7 +109,7 @@ _kvm_disk_complete() {
             COMPREPLY=($(compgen -f -X '!*.qcow2' -- "$cur"))
             ;;
         pool)
-            COMPREPLY=($(compgen -W "list" -- "$cur"))
+            COMPREPLY=($(compgen -W "list create delete" -- "$cur"))
             ;;
         migrate)
             if [[ "$cur" == -* ]]; then

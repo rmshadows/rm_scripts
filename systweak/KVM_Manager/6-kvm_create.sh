@@ -6,6 +6,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=kvm_lib.sh
 source "$SCRIPT_DIR/kvm_lib.sh"
+# shellcheck source=kvm_hw.sh
+source "$SCRIPT_DIR/kvm_hw.sh"
 
 CREATE_SCRIPT_NAME="$(basename "$0")"
 
@@ -20,11 +22,13 @@ usage() {
 选项:
   -h, --help     显示帮助
   pool list      列出存储池及容量
+  virtio-help    查看 virtio-win.iso 下载和用法
   register [选项] <qcow2路径>
                  把已有硬盘登记成虚拟机
                  --name NAME   虚拟机名（默认用文件名）
                  --mem GiB     内存，默认 4
                  --cpu N       CPU，默认 2
+                 --os linux|win10|win11   系统类型，默认 linux
 
 示例:
   ${CREATE_SCRIPT_NAME}              # 启动向导
@@ -72,93 +76,64 @@ kvm_validate_vm_name() {
     fi
 }
 
-# 生成并 define 域 XML
+kvm_hw_prepare_create() {
+    local os_id="${1:-linux}"
+    [ -n "${KVM_HW_OS:-}" ] || kvm_hw_defaults "$os_id"
+    KVM_HW_MACHINE="${KVM_HW_MACHINE:-$(kvm_q35_machine)}"
+    KVM_HW_LOADER=""
+    KVM_HW_NVRAM_TEMPLATE=""
+    KVM_HW_NVRAM=""
+    if [ "${KVM_HW_FIRMWARE:-bios}" != "bios" ]; then
+        kvm_require_ovmf "$KVM_HW_FIRMWARE"
+        local found
+        found=$(kvm_find_ovmf "$KVM_HW_FIRMWARE")
+        KVM_HW_LOADER=$(printf '%s\n' "$found" | sed -n '1p')
+        KVM_HW_NVRAM_TEMPLATE=$(printf '%s\n' "$found" | sed -n '2p')
+        [ -n "$KVM_HW_NVRAM_TEMPLATE" ] || KVM_HW_NVRAM_TEMPLATE="$KVM_HW_LOADER"
+    fi
+    if [ "${KVM_HW_TPM:-0}" = "1" ]; then
+        kvm_require_swtpm
+    fi
+}
+
+# 生成并 define 域 XML。硬件取当前 KVM_HW_*。
 kvm_create_define_xml() {
     local name="$1" disk_path="$2" mem_kib="$3" vcpus="$4" iso_path="${5:-}"
-
-    local uuid
-    uuid=$(uuidgen)
-
-    local -a boot_lines=( "<boot dev='hd'/>" )
-    local cdrom_xml=""
-    if [ -n "$iso_path" ]; then
-        boot_lines=( "<boot dev='cdrom'/>" "<boot dev='hd'/>" )
-        cdrom_xml="
-    <disk type='file' device='cdrom'>
-      <driver name='qemu' type='raw'/>
-      <source file='${iso_path}'/>
-      <target dev='sda' bus='sata'/>
-      <readonly/>
-    </disk>"
+    local tmp
+    kvm_hw_prepare_create "${KVM_HW_OS:-linux}"
+    if [ "${KVM_HW_FIRMWARE:-bios}" != "bios" ]; then
+        KVM_HW_NVRAM=$(kvm_nvram_path "$name")
     fi
 
-    local xml tmp
     tmp=$(mktemp)
-    cat > "$tmp" <<EOF
-<domain type='kvm'>
-  <name>${name}</name>
-  <uuid>${uuid}</uuid>
-  <memory unit='KiB'>${mem_kib}</memory>
-  <currentMemory unit='KiB'>${mem_kib}</currentMemory>
-  <vcpu placement='static'>${vcpus}</vcpu>
-  <os>
-    <type arch='x86_64' machine='pc-q35-10.0'>hvm</type>
-    $(printf '%s\n' "${boot_lines[@]}")
-  </os>
-  <features>
-    <acpi/>
-    <apic/>
-    <vmport state='off'/>
-  </features>
-  <cpu mode='host-passthrough' check='none' migratable='on'/>
-  <clock offset='utc'/>
-  <on_poweroff>destroy</on_poweroff>
-  <on_reboot>restart</on_reboot>
-  <on_crash>destroy</on_crash>
-  <devices>
-    <emulator>/usr/bin/qemu-system-x86_64</emulator>
-    <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2'/>
-      <source file='${disk_path}'/>
-      <target dev='vda' bus='virtio'/>
-    </disk>${cdrom_xml}
-    <interface type='network'>
-      <source network='default'/>
-      <model type='virtio'/>
-    </interface>
-    <graphics type='spice' autoport='yes' listen='127.0.0.1'>
-      <listen type='address' address='127.0.0.1'/>
-    </graphics>
-    <video>
-      <model type='virtio' heads='1' primary='yes'/>
-    </video>
-    <channel type='unix'>
-      <target type='virtio' name='org.qemu.guest_agent.0'/>
-    </channel>
-    <channel type='spicevmc'>
-      <target type='virtio' name='com.redhat.spice.0'/>
-    </channel>
-    <input type='tablet' bus='usb'/>
-    <input type='keyboard' bus='ps2'/>
-    <memballoon model='virtio'/>
-    <rng model='virtio'>
-      <backend model='random'>/dev/urandom</backend>
-    </rng>
-  </devices>
-</domain>
-EOF
-
-    local out rc=0
-    if out=$(kvm_virsh define "$tmp" 2>&1); then
-        kvm_ok "$out"
-    else
-        rc=$?
-        rm -f "$tmp"
-        echo "$out" >&2
-        return "$rc"
+    local -a gen=(
+        generate
+        --name "$name"
+        --disk "$disk_path"
+        --mem-kib "$mem_kib"
+        --vcpus "$vcpus"
+        --machine "$KVM_HW_MACHINE"
+        --os-id "${KVM_HW_OS:-linux}"
+        --firmware "${KVM_HW_FIRMWARE:-bios}"
+        --disk-bus "${KVM_HW_DISK_BUS:-virtio}"
+        --nic "${KVM_HW_NIC:-virtio}"
+        --video "${KVM_HW_VIDEO:-virtio}"
+    )
+    [ -n "$iso_path" ] && gen+=(--iso "$iso_path")
+    [ -n "${KVM_HW_VIRTIO_ISO:-}" ] && gen+=(--virtio-iso "$KVM_HW_VIRTIO_ISO")
+    [ "${KVM_HW_TPM:-0}" = "1" ] && gen+=(--tpm)
+    if [ "${KVM_HW_FIRMWARE:-bios}" != "bios" ]; then
+        gen+=(--loader "$KVM_HW_LOADER" --nvram-template "$KVM_HW_NVRAM_TEMPLATE" --nvram "$KVM_HW_NVRAM")
     fi
+    if ! kvm_xml_py "${gen[@]}" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    local rc=0
+    kvm_define_xml_file "$tmp" || rc=$?
     rm -f "$tmp"
-    return 0
+    return "$rc"
 }
 
 # 按已填好的参数创建磁盘并注册。成功时打印虚拟机名。
@@ -171,43 +146,53 @@ kvm_materialize_vm() {
 
     kvm_require_libvirt_write
     kvm_validate_vm_name "$vm_name"
-    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || kvm_die "内存须为正整数 GiB"
-    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || kvm_die "CPU 数量须为正整数"
+    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || { kvm_warn "内存须为正整数 GiB"; return 1; }
+    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || { kvm_warn "CPU 数量须为正整数"; return 1; }
     kvm_pool_ensure_active "$pool"
     pool_dir=$(kvm_pool_path "$pool")
-    [ -n "$pool_dir" ] || kvm_die "读不到存储池目录: $pool"
+    [ -n "$pool_dir" ] || { kvm_warn "读不到存储池目录: $pool"; return 1; }
     disk_path="${pool_dir}/${vm_name}.qcow2"
-    [ ! -e "$disk_path" ] || kvm_die "磁盘文件已存在: $disk_path"
+    [ ! -e "$disk_path" ] || { kvm_warn "磁盘文件已存在: $disk_path"; return 1; }
     command -v qemu-img >/dev/null 2>&1 || kvm_die "需要 qemu-img：sudo apt install qemu-utils"
 
     if [ -n "$import_src" ]; then
-        [ -f "$import_src" ] || kvm_die "导入文件不存在: $import_src"
+        [ -f "$import_src" ] || { kvm_warn "导入文件不存在: $import_src"; return 1; }
         kvm_info "导入磁盘…"
         qemu-img convert -O qcow2 "$import_src" "$disk_path"
     else
-        [[ "$disk_gb" =~ ^[0-9]+$ ]] && [ "$disk_gb" -ge 1 ] || kvm_die "磁盘大小须为正整数 GiB"
+        [[ "$disk_gb" =~ ^[0-9]+$ ]] && [ "$disk_gb" -ge 1 ] || { kvm_warn "磁盘大小须为正整数 GiB"; return 1; }
         kvm_info "创建磁盘: $disk_path (${disk_gb}G)"
         qemu-img create -f qcow2 "$disk_path" "${disk_gb}G"
     fi
     kvm_disk_fix_permissions "$disk_path"
+    if ! kvm_path_access_report "$disk_path" 1; then
+        kvm_warn "磁盘已经建好，但 libvirt-qemu 现在还访问不到。启动前需要按上面的命令授权。"
+    fi
+    [ -n "$iso_path" ] && kvm_path_access_report "$iso_path" 0 || true
+    [ -n "${KVM_HW_VIRTIO_ISO:-}" ] && kvm_path_access_report "$KVM_HW_VIRTIO_ISO" 0 || true
 
     mem_kib=$((mem_gb * 1024 * 1024))
     kvm_info "注册虚拟机…"
     if ! kvm_create_define_xml "$vm_name" "$disk_path" "$mem_kib" "$vcpus" "$iso_path"; then
-        kvm_die "磁盘文件已创建，但没有注册成功: $disk_path"
+        kvm_warn "磁盘文件已创建，但没有注册成功: $disk_path"
+        return 1
     fi
-    kvm_domain_exists "$vm_name" || kvm_die "注册后找不到虚拟机: $vm_name"
+    kvm_domain_exists "$vm_name" || {
+        kvm_warn "注册后找不到虚拟机: $vm_name。磁盘还在: $disk_path"
+        return 1
+    }
     printf '%s\n' "$vm_name"
 }
 
 kvm_register_require_qcow2() {
     local disk="$1" fmt
-    [ -f "$disk" ] || kvm_die "磁盘不存在: $disk"
+    [ -f "$disk" ] || { kvm_warn "磁盘不存在: $disk"; return 1; }
     command -v qemu-img >/dev/null 2>&1 || kvm_die "需要 qemu-img：sudo apt install qemu-utils"
     fmt=$(qemu-img info "$disk" 2>/dev/null | awk -F': ' '/^file format:/{print $2; exit}')
-    [ "$fmt" = "qcow2" ] || kvm_die "需要 qcow2 磁盘，当前是 ${fmt:-未知}: $disk"
+    [ "$fmt" = "qcow2" ] || { kvm_warn "需要 qcow2 磁盘，当前是 ${fmt:-未知}: $disk"; return 1; }
     if qemu-img info "$disk" | grep -q '^backing file:'; then
-        kvm_die "存在外部 backing file，请先合成完整盘再登记: $disk"
+        kvm_warn "存在外部 backing file，请先合成完整盘再登记: $disk"
+        return 1
     fi
 }
 
@@ -218,22 +203,25 @@ kvm_register_existing_disk() {
 
     kvm_require_libvirt_write
     kvm_validate_vm_name "$vm_name"
-    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || kvm_die "内存须为正整数 GiB"
-    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || kvm_die "CPU 数量须为正整数"
+    [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ] || { kvm_warn "内存须为正整数 GiB"; return 1; }
+    [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ] || { kvm_warn "CPU 数量须为正整数"; return 1; }
     disk_path=$(kvm_realpath "$disk_path")
     kvm_register_require_qcow2 "$disk_path"
     kvm_disk_require_native_fs "$disk_path"
 
     used=$(kvm_domain_using_disk "$disk_path" || true)
     if [ -n "$used" ]; then
-        kvm_die "这块盘已经属于虚拟机 $used。请回列表选它打开"
+        kvm_warn "这块盘已经属于虚拟机 $used。请回列表选它打开"
+        return 1
     fi
 
     kvm_disk_fix_permissions "$disk_path"
+    kvm_path_access_report "$disk_path" 1 || kvm_warn "这块盘现在可能还不能启动，先按上面的命令授权。"
     mem_kib=$((mem_gb * 1024 * 1024))
     kvm_info "按原路径登记: $disk_path"
     if ! kvm_create_define_xml "$vm_name" "$disk_path" "$mem_kib" "$vcpus" ""; then
-        kvm_die "登记失败。磁盘文件未改动: $disk_path"
+        kvm_warn "登记失败。磁盘文件未改动: $disk_path"
+        return 1
     fi
     kvm_domain_exists "$vm_name" || kvm_die "登记后找不到虚拟机: $vm_name"
     owner=$(stat -c '%U:%G %a' "$disk_path" 2>/dev/null || true)
@@ -249,12 +237,13 @@ kvm_register_default_name() {
 }
 
 cmd_register() {
-    local disk="" name="" mem_gb=4 vcpus=2
+    local disk="" name="" mem_gb="" vcpus="" os_id="linux"
     while [ $# -gt 0 ]; do
         case "$1" in
             --name) name="$2"; shift 2 ;;
             --mem) mem_gb="$2"; shift 2 ;;
             --cpu) vcpus="$2"; shift 2 ;;
+            --os) os_id="$2"; shift 2 ;;
             -*) kvm_die "未知选项: $1" ;;
             *)
                 [ -z "$disk" ] || kvm_die "多余参数: $1"
@@ -263,10 +252,114 @@ cmd_register() {
                 ;;
         esac
     done
+    case "$os_id" in
+        linux|win10|win11) ;;
+        *) kvm_die "系统类型只能是 linux、win10 或 win11" ;;
+    esac
+    kvm_hw_defaults "$os_id"
+    mem_gb="${mem_gb:-$KVM_HW_MEM}"
+    vcpus="${vcpus:-$KVM_HW_CPU}"
     [ -n "$disk" ] || kvm_die "请指定 qcow2 路径"
     disk=$(kvm_realpath "$disk")
     [ -n "$name" ] || name=$(kvm_register_default_name "$disk")
     kvm_register_existing_disk "$name" "$disk" "$mem_gb" "$vcpus"
+}
+
+kvm_wizard_summary() {
+    local text=""
+    [ -n "${1:-}" ] && text+="  系统: $1"$'\n'
+    [ -n "${2:-}" ] && text+="  名称: $2"$'\n'
+    [ -n "${3:-}" ] && text+="  方式: $3"$'\n'
+    [ -n "${4:-}" ] && text+="  存储池: $4"$'\n'
+    printf '%s' "$text"
+}
+
+kvm_ask_windows_disk() {
+    local os_id="$1"
+    local bus iso choice
+    echo
+    kvm_heading "Windows 系统盘"
+    kvm_print_menu_1col \
+        "1) SATA。安装盘能直接看到硬盘，不需要额外驱动" \
+        "2) VirtIO。性能更好，安装时要挂 virtio-win.iso" \
+        "h) 查看 virtio-win 下载和用法"
+    while true; do
+        echo -n "请选择 [1/2/h]（默认 1）: "
+        kvm_read_choice choice
+        choice="${choice:-1}"
+        case "$choice" in
+            h)
+                echo
+                kvm_virtio_win_help
+                echo
+                ;;
+            1)
+                KVM_HW_DISK_BUS="sata"
+                KVM_HW_VIRTIO_ISO=""
+                return 0
+                ;;
+            2)
+                KVM_HW_DISK_BUS="virtio"
+                iso=$(kvm_find_virtio_win || true)
+                if [ -n "$iso" ]; then
+                    echo -n "virtio-win.iso [$iso]: "
+                    read -r choice || true
+                    iso="${choice:-$iso}"
+                else
+                    echo
+                    kvm_warn "还没有找到 virtio-win.iso"
+                    kvm_virtio_win_help
+                    echo
+                    echo -n "本地 virtio-win.iso 路径（空回车改回 SATA）: "
+                    read -r iso || true
+                    if [ -z "$iso" ]; then
+                        kvm_info "已改用 SATA"
+                        KVM_HW_DISK_BUS="sata"
+                        KVM_HW_VIRTIO_ISO=""
+                        return 0
+                    fi
+                fi
+                iso=$(kvm_realpath "$iso")
+                if [ ! -f "$iso" ]; then
+                    kvm_warn "文件不存在: $iso"
+                    continue
+                fi
+                KVM_HW_VIRTIO_ISO="$iso"
+                return 0
+                ;;
+            *)
+                kvm_warn "无效选择: ${choice:-（空）}"
+                ;;
+        esac
+    done
+}
+
+kvm_ask_win10_firmware() {
+    local choice
+    echo
+    kvm_print_menu_1col \
+        "1) BIOS（默认）" \
+        "2) UEFI" \
+        "3) UEFI + Secure Boot"
+    echo -n "固件 [1]: "
+    kvm_read_choice choice
+    case "${choice:-1}" in
+        2) KVM_HW_FIRMWARE="uefi" ;;
+        3) KVM_HW_FIRMWARE="uefi-sb" ;;
+        *) KVM_HW_FIRMWARE="bios" ;;
+    esac
+}
+
+kvm_pick_os_or_abort() {
+    local os_id=""
+    while true; do
+        if os_id=$(kvm_pick_os); then
+            printf '%s\n' "$os_id"
+            return 0
+        fi
+        kvm_warn "已取消选择系统"
+        return 1
+    done
 }
 
 wizard_register() {
@@ -279,6 +372,15 @@ wizard_register() {
     kvm_heading "登记已有硬盘"
     echo
     kvm_info "直接使用这块 qcow2，不复制。原来的内部快照会保留。"
+    echo
+    local os_id
+    os_id=$(kvm_pick_os_or_abort) || return 0
+    kvm_hw_defaults "$os_id"
+    kvm_ok "系统: $(kvm_os_label "$os_id")"
+    if [[ "$os_id" == win* ]]; then
+        [ "$os_id" = "win10" ] && kvm_ask_win10_firmware
+        kvm_ask_windows_disk "$os_id"
+    fi
     echo
 
     mapfile -t disks < <(kvm_list_unregistered_qcow2)
@@ -350,17 +452,41 @@ wizard_register() {
         break
     done
 
-    echo -n "内存 GiB [4]: "
-    read -r mem_gb || true
-    mem_gb="${mem_gb:-4}"
-    echo -n "CPU 数量 [2]: "
-    read -r vcpus || true
-    vcpus="${vcpus:-2}"
+    local mem_default="${KVM_HW_MEM:-4}" cpu_default="${KVM_HW_CPU:-2}"
+    while true; do
+        echo -n "内存 GiB [$mem_default]: "
+        read -r mem_gb || true
+        mem_gb="${mem_gb:-$mem_default}"
+        if [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ]; then
+            if [ "$os_id" = "win11" ] && [ "$mem_gb" -lt 4 ]; then
+                kvm_warn "Windows 11 至少需要 4 GiB 内存"
+                continue
+            fi
+            break
+        fi
+        kvm_warn "内存须为正整数 GiB"
+    done
+    while true; do
+        echo -n "CPU 数量 [$cpu_default]: "
+        read -r vcpus || true
+        vcpus="${vcpus:-$cpu_default}"
+        if [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ]; then
+            if [ "$os_id" = "win11" ] && [ "$vcpus" -lt 2 ]; then
+                kvm_warn "Windows 11 至少需要 2 个 CPU"
+                continue
+            fi
+            break
+        fi
+        kvm_warn "CPU 数量须为正整数"
+    done
 
     echo
     kvm_heading "确认登记"
+    kvm_kv "系统:" "$(kvm_os_label "$os_id")"
     kvm_kv "名称:" "$vm_name"
     kvm_kv "磁盘:" "$disk" path
+    kvm_kv "固件:" "$(kvm_firmware_label "$KVM_HW_FIRMWARE")"
+    kvm_kv "磁盘总线:" "$KVM_HW_DISK_BUS"
     kvm_kv "内存:" "${mem_gb} GiB" value
     kvm_kv "CPU:" "$vcpus" value
     kvm_kv "网络:" "default (NAT)" value
@@ -368,7 +494,12 @@ wizard_register() {
     echo
     kvm_confirm "确认登记?" || { kvm_warn "已取消"; return 0; }
 
-    kvm_register_existing_disk "$vm_name" "$disk" "$mem_gb" "$vcpus" >/dev/null
+    while true; do
+        if kvm_register_existing_disk "$vm_name" "$disk" "$mem_gb" "$vcpus" >/dev/null; then
+            break
+        fi
+        kvm_wizard_keep_or_abort "$(kvm_wizard_summary "$(kvm_os_label "$os_id")" "$vm_name" "登记" "")" || return 1
+    done
 
     echo
     kvm_ok "已登记: $vm_name"
@@ -383,11 +514,10 @@ wizard_register() {
         [[ ! "$choice" =~ ^[Nn]$ ]] && do_view=1
     fi
     if [ "$do_start" -eq 1 ]; then
-        kvm_ensure_domain_networks "$vm_name"
-        kvm_virsh start "$vm_name"
         if [ "$do_view" -eq 1 ]; then
-            sleep 1
-            kvm_open_console "$vm_name"
+            "$SCRIPT_DIR/3-kvm_vm.sh" start --view "$vm_name"
+        else
+            "$SCRIPT_DIR/3-kvm_vm.sh" start "$vm_name"
         fi
     else
         kvm_info "稍后打开: sudo kvm-manager → 选 $vm_name → 1"
@@ -400,11 +530,21 @@ wizard_create() {
 
     kvm_heading "新建 KVM 虚拟机"
     echo
-    kvm_info "向导步骤: 名称 → 安装方式 → 存储位置 → 资源 → 确认"
+    kvm_info "向导步骤: 系统 → 名称 → 安装方式 → 存储位置 → 资源 → 确认"
     echo
 
-    # 1. 名称（已存在则显示位置并重新输入）
-    local vm_name=""
+    local os_id="" vm_name="" mode="" iso_path="" import_src=""
+    local pool="" disk_path="" pool_dir="" disk_gb="" mem_gb="" vcpus=""
+    local do_start=0 do_view=0 ans="" disk_gb_in=""
+
+    os_id=$(kvm_pick_os_or_abort) || return 0
+    kvm_hw_defaults "$os_id"
+    kvm_ok "系统: $(kvm_os_label "$os_id")"
+    if [[ "$os_id" == win* ]]; then
+        [ "$os_id" = "win10" ] && kvm_ask_win10_firmware
+        kvm_ask_windows_disk "$os_id"
+    fi
+
     while true; do
         echo -n "虚拟机名称（如 my-debian）: "
         read -r vm_name || true
@@ -425,14 +565,12 @@ wizard_create() {
         break
     done
 
-    # 2. 创建方式
     echo
     echo "创建方式:"
     kvm_print_menu_1col \
         "1) 从光盘安装（选一个 ISO 文件，最常见）" \
         "2) 先做一块空硬盘，光盘以后再挂" \
         "3) 用已经下载好的硬盘文件（例如云镜像）"
-    local mode="" iso_path="" import_src=""
     while true; do
         echo -n "请选择 [1/2/3]: "
         kvm_read_choice mode
@@ -464,51 +602,77 @@ wizard_create() {
         esac
     done
 
-    # 3. 存储位置
     echo
     kvm_heading "磁盘存放位置"
     kvm_info "qcow2 将保存为: <存储池目录>/${vm_name}.qcow2"
     echo
-    local pool disk_path pool_dir
-    pool=$(kvm_pool_pick) || return
-    kvm_pool_ensure_active "$pool"
-    pool_dir=$(kvm_pool_path "$pool")
-    disk_path="${pool_dir}/${vm_name}.qcow2"
-    if [ -e "$disk_path" ]; then
-        kvm_warn "磁盘文件已存在，无法继续: $disk_path"
-        return
-    fi
+    while true; do
+        if ! pool=$(kvm_pool_pick); then
+            kvm_wizard_keep_or_abort "$(kvm_wizard_summary "$(kvm_os_label "$os_id")" "$vm_name" "$mode" "")" || return 1
+            continue
+        fi
+        kvm_pool_ensure_active "$pool"
+        pool_dir=$(kvm_pool_path "$pool")
+        disk_path="${pool_dir}/${vm_name}.qcow2"
+        if [ -e "$disk_path" ]; then
+            kvm_warn "磁盘文件已存在: $disk_path"
+            kvm_wizard_keep_or_abort "$(kvm_wizard_summary "$(kvm_os_label "$os_id")" "$vm_name" "$mode" "$pool")" || return 1
+            continue
+        fi
+        break
+    done
     kvm_ok "已选存储池 [$pool]"
     kvm_kv "目录:" "$pool_dir" path
     kvm_kv "将创建:" "$disk_path" path
     echo
 
-    # 4. 磁盘大小（导入模式可跳过或覆盖）
-    local disk_gb=32
+    disk_gb="${KVM_HW_DISK:-32}"
     if [ "$mode" = "3" ]; then
         kvm_info "将导入: $import_src -> $disk_path"
     else
-        echo -n "磁盘大小 GiB [32]: "
-        read -r disk_gb_in || true
-        disk_gb="${disk_gb_in:-32}"
-        if ! [[ "$disk_gb" =~ ^[0-9]+$ ]] || [ "$disk_gb" -lt 1 ]; then
+        while true; do
+            echo -n "磁盘大小 GiB [$disk_gb]: "
+            read -r disk_gb_in || true
+            disk_gb_in="${disk_gb_in:-$disk_gb}"
+            if [[ "$disk_gb_in" =~ ^[0-9]+$ ]] && [ "$disk_gb_in" -ge 1 ]; then
+                if [ "$os_id" = "win11" ] && [ "$disk_gb_in" -lt 64 ]; then
+                    kvm_warn "Windows 11 至少需要 64 GiB 磁盘"
+                    continue
+                fi
+                disk_gb="$disk_gb_in"
+                break
+            fi
             kvm_warn "磁盘大小须为正整数 GiB"
-            return
-        fi
+        done
     fi
 
-    # 5. 内存 / CPU
-    local mem_gb vcpus
-    echo -n "内存 GiB [4]: "
-    read -r mem_gb || true
-    mem_gb="${mem_gb:-4}"
-    echo -n "CPU 数量 [2]: "
-    read -r vcpus || true
-    vcpus="${vcpus:-2}"
-    local mem_kib=$((mem_gb * 1024 * 1024))
+    while true; do
+        echo -n "内存 GiB [${KVM_HW_MEM}]: "
+        read -r mem_gb || true
+        mem_gb="${mem_gb:-$KVM_HW_MEM}"
+        if [[ "$mem_gb" =~ ^[0-9]+$ ]] && [ "$mem_gb" -ge 1 ]; then
+            if [ "$os_id" = "win11" ] && [ "$mem_gb" -lt 4 ]; then
+                kvm_warn "Windows 11 至少需要 4 GiB 内存"
+                continue
+            fi
+            break
+        fi
+        kvm_warn "内存须为正整数 GiB"
+    done
+    while true; do
+        echo -n "CPU 数量 [${KVM_HW_CPU}]: "
+        read -r vcpus || true
+        vcpus="${vcpus:-$KVM_HW_CPU}"
+        if [[ "$vcpus" =~ ^[0-9]+$ ]] && [ "$vcpus" -ge 1 ]; then
+            if [ "$os_id" = "win11" ] && [ "$vcpus" -lt 2 ]; then
+                kvm_warn "Windows 11 至少需要 2 个 CPU"
+                continue
+            fi
+            break
+        fi
+        kvm_warn "CPU 数量须为正整数"
+    done
 
-    # 6. 创建后启动
-    local do_start=0 do_view=0
     echo -n "创建后立即启动? [y/N]: "
     read -r ans || true
     [[ "$ans" =~ ^[Yy]$ ]] && do_start=1
@@ -518,22 +682,35 @@ wizard_create() {
         [[ ! "$ans" =~ ^[Nn]$ ]] && do_view=1
     fi
 
-    # 7. 确认
     echo
     kvm_heading "确认"
+    kvm_kv "系统:" "$(kvm_os_label "$os_id")"
     kvm_kv "名称:" "$vm_name"
     kvm_kv "存储池:" "$pool  ($pool_dir)"
     kvm_kv "磁盘:" "$disk_path" path
     [ "$mode" != "3" ] && kvm_kv "大小:" "${disk_gb} GiB" value
     [ -n "$iso_path" ] && kvm_kv "ISO:" "$iso_path" path
     [ -n "$import_src" ] && kvm_kv "导入自:" "$import_src" path
+    kvm_kv "固件:" "$(kvm_firmware_label "$KVM_HW_FIRMWARE")"
+    kvm_kv "磁盘总线:" "$KVM_HW_DISK_BUS"
+    kvm_kv "网卡:" "$KVM_HW_NIC"
+    kvm_kv "显卡:" "$KVM_HW_VIDEO"
+    kvm_kv "TPM:" "$([ "${KVM_HW_TPM}" = 1 ] && echo 2.0 || echo 无)"
+    [ -n "${KVM_HW_VIRTIO_ISO:-}" ] && kvm_kv "virtio-win:" "$KVM_HW_VIRTIO_ISO" path
     kvm_kv "内存:" "${mem_gb} GiB" value
     kvm_kv "CPU:" "$vcpus" value
     kvm_kv "网络:" "default (NAT)" value
     echo
-    kvm_confirm "确认创建?" || { kvm_warn "已取消"; return; }
-
-    kvm_materialize_vm "$vm_name" "$pool" "$disk_gb" "$mem_gb" "$vcpus" "$iso_path" "$import_src" >/dev/null
+    while true; do
+        kvm_confirm "确认创建?" || { kvm_warn "已取消"; return; }
+        if kvm_materialize_vm "$vm_name" "$pool" "$disk_gb" "$mem_gb" "$vcpus" "$iso_path" "$import_src" >/dev/null; then
+            break
+        fi
+        if [ -e "$disk_path" ] && ! kvm_domain_exists "$vm_name"; then
+            kvm_warn "磁盘文件还在: $disk_path"
+        fi
+        kvm_wizard_keep_or_abort "$(kvm_wizard_summary "$(kvm_os_label "$os_id")" "$vm_name" "$mode" "$pool")" || return 1
+    done
 
     echo
     kvm_heading "创建完成"
@@ -546,11 +723,10 @@ wizard_create() {
 
     if [ "$do_start" -eq 1 ]; then
         echo
-        kvm_ensure_domain_networks "$vm_name"
-        kvm_virsh start "$vm_name"
         if [ "$do_view" -eq 1 ]; then
-            sleep 1
-            kvm_open_console "$vm_name"
+            "$SCRIPT_DIR/3-kvm_vm.sh" start --view "$vm_name"
+        else
+            "$SCRIPT_DIR/3-kvm_vm.sh" start "$vm_name"
         fi
     fi
 }
@@ -565,6 +741,7 @@ menu_interactive() {
             "1) 启动创建向导" \
             "2) 查看存储池容量" \
             "3) 登记已有硬盘（其他路径的 qcow2）" \
+            "h) virtio-win 下载和用法" \
             "q) 返回上级"
         echo
         echo -n "请选择（空回车返回上级）: "
@@ -584,6 +761,10 @@ menu_interactive() {
                 wizard_register || true
                 kvm_menu_pause || break
                 ;;
+            h)
+                kvm_virtio_win_help
+                kvm_menu_pause || break
+                ;;
             ""|q|Q)
                 break
                 ;;
@@ -600,6 +781,9 @@ main() {
         -h|--help|help)
             usage
             exit 0
+            ;;
+        virtio-help|virtio)
+            kvm_virtio_win_help
             ;;
         pool)
             shift
