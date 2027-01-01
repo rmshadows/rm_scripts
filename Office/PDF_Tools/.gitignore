@@ -1,0 +1,11 @@
+# 自动/手动下载的 OFD 转换器（体积大，勿入库）
+ofd-converter
+ofd-converter.exe
+ofd-converter-*.zip
+
+# Python / PyInstaller 生成物
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/

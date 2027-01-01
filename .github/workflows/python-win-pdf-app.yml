@@ -1,5 +1,5 @@
 # 手动打包 PDF 工具（Windows / Linux / macOS）。
-# 产物：原来的命令行可执行文件，再加上 PDF 窗口（PDFTools）。
+# 窗口和命令行分开打包。窗口包只有 PDFTools，避免每次下载整包。
 # 发到 GitHub Release，tag 以 pdf-tools- 开头，不标成 latest，避免盖过 debian-init。
 name: PDF Tools packages
 
@@ -30,10 +30,6 @@ jobs:
         include:
           - os: windows-latest
             platform: windows-x64
-          - os: ubuntu-latest
-            platform: linux-x64
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64
           # macos-latest 目前指向 macos-26 ARM，高峰期经常排不到机器。
           # 钉在 macos-15，仍是 Apple Silicon。
           - os: macos-15
@@ -43,25 +39,127 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Linux 使用带 Tk 的系统 Python
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y python3-tk python3-pip python3-venv tk
-          python3 -m venv --system-site-packages "$RUNNER_TEMP/py"
-          echo "PY=$RUNNER_TEMP/py/bin/python" >> "$GITHUB_ENV"
-
       - name: Set up Python
-        if: runner.os != 'Linux'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 记住 Python
-        if: runner.os != 'Linux'
+      - name: Install dependencies
+        working-directory: Office/PDF_Tools
         shell: bash
-        run: echo "PY=python" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+          python -m pip install -r requirements.txt
+          python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+
+      - name: Build CLI and GUI
+        working-directory: Office/PDF_Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist build
+          for script in \
+            image2Pdf.py \
+            mergePdf.py \
+            rotatePdf.py \
+            pdf_select_pages_to_jpg.py \
+            pdf_select_pages_to_jpg_WIN_TEST.py \
+            splitPDFPages.py \
+            pdf_vector_to_size.py \
+            make_even_pdf.py \
+            pdf_to_image_pdf.py
+          do
+            python -m PyInstaller --noconfirm --clean -F "$script"
+          done
+          python pack_gui.py
+          echo "---- dist ----"
+          ls -la dist
+
+      - name: Pack zip
+        working-directory: Office/PDF_Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python pack_release_zips.py "${{ matrix.platform }}"
+          mv "pdf-tools-gui-${{ matrix.platform }}.zip" "pdf-tools-${{ matrix.platform }}.zip" "$GITHUB_WORKSPACE/"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-tools-${{ matrix.platform }}
+          path: |
+            pdf-tools-gui-${{ matrix.platform }}.zip
+            pdf-tools-${{ matrix.platform }}.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 正常 amd64：Debian 13，glibc 2.41。只打 x64。
+          # 不要用 ubuntu-latest：现在是 26.04，打出来 Debian 13 可能开不了。
+          - os: ubuntu-24.04
+            image: debian:13
+            platform: linux-x64
+            distro: debian13
+            glibc: "2.41"
+          # 兼容版：Debian 10，glibc 2.28。x64 和 ARM 都打这个。
+          # Debian 10 自带 Python 3.7 太老，依赖要 3.11，所以在容器里自己编译一份。
+          - os: ubuntu-24.04
+            image: debian:10
+            platform: linux-x64-compat
+            distro: debian10
+            glibc: "2.28"
+          - os: ubuntu-24.04-arm
+            image: debian:10
+            platform: linux-arm64
+            distro: debian10
+            glibc: "2.28"
+
+    steps:
+      - name: 安装打包环境
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          if [ "$DISTRO" = "debian10" ]; then
+            cat >/etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian buster main
+          deb http://archive.debian.org/debian-security buster/updates main
+          EOF
+            printf 'Acquire::Check-Valid-Until "false";\n' >/etc/apt/apt.conf.d/99archive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential git ca-certificates wget binutils \
+              libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
+              libffi-dev liblzma-dev tk-dev tcl-dev uuid-dev libgdbm-dev libncursesw5-dev
+            PYVER=3.11.13
+            wget -q "https://www.python.org/ftp/python/${PYVER}/Python-${PYVER}.tar.xz"
+            tar xf "Python-${PYVER}.tar.xz"
+            cd "Python-${PYVER}"
+            ./configure --prefix=/opt/py --with-ensurepip=install
+            make -j"$(nproc)"
+            make install
+            /opt/py/bin/python3 -c "import ssl, tkinter; print('python', __import__('sys').version.split()[0], 'tk', tkinter.TkVersion)"
+            echo "PY=/opt/py/bin/python3" >> "$GITHUB_ENV"
+          else
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              git ca-certificates binutils \
+              python3 python3-tk python3-pip python3-venv
+            python3 -m venv --system-site-packages /tmp/py
+            echo "PY=/tmp/py/bin/python" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v5
 
       - name: Install dependencies
         working-directory: Office/PDF_Tools
@@ -72,6 +170,7 @@ jobs:
           "$PY" -m pip install pyinstaller
           "$PY" -m pip install -r requirements.txt
           "$PY" -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+          echo "glibc $(ldd --version | head -n 1)"
 
       - name: Build CLI and GUI
         working-directory: Office/PDF_Tools
@@ -95,59 +194,28 @@ jobs:
           "$PY" pack_gui.py
           echo "---- dist ----"
           ls -la dist
+          "$PY" check_linux_glibc.py dist "${{ matrix.glibc }}"
 
       - name: Pack zip
+        working-directory: Office/PDF_Tools
         shell: bash
-        env:
-          ZIP_NAME: pdf-tools-${{ matrix.platform }}.zip
         run: |
           set -euo pipefail
-          "$PY" - <<'PY'
-          import os
-          import stat
-          import zipfile
-
-          src = os.path.join("Office", "PDF_Tools", "dist")
-          out = os.environ["ZIP_NAME"]
-          if not os.path.isdir(src):
-              raise SystemExit(f"找不到打包目录：{src}")
-
-          names = []
-          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for root, dirs, files in os.walk(src):
-                  dirs.sort()
-                  for name in sorted(files):
-                      path = os.path.join(root, name)
-                      arc = os.path.relpath(path, src).replace(os.sep, "/")
-                      info = zipfile.ZipInfo.from_file(path, arc)
-                      mode = os.stat(path).st_mode
-                      if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) or name.lower().endswith(".exe"):
-                          info.external_attr = (mode | 0o755) << 16
-                      zf.writestr(info, open(path, "rb").read())
-                      names.append(arc)
-              for extra in ("LICENSE", os.path.join("Office", "PDF_Tools", "README.md")):
-                  if os.path.isfile(extra):
-                      arc = os.path.basename(extra)
-                      zf.write(extra, arc)
-                      names.append(arc)
-
-          if not names:
-              raise SystemExit("打包目录是空的")
-          print(f"{out}:")
-          for name in names:
-              print(f"  {name}")
-          PY
+          "$PY" pack_release_zips.py "${{ matrix.platform }}"
+          mv "pdf-tools-gui-${{ matrix.platform }}.zip" "pdf-tools-${{ matrix.platform }}.zip" "$GITHUB_WORKSPACE/"
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
           name: pdf-tools-${{ matrix.platform }}
-          path: pdf-tools-${{ matrix.platform }}.zip
+          path: |
+            pdf-tools-gui-${{ matrix.platform }}.zip
+            pdf-tools-${{ matrix.platform }}.zip
           if-no-files-found: error
 
   release:
     name: Publish PDF Tools release
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -194,12 +262,28 @@ jobs:
 
           未标成 Latest。一键部署 Init 请继续用 tag \`debian-init\`，不要用 /releases/latest/。
 
-          每个压缩包里有原来的命令行程序，以及窗口程序 PDFTools：
+          窗口和命令行分开下载。只要窗口，下 GUI 包即可。
+
+          窗口：
+
+          - \`pdf-tools-gui-windows-x64.zip\`
+          - \`pdf-tools-gui-linux-x64.zip\`：Debian 13 正常版，amd64
+          - \`pdf-tools-gui-linux-x64-compat.zip\`：Debian 10 兼容版，amd64
+          - \`pdf-tools-gui-linux-arm64.zip\`：Debian 10 兼容版，ARM64
+          - \`pdf-tools-gui-macos-arm64.zip\`
+
+          命令行：
 
           - \`pdf-tools-windows-x64.zip\`
-          - \`pdf-tools-linux-x64.zip\`
-          - \`pdf-tools-linux-arm64.zip\`
+          - \`pdf-tools-linux-x64.zip\`：Debian 13 正常版，amd64
+          - \`pdf-tools-linux-x64-compat.zip\`：Debian 10 兼容版，amd64
+          - \`pdf-tools-linux-arm64.zip\`：Debian 10 兼容版，ARM64
           - \`pdf-tools-macos-arm64.zip\`
+
+          Linux 正常版在 Debian 13 打包，需要 glibc 2.41 或更新。
+          Linux 兼容版在 Debian 10 打包，需要 glibc 2.28 或更新。
+          Debian 10、11、12 的 amd64，以及全部 ARM64，请用兼容版。
+          Debian 13 的 amd64 用正常版。
 
           提交：\`${GITHUB_SHA}\`
           EOF
@@ -209,8 +293,14 @@ jobs:
           fi
 
           expected=(
+            pdf-tools-gui-windows-x64.zip
+            pdf-tools-gui-linux-x64.zip
+            pdf-tools-gui-linux-x64-compat.zip
+            pdf-tools-gui-linux-arm64.zip
+            pdf-tools-gui-macos-arm64.zip
             pdf-tools-windows-x64.zip
             pdf-tools-linux-x64.zip
+            pdf-tools-linux-x64-compat.zip
             pdf-tools-linux-arm64.zip
             pdf-tools-macos-arm64.zip
           )

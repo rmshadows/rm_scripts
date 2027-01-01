@@ -120,11 +120,27 @@ def parse_cli():
     parser.add_argument("--dpi", type=int, default=None, help="DPI，默认 300")
     parser.add_argument("--pdf", action="store_true", help="拆成单页 PDF，不转图片")
     parser.add_argument("--export-pdf", default=None, help="把选中的页合成一个新 PDF。单文件时是输出文件，目录时是输出目录")
+    parser.add_argument("--setup", action="store_true", help="Windows 上下载 Poppler 到用户目录")
+    parser.add_argument("--proxy", default="", help="下载代理，例如 10808 或 http://127.0.0.1:10808")
     return parser.parse_args()
 
 
 if __name__ == '__main__':
     cli = parse_cli()
+    if cli.setup:
+        if os.name == "nt":
+            try:
+                path = pdf_ops.download_poppler(proxy=cli.proxy or None)
+            except Exception as exc:
+                print(exc)
+                raise SystemExit(1)
+            print(f"Poppler 就绪：{path}")
+            raise SystemExit(0)
+        if pdf_ops.find_pdftoppm():
+            print(f"Poppler 已就绪：{pdf_ops.find_pdftoppm()}")
+            raise SystemExit(0)
+        print(pdf_ops.poppler_help_text())
+        raise SystemExit(1)
     if cli.input:
         targetPdf = cli.input
     if cli.output:

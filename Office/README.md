@@ -82,9 +82,9 @@ Github：https://github.com/rmshadows/
 
 * **Office2txt.sh**：Word/Excel 批量转纯文本（保目录结构）。`./Office2txt.sh [目录|文件]` → `office_mirror/`；日志在 `office_mirror/_logs/`；缺依赖会提示安装（不自动 sudo）。
 
-* **OFD\_Tools/**：公文 OFD 转 PDF（包装 `ofd-converter`）。`./ofd2pdf.sh` 默认递归转本目录全部 `.ofd`；缺转换器会自动下载，网络不通见目录内 README 手动放置。
+* **OFD\_Tools/**：入口转到 `PDF_Tools`。OFD 已和 PDF 窗口放在一起管理。
 
-* **PDF\_Tools/**：PDF 合并、拆分、提取等工具集合目录。
+* **PDF\_Tools/**：PDF 合并、拆分、提取等工具集合目录。窗口也支持 OFD 转 PDF、PDF 转 OFD 等。缺 `ofd-converter` 时可在窗口里下载。
 
 * **README.md**：项目或脚本使用说明文档。
 * **replace_in_files.sh**：此脚本用于批量替换当前目录下指定扩展名文件中的字符串内容。

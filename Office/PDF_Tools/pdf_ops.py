@@ -5,7 +5,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
+import stat
+import sys
 import tempfile
+import urllib.error
+import urllib.request
+import zipfile
 from typing import Callable, Iterable, List, Optional, Sequence, Union
 
 from PIL import Image
@@ -22,6 +28,12 @@ PathLike = Union[str, Sequence[str]]
 POPPLER_HOME = "https://poppler.freedesktop.org/"
 POPPLER_RELEASES = "https://poppler.freedesktop.org/releases.html"
 POPPLER_WINDOWS = "https://github.com/oschwartz10612/poppler-windows/releases"
+POPPLER_WINDOWS_VERSION = "v26.09.0-0"
+POPPLER_WINDOWS_ZIP = "Release-26.09.0-0.zip"
+POPPLER_WINDOWS_URL = (
+    f"https://github.com/oschwartz10612/poppler-windows/releases/download/"
+    f"{POPPLER_WINDOWS_VERSION}/{POPPLER_WINDOWS_ZIP}"
+)
 PDF2IMAGE_INSTALL = "https://pdf2image.readthedocs.io/en/latest/installation.html"
 
 PAPER_SIZES = {
@@ -69,25 +81,300 @@ def check_cancel(cancel: Cancel) -> None:
         raise Cancelled("已停止")
 
 
+def user_tools_dir() -> str:
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "PDF_Tools")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "PDF_Tools")
+
+
+def user_poppler_dir() -> str:
+    return os.path.join(user_tools_dir(), "poppler")
+
+
+def user_config_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".config", "PDF_Tools")
+
+
+def leftover_paths() -> List[str]:
+    found = []
+    for path in (user_tools_dir(), user_config_dir()):
+        if os.path.exists(path):
+            found.append(path)
+    return found
+
+
+def format_size(num: int) -> str:
+    value = float(max(0, num))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{num} B"
+
+
+def path_size(path: str) -> int:
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            item = os.path.join(dirpath, name)
+            try:
+                total += os.path.getsize(item)
+            except OSError:
+                pass
+    return total
+
+
+def local_data_report() -> str:
+    lines = ["当前本机存储的数据：", ""]
+    roots = (
+        ("下载和自动安装的依赖", user_tools_dir()),
+        ("窗口设置", user_config_dir()),
+    )
+    any_data = False
+    for title, root in roots:
+        lines.append(f"{title}：{root}")
+        if not os.path.exists(root):
+            lines.append("  （还没有）")
+            lines.append("")
+            continue
+        any_data = True
+        lines.append(f"  合计 {format_size(path_size(root))}")
+        try:
+            names = sorted(os.listdir(root))
+        except OSError as exc:
+            lines.append(f"  无法读取：{exc}")
+            lines.append("")
+            continue
+        if not names:
+            lines.append("  （空目录）")
+        for name in names:
+            item = os.path.join(root, name)
+            kind = "目录" if os.path.isdir(item) else "文件"
+            lines.append(f"  {kind}  {name}  {format_size(path_size(item))}")
+        lines.append("")
+    if not any_data:
+        lines.append("现在没有本机数据。")
+    lines.append("这些数据可以清除。不会动你的 PDF。")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cleanup_help_text() -> str:
+    lines = [
+        "PDF 工具会在本机留下这些数据，不用时可以清掉：",
+        f"  下载和自动安装的依赖：{user_tools_dir()}",
+        f"  窗口设置：{user_config_dir()}",
+        "清理不会动你的 PDF，也不会卸载系统里用 apt 装的 Poppler。",
+        "程序本身在你解压或下载的那个文件夹里，删掉那个文件夹即可。",
+    ]
+    return "\n".join(lines)
+
+
+def cleanup_user_data() -> List[str]:
+    removed = []
+    for path in (user_tools_dir(), user_config_dir()):
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            removed.append(path)
+        elif os.path.isfile(path):
+            os.remove(path)
+            removed.append(path)
+    return removed
+
+
+def cleanup_cli(yes: bool) -> int:
+    print(cleanup_help_text())
+    paths = leftover_paths()
+    if not paths:
+        print("当前没有这些目录。")
+        return 0
+    print("将删除：")
+    for path in paths:
+        print(f"  {path}")
+    if not yes:
+        print("确认后重新运行，并加上 --yes。")
+        return 1
+    for path in cleanup_user_data():
+        print(f"已删除：{path}")
+    return 0
+
+
+def pdftoppm_name() -> str:
+    return "pdftoppm.exe" if sys.platform.startswith("win") else "pdftoppm"
+
+
+def normalize_proxy(text: Optional[str]) -> Optional[str]:
+    value = (text or "").strip()
+    if not value:
+        return None
+    if value.isdigit():
+        return f"http://127.0.0.1:{value}"
+    if "://" not in value:
+        return "http://" + value
+    return value
+
+
+def resolve_download_proxy(user_proxy: Optional[str] = None) -> Optional[str]:
+    chosen = normalize_proxy(user_proxy)
+    if chosen:
+        return chosen
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value
+    try:
+        sock = socket.create_connection(("127.0.0.1", 10808), 0.3)
+        sock.close()
+        return "http://127.0.0.1:10808"
+    except OSError:
+        return None
+
+
+def urlopen_download(url: str, timeout: int = 60, proxy: Optional[str] = None):
+    chosen = resolve_download_proxy(proxy)
+    if chosen:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": chosen, "https": chosen})
+        )
+        return opener.open(url, timeout=timeout)
+    return urllib.request.urlopen(url, timeout=timeout)
+
+
+def download_file(url: str, dest: str, progress: Progress = None, proxy: Optional[str] = None) -> None:
+    chosen = resolve_download_proxy(proxy)
+    log(progress, url)
+    if chosen:
+        log(progress, f"下载走代理：{chosen}")
+    try:
+        with urlopen_download(url, timeout=60, proxy=proxy) as resp, open(dest, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if total:
+                    log(progress, f"已下载 {done // (1024 * 1024)} / {total // (1024 * 1024)} MB", done, total)
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"下载失败：{exc}") from exc
+
+
+def _find_named_file(root: str, names: Sequence[str]) -> Optional[str]:
+    want = {name.lower() for name in names}
+    if not os.path.isdir(root):
+        return None
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.lower() in want:
+                return os.path.abspath(os.path.join(dirpath, name))
+    return None
+
+
 def find_pdftoppm() -> Optional[str]:
-    return shutil.which("pdftoppm")
+    which = shutil.which("pdftoppm") or shutil.which("pdftoppm.exe")
+    if which:
+        return which
+    return _find_named_file(user_poppler_dir(), ("pdftoppm", "pdftoppm.exe"))
+
+
+def poppler_bin_dir() -> Optional[str]:
+    path = find_pdftoppm()
+    return os.path.dirname(path) if path else None
 
 
 def poppler_help_text() -> str:
-    return (
-        "PDF 转图片、转图片版 PDF 需要 Poppler 里的 pdftoppm。\n"
-        "这不是 Python 包，pip 装不上。\n\n"
-        f"官网：{POPPLER_HOME}\n"
-        f"源码下载：{POPPLER_RELEASES}\n\n"
-        "Linux（Debian / Ubuntu）：\n"
-        "  sudo apt install poppler-utils\n\n"
-        "Windows：\n"
-        f"  {POPPLER_WINDOWS}\n"
-        "  下载后把 bin 目录加到 PATH，再运行 pdftoppm -h 检查。\n\n"
-        "macOS：\n"
-        "  brew install poppler\n\n"
-        f"安装说明：{PDF2IMAGE_INSTALL}"
-    )
+    dest = user_poppler_dir()
+    lines = [
+        "PDF 转图片、转图片版 PDF 需要 Poppler 里的 pdftoppm。",
+        "这不是 Python 包，pip 装不上。",
+        "",
+        "手动下载后放到这里，窗口就能找到：",
+        f"  {dest}",
+        f"  需要能找到 {pdftoppm_name()}",
+        "",
+    ]
+    if sys.platform.startswith("win"):
+        lines.extend([
+            "Windows 手动步骤：",
+            f"  1. 打开 {POPPLER_WINDOWS}",
+            f"  2. 下载 {POPPLER_WINDOWS_ZIP}",
+            "  3. 解压，找到里面的 pdftoppm.exe",
+            f"  4. 把整个解压目录放到：{dest}",
+            "     或者点下面的「下载 Poppler」，窗口会下载并放到上述目录。",
+            "  5. 回到窗口再点开始。不用改 PATH。",
+            "",
+            f"直链：{POPPLER_WINDOWS_URL}",
+        ])
+    elif sys.platform == "darwin":
+        lines.extend([
+            "macOS：",
+            "  brew install poppler",
+            "  或者把 pdftoppm 放到上述目录。",
+        ])
+    else:
+        lines.extend([
+            "Linux（Debian / Ubuntu）：",
+            "  sudo apt install poppler-utils",
+            "  装好后 pdftoppm 会在 PATH 里。",
+        ])
+    lines.extend([
+        "",
+        f"官网：{POPPLER_HOME}",
+        f"源码下载：{POPPLER_RELEASES}",
+        f"安装说明：{PDF2IMAGE_INSTALL}",
+        "",
+        "下载可填代理，例如 10808 或 http://127.0.0.1:10808。空着则先看系统代理，再看本机 10808。",
+    ])
+    return "\n".join(lines)
+
+
+def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if not sys.platform.startswith("win"):
+        raise RuntimeError("自动下载 Poppler 目前只做了 Windows。Linux 请用 apt 安装 poppler-utils。")
+    dest_dir = user_poppler_dir()
+    os.makedirs(dest_dir, exist_ok=True)
+    log(progress, f"下载 Poppler（{POPPLER_WINDOWS_VERSION}）…")
+    tmp_dir = tempfile.mkdtemp(prefix="poppler-")
+    zip_path = os.path.join(tmp_dir, POPPLER_WINDOWS_ZIP)
+    try:
+        try:
+            download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}\n请按下面说明手动下载：\n{poppler_help_text()}") from exc
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(tmp_dir)
+        found = _find_named_file(tmp_dir, ("pdftoppm.exe", "pdftoppm"))
+        if not found:
+            raise RuntimeError("压缩包里没有找到 pdftoppm.exe。\n" + poppler_help_text())
+        src_root = os.path.dirname(found)
+        tmp_abs = os.path.abspath(tmp_dir)
+        while os.path.abspath(os.path.dirname(src_root)) != tmp_abs:
+            parent = os.path.dirname(src_root)
+            if parent == src_root:
+                break
+            src_root = parent
+        if os.path.abspath(src_root) == tmp_abs:
+            src_root = os.path.dirname(found)
+        if os.path.isdir(dest_dir):
+            shutil.rmtree(dest_dir)
+        shutil.copytree(src_root, dest_dir)
+        exe = find_pdftoppm()
+        if not exe:
+            raise RuntimeError("Poppler 已解压，但仍找不到 pdftoppm.exe。\n" + poppler_help_text())
+        if not sys.platform.startswith("win"):
+            os.chmod(exe, os.stat(exe).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        log(progress, f"已安装：{exe}")
+        return exe
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def ensure_poppler() -> None:
@@ -531,6 +818,9 @@ def _render_page(pdf: str, page_number: int, dpi: int, size) -> Image.Image:
     kwargs = {"dpi": dpi, "first_page": page_number, "last_page": page_number, "fmt": "jpg"}
     if size:
         kwargs["size"] = size
+    bin_dir = poppler_bin_dir()
+    if bin_dir:
+        kwargs["poppler_path"] = bin_dir
     pages = convert_from_path(pdf, **kwargs)
     if not pages:
         raise RuntimeError(f"没有渲染出第 {page_number} 页")

@@ -31,6 +31,8 @@
     --jobs N               同时处理几个 PDF。0 表示按 CPU 自动（默认）。
                            只有一个多页 PDF 时，核心会用在按页渲染上
     --max-render-dpi N     渲染 DPI 上限，避免特别小的页面被放大到占满内存。默认 600
+    --setup                Windows 上下载 Poppler 到用户目录
+    --proxy ADDR           下载代理，例如 10808 或 http://127.0.0.1:10808
 
     python3 pdf_to_image_pdf.py -h
 """
@@ -46,6 +48,7 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
+import pdf_ops
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, NumberObject, StreamObject
 
@@ -178,7 +181,7 @@ def _page_number(path: str) -> int:
 def _render_range(pdf_path: str, out_dir: str, first: int, last: int, dpi: int, quality: int) -> None:
     prefix = os.path.join(out_dir, f"r{first:05d}")
     cmd = [
-        "pdftoppm",
+        pdf_ops.find_pdftoppm() or "pdftoppm",
         "-q",
         "-jpeg",
         "-r",
@@ -384,7 +387,24 @@ def main() -> int:
     parser.add_argument("--jpeg-quality", type=int, default=90, help="JPEG 质量，30–100（默认 90）")
     parser.add_argument("--jobs", type=int, default=0, help="同时处理的 PDF 数，0 为按 CPU 自动")
     parser.add_argument("--max-render-dpi", type=int, default=600, help="渲染 DPI 上限（默认 600）")
+    parser.add_argument("--setup", action="store_true", help="Windows 上下载 Poppler 到用户目录")
+    parser.add_argument("--proxy", default="", help="下载代理，例如 10808 或 http://127.0.0.1:10808")
     args = parser.parse_args()
+
+    if args.setup:
+        if sys.platform.startswith("win"):
+            try:
+                path = pdf_ops.download_poppler(proxy=args.proxy or None)
+            except Exception as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            print(f"Poppler 就绪：{path}")
+            return 0
+        if pdf_ops.find_pdftoppm():
+            print(f"Poppler 已就绪：{pdf_ops.find_pdftoppm()}")
+            return 0
+        print(pdf_ops.poppler_help_text(), file=sys.stderr)
+        return 1
 
     if args.dpi < 36 or args.dpi > 2400:
         print("错误：--dpi 需要在 36 到 2400 之间", file=sys.stderr)
@@ -395,8 +415,8 @@ def main() -> int:
     if args.max_render_dpi < 36:
         print("错误：--max-render-dpi 不能小于 36", file=sys.stderr)
         return 1
-    if shutil.which("pdftoppm") is None:
-        print("错误：未找到 pdftoppm，请安装 poppler-utils", file=sys.stderr)
+    if not pdf_ops.find_pdftoppm():
+        print(pdf_ops.poppler_help_text(), file=sys.stderr)
         return 1
 
     if not os.path.isdir(args.input):

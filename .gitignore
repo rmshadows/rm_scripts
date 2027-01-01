@@ -1,5 +1,10 @@
 # Release 构建产物（勿提交）
 /release/build/
+**/__pycache__/
+**/*.py[cod]
+Office/PDF_Tools/*.spec
+Office/PDF_Tools/build/
+Office/PDF_Tools/dist/
 # 部署自动生成的登录账号与本机进度
 /Debian_Server_Init/.deploy_credentials
 /Debian_Server_Init/.deploy_progress

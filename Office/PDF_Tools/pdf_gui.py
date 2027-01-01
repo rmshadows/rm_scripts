@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -53,15 +53,33 @@ FUNCTION_GROUPS = (
         ("papersize", "统一纸张"),
         ("even", "补成偶数页"),
     )),
+    ("OFD", (
+        ("ofd2pdf", "OFD 转 PDF"),
+        ("pdf2ofd", "PDF 转 OFD"),
+        ("ofd2img", "OFD 转图片"),
+        ("ofd2txt", "提取文字"),
+        ("ofd2docx", "OFD 转 Word"),
+    )),
 )
 FUNCTIONS = tuple(item for _group, items in FUNCTION_GROUPS for item in items)
 PDF_OUTPUT = ("merge", "img2pdf")
-MANY_OUTPUT = ("split", "pdf2img")
+MANY_OUTPUT = ("split", "pdf2img", "ofd2img")
 POPPLER_FUNCS = ("pdf2img", "imagepdf")
+OFD_FUNCS = ("ofd2pdf", "pdf2ofd", "ofd2img", "ofd2txt", "ofd2docx")
 FILE_TYPES = {
     "img2pdf": [("图片", "*.png *.jpg *.jpeg"), ("全部", "*.*")],
+    "ofd2pdf": [("OFD", "*.ofd"), ("全部", "*.*")],
+    "ofd2img": [("OFD", "*.ofd"), ("全部", "*.*")],
+    "ofd2txt": [("OFD", "*.ofd"), ("全部", "*.*")],
+    "ofd2docx": [("OFD", "*.ofd"), ("全部", "*.*")],
+    "pdf2ofd": [("PDF", "*.pdf"), ("全部", "*.*")],
 }
 DEFAULT_FILE_TYPES = [("PDF", "*.pdf"), ("全部", "*.*")]
+OUTPUT_EXTS = {
+    "pdf2ofd": ".ofd",
+    "ofd2txt": ".txt",
+    "ofd2docx": ".docx",
+}
 PAPER_CHOICES = ("A4", "A3", "A5", "Letter", "Legal")
 ORIENT_LABELS = (("auto", "自动"), ("portrait", "竖版"), ("landscape", "横版"))
 ROTATE_LABELS = (("向左", 270), ("向右", 90), ("180°", 180))
@@ -82,6 +100,7 @@ COLORS = {
     "accent_text": "#ffffff",
     "nav": "#eef3f8",
     "nav_active": "#e8f0fe",
+    "tag_fg": "#2563eb",
     "log_bg": "#f8fafc",
     "danger": "#b42318",
     "field": "#ffffff",
@@ -399,9 +418,14 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 _add_venv_site()
+import ofd_ops
 import pdf_ops
 
+CONFIG_PATH = Path(pdf_ops.user_config_dir()) / "gui.json"
+
 if __name__ == "__main__":
+    if "--cleanup" in sys.argv[1:]:
+        raise SystemExit(pdf_ops.cleanup_cli("--yes" in sys.argv[1:]))
     enable_windows_dpi()
     ensure_modern_tk()
     ensure_runtime_deps()
@@ -465,7 +489,12 @@ class PdfGui(_TkBase):
         self.bookmark = tk.BooleanVar(value=False)
         self.recursive = tk.BooleanVar(value=bool(saved.get("recursive", False)))
         self.popup_on_done = tk.BooleanVar(value=load_popup_on_done())
+        saved_proxy = str(saved.get("download_proxy") or "").strip()
+        if not saved_proxy and pdf_ops.resolve_download_proxy() == "http://127.0.0.1:10808":
+            saved_proxy = "http://127.0.0.1:10808"
+        self.download_proxy = tk.StringVar(value=saved_proxy)
         self._log_cache = ""
+        self._skip_session_save = False
         self._cancel = threading.Event()
         self._last_outputs = []
         self._suffix_map = dict(pdf_ops.DEFAULT_SUFFIX)
@@ -513,7 +542,7 @@ class PdfGui(_TkBase):
         self.ui_font_bold = tkfont.Font(family=self.font_family, size=self._pt(12), weight="bold")
         self.title_font = tkfont.Font(family=self.font_family, size=self._pt(15), weight="bold")
         self.small_font = tkfont.Font(family=self.font_family, size=self._pt(11))
-        self.group_font = tkfont.Font(family=self.font_family, size=self._pt(11), weight="bold")
+        self.group_font = tkfont.Font(family=self.font_family, size=self._pt(10), weight="bold")
         self.log_font = tkfont.Font(family=self.font_family, size=self._pt(11))
         self.option_add("*Font", self.ui_font)
         self.configure(bg=COLORS["bg"])
@@ -600,12 +629,17 @@ class PdfGui(_TkBase):
         style.configure("HeaderMuted.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self.small_font)
         style.configure("TProgressbar", troughcolor=COLORS["line"], background=COLORS["accent"], thickness=self._px(10))
 
+    def _apply_minsize(self) -> None:
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.minsize(min(self._px(640), sw - 40), min(self._px(420), sh - 60))
+
     def _place_window(self) -> None:
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         width = min(max(self._px(1080), int(sw * 0.62)), sw - self._px(48))
         height = min(max(self._px(780), int(sh * 0.72)), sh - self._px(72))
-        self.minsize(min(self._px(780), sw - 40), min(self._px(760), sh - 60))
+        self._apply_minsize()
         x = max(0, (sw - width) // 2)
         y = max(0, (sh - height) // 3)
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -641,26 +675,41 @@ class PdfGui(_TkBase):
 
         self.sidebar = tk.Frame(body, bg=COLORS["sidebar"], highlightthickness=0)
         self.sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, self._px(12)))
+        self.sidebar.configure(width=self._px(208))
+        self.sidebar.pack_propagate(False)
+        self.nav_canvas = tk.Canvas(self.sidebar, bg=COLORS["sidebar"], highlightthickness=0, bd=0)
+        self.nav_scroll = ttk.Scrollbar(self.sidebar, orient=tk.VERTICAL, command=self.nav_canvas.yview)
+        self.nav_canvas.configure(yscrollcommand=self._on_nav_scrollset)
+        self.nav_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.nav_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        nav_inner = tk.Frame(self.nav_canvas, bg=COLORS["sidebar"])
+        self.nav_inner = nav_inner
+        self.nav_window = self.nav_canvas.create_window((0, 0), window=nav_inner, anchor="nw")
+        nav_inner.bind("<Configure>", lambda _e: self.nav_canvas.configure(scrollregion=self.nav_canvas.bbox("all")))
+        self.nav_canvas.bind("<Configure>", lambda e: self.nav_canvas.itemconfigure(self.nav_window, width=e.width))
+        self._bind_nav_scroll(self.nav_canvas)
+        self._bind_nav_scroll(nav_inner)
+        self._bind_nav_scroll(self.nav_scroll)
         self.nav_buttons = {}
         self.nav_marks = {}
         for group_index, (group, items) in enumerate(FUNCTION_GROUPS):
-            if group_index:
-                tk.Frame(self.sidebar, bg=COLORS["line"], height=self._px(1)).pack(
-                    fill=tk.X, padx=self._px(12), pady=(self._px(12), 0)
-                )
-            head = tk.Frame(self.sidebar, bg=COLORS["nav"])
-            head.pack(fill=tk.X, padx=self._px(8), pady=(self._px(10 if group_index else 12), self._px(4)))
-            tk.Label(
+            head = tk.Frame(nav_inner, bg=COLORS["sidebar"])
+            head.pack(fill=tk.X, padx=self._px(8), pady=(self._px(14 if group_index else 12), self._px(4)))
+            head_label = tk.Label(
                 head,
                 text=group,
-                bg=COLORS["nav"],
-                fg=COLORS["text"],
+                bg=COLORS["sidebar"],
+                fg=COLORS["tag_fg"],
                 font=self.group_font,
                 anchor="w",
-            ).pack(fill=tk.X, padx=self._px(10), pady=self._px(5))
+                cursor="arrow",
+            )
+            head_label.pack(fill=tk.X, padx=self._px(13), pady=0)
+            self._bind_nav_scroll(head)
+            self._bind_nav_scroll(head_label)
             for key, label in items:
-                row = tk.Frame(self.sidebar, bg=COLORS["sidebar"])
-                row.pack(fill=tk.X, padx=(self._px(14), self._px(8)), pady=self._px(1))
+                row = tk.Frame(nav_inner, bg=COLORS["sidebar"])
+                row.pack(fill=tk.X, padx=(self._px(20), self._px(8)), pady=self._px(1))
                 mark = tk.Frame(row, bg=COLORS["sidebar"], width=self._px(3))
                 mark.pack(side=tk.LEFT, fill=tk.Y)
                 btn = tk.Button(
@@ -670,24 +719,38 @@ class PdfGui(_TkBase):
                     relief=tk.FLAT,
                     bd=0,
                     highlightthickness=0,
+                    takefocus=0,
                     padx=self._px(10),
-                    pady=self._px(7),
+                    pady=self._px(6),
                     font=self.ui_font,
                     cursor="hand2",
+                    bg=COLORS["sidebar"],
+                    fg=COLORS["text"],
+                    activebackground=COLORS["nav"],
+                    activeforeground=COLORS["text"],
                     command=lambda k=key: self._choose_func(k),
                 )
                 btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
                 btn.bind("<Enter>", lambda _e, k=key: self._hover_nav(k, True))
                 btn.bind("<Leave>", lambda _e, k=key: self._hover_nav(k, False))
+                self._bind_nav_scroll(row)
+                self._bind_nav_scroll(btn)
                 self.nav_buttons[key] = btn
                 self.nav_marks[key] = (row, mark)
-        self.sidebar.configure(width=self._px(188))
-        self.sidebar.pack_propagate(False)
 
         right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        panel = ttk.Frame(right, style="Panel.TFrame", padding=(self._px(16), self._px(14)))
-        panel.pack(fill=tk.BOTH, expand=True)
+        self.panel_canvas = tk.Canvas(right, bg=COLORS["panel"], highlightthickness=0, bd=0)
+        self.panel_scroll = ttk.Scrollbar(right, orient=tk.VERTICAL, command=self.panel_canvas.yview)
+        self.panel_canvas.configure(yscrollcommand=self._on_panel_scrollset)
+        self.panel_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        panel = ttk.Frame(self.panel_canvas, style="Panel.TFrame", padding=(self._px(16), self._px(14)))
+        self.panel = panel
+        self.panel_window = self.panel_canvas.create_window((0, 0), window=panel, anchor="nw")
+        panel.bind("<Configure>", self._on_panel_configure)
+        self.panel_canvas.bind("<Configure>", self._on_panel_canvas_configure)
+        self._bind_panel_scroll(self.panel_canvas)
+        self._bind_panel_scroll(panel)
 
         self.hint = ttk.Label(panel, text="", style="Muted.TLabel", wraplength=self._px(640), justify=tk.LEFT)
         self.hint.pack(anchor=tk.W, fill=tk.X, pady=(0, self._px(10)))
@@ -809,27 +872,41 @@ class PdfGui(_TkBase):
         self._bind_choice_wheel(self.orient_combo, self.orientation, tuple(label for _key, label in ORIENT_LABELS))
 
         self.poppler_box = ttk.LabelFrame(panel, text="需要 Poppler", padding=self._px(10))
-        self.poppler_text = tk.Text(
-            self.poppler_box,
-            height=7,
-            wrap=tk.WORD,
-            font=self.small_font,
-            bg=COLORS["log_bg"],
-            fg=COLORS["text"],
-            relief=tk.FLAT,
-            padx=self._px(8),
-            pady=self._px(8),
-        )
-        self.poppler_text.pack(fill=tk.BOTH, expand=True)
-        self.poppler_text.insert("1.0", pdf_ops.poppler_help_text())
-        self.poppler_text.configure(state=tk.DISABLED)
+        self.poppler_text = self._help_text(self.poppler_box, pdf_ops.poppler_help_text())
+        self._proxy_row(self.poppler_box)
         links = ttk.Frame(self.poppler_box, style="Panel.TFrame")
         links.pack(fill=tk.X, pady=(self._px(8), 0))
-        ttk.Button(links, text="打开官网", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
-        ttk.Button(links, text="Windows 下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+        if sys.platform.startswith("win"):
+            self.poppler_download_btn = ttk.Button(links, text="下载 Poppler", style="Compact.TButton", command=self._download_poppler)
+            self.poppler_download_btn.pack(side=tk.LEFT)
+            ttk.Button(links, text="Windows 下载页", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+                side=tk.LEFT, padx=self._px(6)
+            )
+        else:
+            self.poppler_download_btn = None
+            ttk.Button(links, text="打开官网", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
+            ttk.Button(links, text="Windows 下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+                side=tk.LEFT, padx=self._px(6)
+            )
+        ttk.Button(links, text="打开放置目录", style="Compact.TButton", command=lambda: self._open_dep_dir(pdf_ops.user_poppler_dir())).pack(
             side=tk.LEFT, padx=self._px(6)
         )
         ttk.Button(links, text="源码下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_RELEASES)).pack(side=tk.LEFT)
+
+        self.ofd_box = ttk.LabelFrame(panel, text="需要 ofd-converter", padding=self._px(10))
+        self.ofd_text = self._help_text(self.ofd_box, ofd_ops.converter_help_text())
+        self._proxy_row(self.ofd_box)
+        ofd_links = ttk.Frame(self.ofd_box, style="Panel.TFrame")
+        ofd_links.pack(fill=tk.X, pady=(self._px(8), 0))
+        self.ofd_download_btn = ttk.Button(ofd_links, text="下载转换器", style="Compact.TButton", command=self._download_ofd_converter)
+        self.ofd_download_btn.pack(side=tk.LEFT)
+        ttk.Button(ofd_links, text="打开发布页", style="Compact.TButton", command=lambda: webbrowser.open(ofd_ops.CONVERTER_RELEASES)).pack(
+            side=tk.LEFT, padx=self._px(6)
+        )
+        ttk.Button(ofd_links, text="打开放置目录", style="Compact.TButton", command=lambda: self._open_dep_dir(ofd_ops.user_converter_dir())).pack(
+            side=tk.LEFT, padx=self._px(6)
+        )
+        ttk.Button(ofd_links, text="打开项目页", style="Compact.TButton", command=lambda: webbrowser.open(ofd_ops.CONVERTER_HOME)).pack(side=tk.LEFT)
 
         self.btns = ttk.Frame(panel, style="Panel.TFrame")
         self.btns.pack(fill=tk.X, pady=(self._px(8), self._px(10)))
@@ -859,7 +936,7 @@ class PdfGui(_TkBase):
         foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(self._px(8), 0))
         self.shortcut_hint = ttk.Label(
             panel,
-            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换功能，Esc 停止",
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止",
             style="Muted.TLabel",
             wraplength=self._px(640),
             justify=tk.LEFT,
@@ -937,6 +1014,25 @@ class PdfGui(_TkBase):
             ttk.Button(btns, text="选文件夹", style="Compact.TButton", command=extra).pack(side=tk.LEFT, padx=(self._px(6), 0))
         self.after_idle(lambda b=box: self._fit_path_box(b))
         return box
+
+    def _on_nav_scrollset(self, first, last) -> None:
+        self.nav_scroll.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.nav_scroll.state(["disabled"])
+        else:
+            self.nav_scroll.state(["!disabled"])
+
+    def _bind_nav_scroll(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._on_nav_scroll)
+        widget.bind("<Button-4>", self._on_nav_scroll)
+        widget.bind("<Button-5>", self._on_nav_scroll)
+
+    def _on_nav_scroll(self, event):
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            self.nav_canvas.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            self.nav_canvas.yview_scroll(1, "units")
+        return "break"
 
     def _bind_hscroll(self, widget) -> None:
         widget.bind("<MouseWheel>", self._on_hscroll)
@@ -1236,11 +1332,13 @@ class PdfGui(_TkBase):
             return
         if hasattr(self, "log"):
             self._log_cache = self.log.get("1.0", "end-1c")
+        geometry = self.geometry()
         self.user_zoom = zoom
         save_user_zoom(zoom)
         self._apply_metrics()
-        self._place_window()
+        self._apply_minsize()
         self._build()
+        self.geometry(geometry)
         self._refresh_fields()
 
     def _on_ctrl_wheel(self, event) -> None:
@@ -1279,6 +1377,11 @@ class PdfGui(_TkBase):
             "imagepdf": "把文字 PDF 按页做成图片版 PDF。可按 DPI 或像素。需要 Poppler。" + drag,
             "papersize": "把每一页缩放并居中到指定纸张，保留原来的文字和线条。" + drag,
             "even": "奇数页的 PDF 在末尾补一页空白，方便双面打印。不改原文件。" + drag,
+            "ofd2pdf": "选 OFD 文件或文件夹，转成 PDF。需要 ofd-converter，缺了可以点下载。" + drag,
+            "pdf2ofd": "选 PDF 文件或文件夹，转成 OFD。需要 ofd-converter，缺了可以点下载。" + drag,
+            "ofd2img": "选 OFD 文件或文件夹，按页导出 PNG。可改 DPI。需要 ofd-converter。" + drag,
+            "ofd2txt": "选 OFD 文件或文件夹，抽出文字。扫描件可能没有可提取文字。需要 ofd-converter。" + drag,
+            "ofd2docx": "选 OFD 文件或文件夹，转成 Word。版式不保证完全可编辑。需要 ofd-converter。" + drag,
         }
         self.hint.configure(text=hints[kind])
         for row in (
@@ -1317,8 +1420,11 @@ class PdfGui(_TkBase):
             self.paper_row.pack(fill=tk.X, pady=self._px(3))
             self.orient_row.pack(fill=tk.X, pady=self._px(3))
             self._load_suffix_for_func()
+        elif kind == "ofd2img":
+            self.dpi_row.pack(fill=tk.X, pady=self._px(3))
         self._paint_nav()
         self._refresh_poppler()
+        self._refresh_ofd()
         self._update_wrap()
         self.after_idle(self._reveal_paths)
 
@@ -1336,20 +1442,223 @@ class PdfGui(_TkBase):
                 return degrees
         return 270
 
+    def _help_text(self, parent, content: str) -> tk.Text:
+        wrap = ttk.Frame(parent, style="Panel.TFrame")
+        wrap.pack(fill=tk.BOTH, expand=True)
+        box = tk.Text(
+            wrap,
+            height=8,
+            wrap=tk.WORD,
+            font=self.small_font,
+            bg=COLORS["log_bg"],
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            padx=self._px(8),
+            pady=self._px(8),
+        )
+        scroll = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=box.yview)
+        box.configure(yscrollcommand=scroll.set)
+        box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        box.insert("1.0", content)
+        box.configure(state=tk.DISABLED)
+        self._bind_help_scroll(box)
+        return box
+
+    def _on_panel_scrollset(self, first, last) -> None:
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.panel_scroll.pack_forget()
+        elif not self.panel_scroll.winfo_ismapped():
+            self.panel_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.panel_scroll.set(first, last)
+
+    def _on_panel_configure(self, _event=None) -> None:
+        self.panel_canvas.configure(scrollregion=self.panel_canvas.bbox("all"))
+        self._fit_panel_window()
+
+    def _on_panel_canvas_configure(self, event) -> None:
+        self.panel_canvas.itemconfigure(self.panel_window, width=event.width)
+        self._fit_panel_window()
+
+    def _fit_panel_window(self) -> None:
+        if not hasattr(self, "panel"):
+            return
+        canvas_h = max(1, self.panel_canvas.winfo_height())
+        req_h = max(1, self.panel.winfo_reqheight())
+        self.panel_canvas.itemconfigure(self.panel_window, height=max(canvas_h, req_h))
+        self.panel_canvas.configure(scrollregion=self.panel_canvas.bbox("all"))
+
+    def _bind_panel_scroll(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._on_panel_vscroll)
+        widget.bind("<Button-4>", self._on_panel_vscroll)
+        widget.bind("<Button-5>", self._on_panel_vscroll)
+
+    def _on_panel_vscroll(self, event):
+        first, last = self.panel_canvas.yview()
+        if first <= 0.0 and last >= 1.0:
+            return
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            self.panel_canvas.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            self.panel_canvas.yview_scroll(1, "units")
+        return "break"
+
+    def _bind_help_scroll(self, box: tk.Text) -> None:
+        def on_wheel(event):
+            first, last = box.yview()
+            if first <= 0.0 and last >= 1.0:
+                return
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                box.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+                box.yview_scroll(1, "units")
+            return "break"
+
+        box.bind("<MouseWheel>", on_wheel)
+        box.bind("<Button-4>", on_wheel)
+        box.bind("<Button-5>", on_wheel)
+
+    def _proxy_row(self, parent) -> None:
+        row = ttk.Frame(parent, style="Panel.TFrame")
+        row.pack(fill=tk.X, pady=(self._px(8), 0))
+        ttk.Label(row, text="代理", style="Panel.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(row, textvariable=self.download_proxy, width=28).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(row, text="可填 10808 或 http://127.0.0.1:10808，空着则自动", style="Muted.TLabel").pack(side=tk.LEFT)
+
+    def _open_dep_dir(self, path: str) -> None:
+        os.makedirs(path, exist_ok=True)
+        self._open_path(path)
+
+    def _current_proxy(self) -> str:
+        value = self.download_proxy.get().strip()
+        save_gui_config(download_proxy=value)
+        return value
+
     def _refresh_poppler(self) -> None:
         if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
+            self.poppler_text.configure(state=tk.NORMAL)
+            self.poppler_text.delete("1.0", tk.END)
+            self.poppler_text.insert("1.0", pdf_ops.poppler_help_text())
+            self.poppler_text.configure(state=tk.DISABLED)
             self.poppler_box.pack(fill=tk.BOTH, expand=False, pady=self._px(8), before=self.btns)
         else:
             self.poppler_box.pack_forget()
+
+    def _refresh_ofd(self) -> None:
+        if not hasattr(self, "ofd_box"):
+            return
+        if self.func.get() in OFD_FUNCS and not ofd_ops.find_converter():
+            self.ofd_text.configure(state=tk.NORMAL)
+            self.ofd_text.delete("1.0", tk.END)
+            self.ofd_text.insert("1.0", ofd_ops.converter_help_text())
+            self.ofd_text.configure(state=tk.DISABLED)
+            self.ofd_box.pack(fill=tk.BOTH, expand=False, pady=self._px(8), before=self.btns)
+        else:
+            self.ofd_box.pack_forget()
+
+    def _download_ofd_converter(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        self.ofd_download_btn.configure(state=tk.DISABLED)
+        self.start_btn.configure(state=tk.DISABLED)
+        self._append("开始下载 ofd-converter…")
+        proxy = self._current_proxy() or None
+
+        def work() -> None:
+            def progress(message: str, current=None, total=None) -> None:
+                self.after(0, self._on_progress, message, current, total)
+
+            try:
+                path = ofd_ops.download_converter(progress=progress, proxy=proxy)
+                self.after(0, self._ofd_download_done, True, f"转换器已就绪：{path}")
+            except Exception as exc:
+                self.after(0, self._ofd_download_done, False, str(exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ofd_download_done(self, ok: bool, message: str) -> None:
+        self.busy = False
+        self.ofd_download_btn.configure(state=tk.NORMAL)
+        self.start_btn.configure(state=tk.NORMAL)
+        self._append(message)
+        self._refresh_ofd()
+        if not ok:
+            messagebox.showerror(APP_TITLE, message)
+
+    def _download_poppler(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        if self.poppler_download_btn is not None:
+            self.poppler_download_btn.configure(state=tk.DISABLED)
+        self.start_btn.configure(state=tk.DISABLED)
+        self._append("开始下载 Poppler…")
+        proxy = self._current_proxy() or None
+
+        def work() -> None:
+            def progress(message: str, current=None, total=None) -> None:
+                self.after(0, self._on_progress, message, current, total)
+
+            try:
+                path = pdf_ops.download_poppler(progress=progress, proxy=proxy)
+                self.after(0, self._poppler_download_done, True, f"Poppler 已就绪：{path}")
+            except Exception as exc:
+                self.after(0, self._poppler_download_done, False, str(exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poppler_download_done(self, ok: bool, message: str) -> None:
+        self.busy = False
+        if self.poppler_download_btn is not None:
+            self.poppler_download_btn.configure(state=tk.NORMAL)
+        self.start_btn.configure(state=tk.NORMAL)
+        self._append(message)
+        self._refresh_poppler()
+        if not ok:
+            messagebox.showerror(APP_TITLE, message)
 
     def _show_about(self) -> None:
         win = tk.Toplevel(self)
         win.title("关于")
         win.transient(self)
-        win.resizable(False, False)
+        win.resizable(True, True)
         win.configure(bg=COLORS["panel"])
-        box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(18))
-        box.pack(fill=tk.BOTH, expand=True)
+        wrap = ttk.Frame(win, style="Panel.TFrame")
+        wrap.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(wrap, bg=COLORS["panel"], highlightthickness=0, bd=0)
+        scroll = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        box = ttk.Frame(canvas, style="Panel.TFrame", padding=self._px(18))
+        box_window = canvas.create_window((0, 0), window=box, anchor="nw")
+
+        def _sync_about(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(box_window, width=canvas.winfo_width())
+            if box.winfo_reqheight() > canvas.winfo_height():
+                if not scroll.winfo_ismapped():
+                    scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            elif scroll.winfo_ismapped():
+                scroll.pack_forget()
+
+        def _about_wheel(event):
+            if box.winfo_reqheight() <= canvas.winfo_height():
+                return
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+                canvas.yview_scroll(1, "units")
+            return "break"
+
+        box.bind("<Configure>", _sync_about)
+        canvas.bind("<Configure>", _sync_about)
+        canvas.bind("<MouseWheel>", _about_wheel)
+        canvas.bind("<Button-4>", _about_wheel)
+        canvas.bind("<Button-5>", _about_wheel)
+        box.bind("<MouseWheel>", _about_wheel)
+        box.bind("<Button-4>", _about_wheel)
+        box.bind("<Button-5>", _about_wheel)
         ttk.Label(box, text=APP_TITLE, style="AboutTitle.TLabel").pack(anchor=tk.W)
         ttk.Label(box, text=f"版本 {APP_VERSION}", style="Muted.TLabel").pack(anchor=tk.W, pady=(self._px(4), 0))
         ttk.Label(box, text=f"Copyright (C) 2026 {APP_AUTHOR}", style="Muted.TLabel").pack(
@@ -1370,21 +1679,38 @@ class PdfGui(_TkBase):
         self._about_link(box, LICENSE_NAME, LICENSE_URL)
         ttk.Label(
             box,
-            text="合并、拆页、抽取选页、旋转、图片互转、转图片版 PDF、统一纸张、补成偶数页。",
+            text="合并、拆页、抽取选页、旋转、图片互转、转图片版 PDF、统一纸张、补成偶数页。OFD 可转 PDF、图片、文字、Word，PDF 也可转 OFD。",
             style="Panel.TLabel",
             wraplength=self._px(460),
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(self._px(12), 0))
         ttk.Label(
             box,
-            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换功能，Esc 停止，Ctrl+加/减/0 缩放。",
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止，Ctrl+加/减/0 缩放。",
             style="Muted.TLabel",
             wraplength=self._px(460),
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(self._px(6), 0))
         drag = "文件或文件夹拖进窗口当作输入，拖到输出框当作输出。" if _DND else "拖拽组件这次没有装上，先用「选文件」。"
         ttk.Label(box, text=drag, style="Muted.TLabel", wraplength=self._px(460), justify=tk.LEFT).pack(
-            anchor=tk.W, pady=(self._px(6), self._px(14))
+            anchor=tk.W, pady=(self._px(6), self._px(10))
+        )
+        ttk.Label(box, text="本机环境", style="Panel.TLabel").pack(anchor=tk.W, pady=(self._px(4), 0))
+        ttk.Label(
+            box,
+            text="可以检查依赖是否齐全，查看本机留下的数据，不用时再清除。",
+            style="Muted.TLabel",
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(self._px(4), self._px(8)))
+        tool_row = ttk.Frame(box, style="Panel.TFrame")
+        tool_row.pack(anchor=tk.W, pady=(0, self._px(14)))
+        ttk.Button(tool_row, text="检测依赖环境", style="Compact.TButton", command=self._check_dependencies).pack(side=tk.LEFT)
+        ttk.Button(tool_row, text="显示本机数据", style="Compact.TButton", command=self._show_local_data).pack(
+            side=tk.LEFT, padx=(self._px(8), 0)
+        )
+        ttk.Button(tool_row, text="清除本机数据", style="Compact.TButton", command=self._cleanup_user_data).pack(
+            side=tk.LEFT, padx=(self._px(8), 0)
         )
         row = ttk.Frame(box, style="Panel.TFrame")
         row.pack(anchor=tk.E)
@@ -1394,11 +1720,99 @@ class PdfGui(_TkBase):
         )
         ttk.Button(row, text="关闭", style="Compact.TButton", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
         win.update_idletasks()
-        x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_width()) // 2)
-        y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_height()) // 3)
-        win.geometry(f"+{x}+{y}")
+        width = max(box.winfo_reqwidth() + self._px(28), self._px(520))
+        height = min(box.winfo_reqheight() + self._px(8), self.winfo_screenheight() - self._px(80))
+        win.minsize(self._px(420), self._px(280))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = max(self._px(24), self.winfo_rooty() + max(0, (self.winfo_height() - height) // 3))
+        win.geometry(f"{width}x{height}+{x}+{y}")
         win.grab_set()
         win.focus_set()
+
+    def _show_report(self, title: str, text: str) -> None:
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        win.configure(bg=COLORS["panel"])
+        box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(16))
+        box.pack(fill=tk.BOTH, expand=True)
+        report = tk.Text(
+            box,
+            width=64,
+            height=18,
+            wrap=tk.WORD,
+            font=self.small_font,
+            bg=COLORS["log_bg"],
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            padx=self._px(10),
+            pady=self._px(8),
+        )
+        report.pack(fill=tk.BOTH, expand=True)
+        report.insert("1.0", text)
+        report.configure(state=tk.DISABLED)
+        ttk.Button(box, text="关闭", style="Compact.TButton", command=win.destroy).pack(anchor=tk.E, pady=(self._px(10), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(520))
+        height = min(max(win.winfo_reqheight(), self._px(320)), self.winfo_screenheight() - self._px(80))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = max(self._px(24), self.winfo_rooty() + self._px(40))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.grab_set()
+        win.focus_set()
+
+    def _dependency_report(self) -> str:
+        lines = ["依赖环境检测：", ""]
+        lines.append("Python 包：")
+        for module, package in RUNTIME_MODULES:
+            try:
+                __import__(module)
+                lines.append(f"  已安装  {package}")
+            except Exception:
+                lines.append(f"  缺少    {package}")
+        lines.append("")
+        pdftoppm = pdf_ops.find_pdftoppm()
+        if pdftoppm:
+            lines.append(f"Poppler：已找到  {pdftoppm}")
+        else:
+            lines.append("Poppler：未找到 pdftoppm。PDF 转图片、转图片版 PDF 需要它。")
+        converter = ofd_ops.find_converter()
+        if converter:
+            lines.append(f"OFD 转换器：已找到  {converter}")
+        else:
+            lines.append("OFD 转换器：未找到 ofd-converter。OFD 功能需要它。")
+        lines.append("")
+        lines.append(f"Python：{sys.executable}")
+        lines.append(f"系统：{sys.platform}")
+        return "\n".join(lines)
+
+    def _check_dependencies(self) -> None:
+        self._show_report("检测依赖环境", self._dependency_report())
+
+    def _show_local_data(self) -> None:
+        self._show_report("本机数据", pdf_ops.local_data_report())
+
+    def _cleanup_user_data(self) -> None:
+        paths = pdf_ops.leftover_paths()
+        if not paths:
+            messagebox.showinfo(APP_TITLE, "当前没有要清理的本机数据。")
+            return
+        detail = "\n".join(paths)
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "将删除下载的转换器、Poppler、自动安装的依赖和窗口设置。\n不会动你的 PDF。\n\n" + detail + "\n\n要清除吗？",
+        ):
+            return
+        try:
+            removed = pdf_ops.cleanup_user_data()
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"清理失败：{exc}")
+            return
+        self._skip_session_save = True
+        self._append("已清理本机数据：\n" + "\n".join(removed))
+        messagebox.showinfo(APP_TITLE, "已清理本机数据。")
+        self._refresh_poppler()
+        self._refresh_ofd()
 
     def _about_link(self, parent, text: str, url: str) -> None:
         link = tk.Label(
@@ -1484,6 +1898,21 @@ class PdfGui(_TkBase):
             current = getattr(current, "master", None)
         return False
 
+    def _output_ext(self) -> str:
+        return OUTPUT_EXTS.get(self.func.get(), ".pdf")
+
+    def _default_output_name(self) -> str:
+        kind = self.func.get()
+        if kind == "img2pdf":
+            return "图片.pdf"
+        if kind == "pdf2ofd":
+            return "输出.ofd"
+        if kind == "ofd2txt":
+            return "输出.txt"
+        if kind == "ofd2docx":
+            return "输出.docx"
+        return "合并.pdf"
+
     def _output_wants_file(self) -> bool:
         kind = self.func.get()
         items = self._current_inputs()
@@ -1494,9 +1923,10 @@ class PdfGui(_TkBase):
         path = paths[0]
         if os.path.isdir(path):
             if self._output_wants_file():
-                name = os.path.basename(self.output_path.get().strip()) or "合并.pdf"
-                if not name.lower().endswith(".pdf"):
-                    name += ".pdf"
+                name = os.path.basename(self.output_path.get().strip()) or self._default_output_name()
+                ext = self._output_ext()
+                if ext and not name.lower().endswith(ext):
+                    name += ext
                 path = os.path.join(path, name)
         elif not self._output_wants_file():
             path = os.path.dirname(path) or path
@@ -1538,12 +1968,13 @@ class PdfGui(_TkBase):
         kind = self.func.get()
         items = self._current_inputs()
         single_file = len(items) == 1 and os.path.isfile(items[0])
-        save_pdf = kind in PDF_OUTPUT or (kind not in MANY_OUTPUT and single_file)
-        if save_pdf:
+        save_file = kind in PDF_OUTPUT or (kind not in MANY_OUTPUT and single_file)
+        if save_file:
+            ext = self._output_ext()
             path = filedialog.asksaveasfilename(
-                title="保存 PDF",
-                defaultextension=".pdf",
-                filetypes=[("PDF", "*.pdf")],
+                title="保存文件",
+                defaultextension=ext,
+                filetypes=[(ext.lstrip(".").upper(), f"*{ext}"), ("全部", "*.*")],
             )
         else:
             path = filedialog.askdirectory(title="选择输出文件夹")
@@ -1582,7 +2013,13 @@ class PdfGui(_TkBase):
             else:
                 self.output_path.set(base)
         elif single:
-            self.output_path.set(os.path.join(base, f"{stem}{suffix}.pdf"))
+            ext = self._output_ext()
+            name = suffix or f"{stem}{ext}"
+            if suffix.startswith(".") or suffix.startswith("_"):
+                name = f"{stem}{suffix}"
+            if ext and not name.lower().endswith(ext):
+                name += ext
+            self.output_path.set(os.path.join(base, name))
         else:
             self.output_path.set(base)
         self.after_idle(self._reveal_paths)
@@ -1636,6 +2073,10 @@ class PdfGui(_TkBase):
         if self.func.get() in POPPLER_FUNCS and not pdf_ops.find_pdftoppm():
             self._refresh_poppler()
             messagebox.showerror(APP_TITLE, pdf_ops.poppler_help_text())
+            return
+        if self.func.get() in OFD_FUNCS and not ofd_ops.find_converter():
+            self._refresh_ofd()
+            messagebox.showerror(APP_TITLE, ofd_ops.converter_help_text())
             return
         try:
             size = self._clarity_size() if self.func.get() in POPPLER_FUNCS else None
@@ -1729,6 +2170,16 @@ class PdfGui(_TkBase):
                 )
             elif kind == "even":
                 written = pdf_ops.make_even_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_偶数页")
+            elif kind == "ofd2pdf":
+                written = ofd_ops.ofd_to_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix)
+            elif kind == "pdf2ofd":
+                written = ofd_ops.pdf_to_ofds(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix)
+            elif kind == "ofd2img":
+                written = ofd_ops.ofd_to_images(src, dst, dpi=int(options["dpi"]), progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_图片")
+            elif kind == "ofd2txt":
+                written = ofd_ops.ofd_to_texts(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_文字")
+            elif kind == "ofd2docx":
+                written = ofd_ops.ofd_to_docx(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_Word")
             self._last_outputs = written
             self.after(0, self._done, True, "处理完成。")
         except pdf_ops.Cancelled:
@@ -1764,6 +2215,8 @@ class PdfGui(_TkBase):
         self._save_session()
 
     def _save_session(self) -> None:
+        if self._skip_session_save:
+            return
         self._store_suffix()
         remember = bool(self.remember_files.get())
         save_gui_config(
@@ -1774,6 +2227,7 @@ class PdfGui(_TkBase):
             input_items=list(self.input_items) if remember else [],
             recursive=bool(self.recursive.get()),
             suffixes=self._suffix_map,
+            download_proxy=self.download_proxy.get().strip(),
         )
 
     def _request_stop(self) -> None:
