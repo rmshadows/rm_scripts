@@ -50,6 +50,14 @@ class Hit:
 
 
 @dataclass
+class Condition:
+    op: str
+    text: str
+    where: str = "both"
+    # op: must = 全部都有（和），any = 任一即可（或），must_not = 不要出现
+
+
+@dataclass
 class SearchResult:
     hits: list[Hit] = field(default_factory=list)
     scanned: int = 0
@@ -355,6 +363,116 @@ def _blacklisted(path: Path, root: Path, blacklist: str, case_sensitive: bool) -
     return _excluded(shown, blacklist, case_sensitive) or _excluded(path.name, blacklist, case_sensitive)
 
 
+def _name_haystack(path: Path, root: Path) -> str:
+    try:
+        shown = str(path.relative_to(root))
+    except ValueError:
+        shown = str(path)
+    return f"{shown}\n{path.name}"
+
+
+def _compile_words(text: str, case_sensitive: bool, regex: bool, whole_word: bool) -> list[re.Pattern[str]]:
+    patterns = []
+    for word in _split_words(text):
+        patterns.append(_compile(word, case_sensitive, regex, whole_word))
+    return patterns
+
+
+def _has_all(text: str, patterns: list[re.Pattern[str]]) -> bool:
+    return all(pattern.search(text) for pattern in patterns)
+
+
+def _has_any(text: str, patterns: list[re.Pattern[str]]) -> bool:
+    return any(pattern.search(text) for pattern in patterns)
+
+
+def _file_text(path: Path) -> str:
+    kind = kind_of_ext(path.suffix.lower())
+    if kind == "text":
+        try:
+            return _read_text(path)
+        except OSError:
+            return ""
+    if kind:
+        text, _reason = extract_office(path)
+        return text
+    return ""
+
+
+def normalize_conditions(
+    conditions: Optional[list] = None,
+    exclude: str = "",
+    blacklist: str = "",
+) -> list[Condition]:
+    found: list[Condition] = []
+    for item in conditions or []:
+        if isinstance(item, Condition):
+            text = item.text.strip()
+            op = item.op
+            where = item.where
+        elif isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            op = str(item.get("op") or "must")
+            where = str(item.get("where") or "both")
+        else:
+            continue
+        if not text:
+            continue
+        if op not in {"must", "any", "must_not"}:
+            op = "must"
+        if where not in {"name", "content", "both"}:
+            where = "both"
+        found.append(Condition(op, text, where))
+    if blacklist.strip():
+        found.append(Condition("must_not", blacklist, "name"))
+    if exclude.strip():
+        found.append(Condition("must_not", exclude, "content"))
+    return found
+
+
+def _condition_patterns(
+    conditions: list[Condition],
+    case_sensitive: bool,
+    regex: bool,
+    whole_word: bool,
+) -> list[tuple[Condition, list[re.Pattern[str]]]]:
+    compiled = []
+    for item in conditions:
+        compiled.append((item, _compile_words(item.text, case_sensitive, regex, whole_word)))
+    return compiled
+
+
+def _passes_name(path: Path, root: Path, compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
+    hay = _name_haystack(path, root)
+    for item, patterns in compiled:
+        if item.where == "content" or not patterns:
+            continue
+        if item.op == "must" and not _has_all(hay, patterns):
+            return False
+        if item.op == "any" and not _has_any(hay, patterns):
+            return False
+        if item.op == "must_not" and _has_any(hay, patterns):
+            return False
+    return True
+
+
+def _passes_content(text: str, compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
+    for item, patterns in compiled:
+        if item.where == "name" or not patterns:
+            continue
+        if item.op == "must" and not _has_all(text, patterns):
+            return False
+        if item.op == "any" and not _has_any(text, patterns):
+            return False
+        if item.op == "must_not" and _has_any(text, patterns):
+            return False
+    return True
+
+
+def _needs_content(compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
+    return any(item.where in {"content", "both"} and patterns for item, patterns in compiled)
+
+
 def _snippet(text: str, match: re.Match[str]) -> str:
     start = max(0, match.start() - SNIPPET)
     end = min(len(text), match.end() + SNIPPET)
@@ -408,6 +526,34 @@ def _match_text(
     return hits
 
 
+def _match_patterns(
+    path: Path,
+    text: str,
+    patterns: list[re.Pattern[str]],
+    kind: str,
+    limit: int,
+    context: int = 0,
+    require_all: bool = True,
+) -> list[Hit]:
+    if not patterns:
+        return []
+    matched = all(pattern.search(text) for pattern in patterns) if require_all else any(pattern.search(text) for pattern in patterns)
+    if not matched:
+        return []
+    hits: list[Hit] = []
+    seen: set[tuple[int, str]] = set()
+    for pattern in patterns:
+        for hit in _match_text(path, text, pattern, kind, limit, context):
+            key = (hit.line, hit.snippet)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(hit)
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
 def iter_files(root: Path, recursive: bool) -> Iterable[Path]:
     if root.is_file():
         yield root
@@ -437,13 +583,23 @@ def _wanted(path: Path, kinds: set[str], exts: Optional[set[str]]) -> str:
     return ""
 
 
-def _search_names(files: list[Path], pattern: re.Pattern[str], exts: Optional[set[str]]) -> list[Hit]:
+def query_patterns(query: str, case_sensitive: bool, regex: bool, whole_word: bool = False) -> list[re.Pattern[str]]:
+    query = query.strip()
+    if not query:
+        return []
+    if regex:
+        return [_compile(query, case_sensitive, True, whole_word)]
+    words = _split_words(query) or [query]
+    return [_compile(word, case_sensitive, False, whole_word) for word in words]
+
+
+def _search_names(files: list[Path], patterns: list[re.Pattern[str]], require_all: bool = True) -> list[Hit]:
     hits = []
     for path in files:
-        if exts is not None and path.suffix.lower() not in exts:
+        if not patterns:
             continue
-        match = pattern.search(path.name)
-        if match:
+        matched = all(pattern.search(path.name) for pattern in patterns) if require_all else any(pattern.search(path.name) for pattern in patterns)
+        if matched:
             hits.append(Hit(str(path), "name", path.name, 0))
     return hits
 
@@ -509,6 +665,8 @@ def search(
     whole_word: bool = False,
     exclude: str = "",
     blacklist: str = "",
+    conditions: Optional[list] = None,
+    query_any: bool = False,
     context: int = 0,
     scope: str = "all",
     workers: int = 0,
@@ -531,28 +689,42 @@ def search(
         kinds.discard("name")
     context = max(0, int(context or 0))
     try:
-        pattern = _compile(query, case_sensitive, regex, whole_word)
+        patterns = query_patterns(query, case_sensitive, regex, whole_word)
+        pattern = patterns[0]
+        compiled = _condition_patterns(
+            normalize_conditions(conditions, exclude, blacklist),
+            case_sensitive,
+            regex,
+            whole_word,
+        )
     except re.error as exc:
         result.skipped.append(f"正则无效：{exc}")
         return result
 
+    root_dir = base if base.is_dir() else base.parent
     files = [
         path
         for path in iter_files(base, recursive)
-        if path.is_file() and not _blacklisted(path, base if base.is_dir() else base.parent, blacklist, case_sensitive)
+        if path.is_file() and _passes_name(path, root_dir, compiled)
     ]
     result.scanned = len(files)
+    need_content = _needs_content(compiled)
+    require_all = not query_any
     if "name" in kinds:
-        for hit in _search_names(files, pattern, exts):
-            if not _excluded(hit.snippet, exclude, case_sensitive):
-                result.hits.append(hit)
+        for hit in _search_names(files, patterns, require_all):
+            if need_content:
+                text = _file_text(Path(hit.path))
+                if not _passes_content(text, compiled):
+                    continue
+            result.hits.append(hit)
 
     text_files = [path for path in files if _wanted(path, kinds, exts) == "text"]
     use_rg = (
         "text" in kinds
-        and not exclude.strip()
-        and not blacklist.strip()
+        and not compiled
         and context <= 0
+        and len(patterns) == 1
+        and require_all
     )
     rg = find_rg() if use_rg else ""
     used_rg = False
@@ -594,9 +766,9 @@ def search(
                 return [], f"{path.name}：{reason}", False
             if kind == "pdf" and not text.strip():
                 return [], "", True
-        if _excluded(text, exclude, case_sensitive):
+        if not _passes_content(text, compiled):
             return [], "", False
-        return _match_text(path, text, pattern, kind, per_file, context), "", False
+        return _match_patterns(path, text, patterns, kind, per_file, context, require_all), "", False
 
     if todo:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -723,6 +895,99 @@ def convert_folder(
     except OSError:
         pass
     return result
+
+
+KIND_LABELS = {
+    "name": "文件名",
+    "text": "文本",
+    "word": "Word",
+    "excel": "Excel",
+    "pdf": "PDF",
+}
+EXPORT_HEADERS = ("路径", "文件名", "类型", "行号", "命中片段", "关键字")
+
+
+def export_rows(hits: list[Hit], query: str) -> list[tuple[str, str, str, str, str, str]]:
+    rows = []
+    for hit in hits:
+        path = Path(hit.path)
+        rows.append(
+            (
+                hit.path,
+                path.name,
+                KIND_LABELS.get(hit.kind, hit.kind),
+                str(hit.line) if hit.line else "",
+                hit.snippet.replace("\r\n", "\n"),
+                query,
+            )
+        )
+    return rows
+
+
+def export_hits(hits: list[Hit], dest: str | Path, query: str = "") -> str:
+    if not hits:
+        raise ValueError("没有可导出的结果")
+    path = Path(dest).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = export_rows(hits, query)
+    ext = path.suffix.lower()
+    if ext == ".csv":
+        _export_csv(path, rows)
+    elif ext == ".xlsx":
+        _export_xlsx(path, rows)
+    elif ext == ".docx":
+        _export_docx(path, rows, query)
+    else:
+        raise ValueError("导出格式只支持 .xlsx .csv .docx")
+    return str(path)
+
+
+def _export_csv(path: Path, rows: list[tuple[str, str, str, str, str, str]]) -> None:
+    import csv
+
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(EXPORT_HEADERS)
+        writer.writerows(rows)
+
+
+def _export_xlsx(path: Path, rows: list[tuple[str, str, str, str, str, str]]) -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "搜索结果"
+    sheet.append(list(EXPORT_HEADERS))
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        sheet.append(list(row))
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze_panes = "A2"
+    widths = (56, 28, 10, 8, 56, 18)
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[chr(64 + index)].width = width
+    book.save(path)
+
+
+def _export_docx(path: Path, rows: list[tuple[str, str, str, str, str, str]], query: str) -> None:
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("搜索结果", level=1)
+    if query:
+        doc.add_paragraph(f"关键字：{query}")
+    doc.add_paragraph(f"共 {len(rows)} 条")
+    table = doc.add_table(rows=1, cols=len(EXPORT_HEADERS))
+    table.style = "Table Grid"
+    for index, title in enumerate(EXPORT_HEADERS):
+        table.rows[0].cells[index].text = title
+    for row in rows:
+        cells = table.add_row().cells
+        for index, value in enumerate(row):
+            cells[index].text = value
+    doc.save(path)
 
 
 def main(argv: list[str]) -> int:

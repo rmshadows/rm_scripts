@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.2"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -497,6 +497,7 @@ class PdfGui(_TkBase):
         self._skip_session_save = False
         self._cancel = threading.Event()
         self._last_outputs = []
+        self._guessed_output = ""
         self._suffix_map = dict(pdf_ops.DEFAULT_SUFFIX)
         self._suffix_map.update(saved.get("suffixes") or {})
 
@@ -776,24 +777,40 @@ class PdfGui(_TkBase):
         ).pack(side=tk.LEFT, padx=(self._px(12), 0))
         ttk.Label(common, text="后缀", style="Panel.TLabel").pack(side=tk.LEFT, padx=(self._px(12), 0))
         ttk.Entry(common, textvariable=self.suffix, width=14).pack(side=tk.LEFT, padx=self._px(8))
+        self.suffix.trace_add("write", lambda *_: self._on_suffix_changed())
         ttk.Label(common, text="可改，会记住", style="Muted.TLabel").pack(side=tk.LEFT)
 
         self.order_box = ttk.Frame(self.opt, style="Panel.TFrame")
-        ttk.Label(self.order_box, text="合并顺序，可拖动，或选中后上移下移", style="Panel.TLabel").pack(anchor=tk.W)
+        self.order_label = ttk.Label(self.order_box, text="已选文件，选中后可删除", style="Panel.TLabel")
+        self.order_label.pack(anchor=tk.W)
         order_row = ttk.Frame(self.order_box, style="Panel.TFrame")
         order_row.pack(fill=tk.X)
-        self.order_list = tk.Listbox(order_row, height=6, font=self.small_font, activestyle="dotbox", exportselection=False)
+        self.order_list = tk.Listbox(
+            order_row,
+            height=6,
+            font=self.small_font,
+            activestyle="dotbox",
+            exportselection=False,
+            selectmode=tk.EXTENDED,
+        )
         self.order_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         order_scroll = ttk.Scrollbar(order_row, orient=tk.VERTICAL, command=self.order_list.yview)
         order_scroll.pack(side=tk.LEFT, fill=tk.Y)
         self.order_list.configure(yscrollcommand=order_scroll.set)
         self._bind_order_scroll(self.order_list)
         self._bind_order_drag(self.order_list)
+        self.order_list.bind("<Delete>", lambda _e: self._remove_selected())
+        self.order_list.bind("<BackSpace>", lambda _e: self._remove_selected())
         self._order_drag_from = None
         order_btns = ttk.Frame(order_row, style="Panel.TFrame")
         order_btns.pack(side=tk.LEFT, padx=(self._px(8), 0))
-        ttk.Button(order_btns, text="上移", style="Compact.TButton", command=lambda: self._move_order(-1)).pack(fill=tk.X)
-        ttk.Button(order_btns, text="下移", style="Compact.TButton", command=lambda: self._move_order(1)).pack(fill=tk.X, pady=(self._px(4), 0))
+        self.order_up_btn = ttk.Button(order_btns, text="上移", style="Compact.TButton", command=lambda: self._move_order(-1))
+        self.order_down_btn = ttk.Button(order_btns, text="下移", style="Compact.TButton", command=lambda: self._move_order(1))
+        self.order_up_btn.pack(fill=tk.X)
+        self.order_down_btn.pack(fill=tk.X, pady=(self._px(4), 0))
+        self.order_del_btn = ttk.Button(order_btns, text="删除", style="Compact.TButton", command=self._remove_selected)
+        self.order_del_btn.pack(fill=tk.X, pady=(self._px(4), 0))
+        ttk.Button(order_btns, text="清空", style="Compact.TButton", command=self._clear_inputs).pack(fill=tk.X, pady=(self._px(4), 0))
 
         self.pages_row = ttk.Frame(self.opt, style="Panel.TFrame")
         ttk.Label(self.pages_row, text="页码", style="Panel.TLabel").pack(side=tk.LEFT)
@@ -936,7 +953,7 @@ class PdfGui(_TkBase):
         foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(self._px(8), 0))
         self.shortcut_hint = ttk.Label(
             panel,
-            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止",
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Delete 删除选中文件，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止",
             style="Muted.TLabel",
             wraplength=self._px(640),
             justify=tk.LEFT,
@@ -1012,6 +1029,8 @@ class PdfGui(_TkBase):
         ttk.Button(btns, text="选文件", style="Compact.TButton", command=command).pack(side=tk.LEFT)
         if extra:
             ttk.Button(btns, text="选文件夹", style="Compact.TButton", command=extra).pack(side=tk.LEFT, padx=(self._px(6), 0))
+        if variable is self.input_path:
+            ttk.Button(btns, text="清空", style="Compact.TButton", command=self._clear_inputs).pack(side=tk.LEFT, padx=(self._px(6), 0))
         self.after_idle(lambda b=box: self._fit_path_box(b))
         return box
 
@@ -1249,6 +1268,14 @@ class PdfGui(_TkBase):
             default = f"_{self.paper.get() or 'A4'}"
         self.suffix.set(self._suffix_map.get(kind) or default)
 
+    def _on_suffix_changed(self) -> None:
+        if self.busy or not self.input_items:
+            return
+        current = self.output_path.get().strip()
+        if current and current != self._guessed_output:
+            return
+        self._guess_output(self.input_items[0])
+
     def _input_base(self) -> str:
         if not self.input_items:
             text = self.input_path.get().strip()
@@ -1262,12 +1289,7 @@ class PdfGui(_TkBase):
             if path and os.path.exists(path):
                 clean.append(os.path.abspath(path))
         self.input_items = clean
-        if not clean:
-            self.input_path.set("")
-        elif len(clean) == 1:
-            self.input_path.set(clean[0])
-        else:
-            self.input_path.set(f"{len(clean)} 个文件：{os.path.basename(clean[0])} 等")
+        self._sync_input_display()
         self._refresh_order()
         self._refresh_fields()
         if clean:
@@ -1275,13 +1297,62 @@ class PdfGui(_TkBase):
         self._save_session()
         self.after_idle(self._reveal_paths)
 
+    def _sync_input_display(self) -> None:
+        clean = self.input_items
+        if not clean:
+            self.input_path.set("")
+        elif len(clean) == 1:
+            self.input_path.set(clean[0])
+        else:
+            self.input_path.set(f"{len(clean)} 个文件：{os.path.basename(clean[0])} 等")
+
     def _refresh_order(self) -> None:
         if not hasattr(self, "order_list"):
             return
         self.order_list.delete(0, tk.END)
-        if self.func.get() == "merge":
-            for path in self.input_items:
-                self.order_list.insert(tk.END, os.path.basename(path) if os.path.isfile(path) else path)
+        for path in self.input_items:
+            self.order_list.insert(tk.END, os.path.basename(path) if os.path.isfile(path) else path)
+
+    def _remove_selected(self) -> None:
+        if self.busy or not hasattr(self, "order_list"):
+            return
+        selected = list(self.order_list.curselection())
+        if not selected:
+            return
+        for index in reversed(selected):
+            if 0 <= index < len(self.input_items):
+                del self.input_items[index]
+        self._sync_input_display()
+        self._refresh_order()
+        self._refresh_fields()
+        if self.input_items:
+            self._guess_output(self.input_items[0])
+            next_index = min(selected[0], len(self.input_items) - 1)
+            self.order_list.selection_set(next_index)
+            self.order_list.activate(next_index)
+        elif self.output_path.get().strip() == self._guessed_output:
+            self.output_path.set("")
+            self._guessed_output = ""
+        self._save_session()
+        self.after_idle(self._reveal_paths)
+        self._append("已删除选中的文件。")
+
+    def _clear_inputs(self) -> None:
+        if self.busy:
+            return
+        if not self.input_items and not self.input_path.get().strip():
+            return
+        guessed = self.output_path.get().strip() == self._guessed_output
+        self.input_items = []
+        self._sync_input_display()
+        self._refresh_order()
+        self._refresh_fields()
+        if guessed:
+            self.output_path.set("")
+            self._guessed_output = ""
+        self._save_session()
+        self.after_idle(self._reveal_paths)
+        self._append("已清空输入。")
 
     def _move_order(self, delta: int) -> None:
         if self.func.get() != "merge" or len(self.input_items) < 2:
@@ -1396,9 +1467,17 @@ class PdfGui(_TkBase):
             self.order_box,
         ):
             row.pack_forget()
+        if self.input_items:
+            if kind == "merge":
+                self.order_label.configure(text="已选文件，可拖动排序，选中后可删除")
+                self.order_up_btn.pack(fill=tk.X, before=self.order_del_btn)
+                self.order_down_btn.pack(fill=tk.X, pady=(self._px(4), 0), before=self.order_del_btn)
+            else:
+                self.order_label.configure(text="已选文件，选中后可删除")
+                self.order_up_btn.pack_forget()
+                self.order_down_btn.pack_forget()
+            self.order_box.pack(fill=tk.X, pady=self._px(3))
         if kind == "merge":
-            if len(self.input_items) > 1:
-                self.order_box.pack(fill=tk.X, pady=self._px(3))
             self.bookmark_row.pack(anchor=tk.W)
         elif kind == "rotate":
             self.angle_row.pack(anchor=tk.W)
@@ -1686,7 +1765,7 @@ class PdfGui(_TkBase):
         ).pack(anchor=tk.W, pady=(self._px(12), 0))
         ttk.Label(
             box,
-            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止，Ctrl+加/减/0 缩放。",
+            text="快捷键：Ctrl+Enter 开始，Ctrl+O 选文件，Ctrl+Shift+O 选输出，Ctrl+E 打开输出位置，Delete 删除选中文件，Ctrl+1 到 Ctrl+9 切换前 9 个功能，Esc 停止，Ctrl+加/减/0 缩放。",
             style="Muted.TLabel",
             wraplength=self._px(460),
             justify=tk.LEFT,
@@ -1989,14 +2068,34 @@ class PdfGui(_TkBase):
         text = self.input_path.get().strip()
         return [text] if text else []
 
+    def _dir_tag(self, suffix: str) -> str:
+        text = (suffix or "").strip()
+        if text.startswith("."):
+            return "_" + text[1:]
+        return text
+
+    def _output_place(self, items: list[str]) -> tuple[str, str, bool, bool]:
+        first = items[0]
+        folder_input = len(items) == 1 and os.path.isdir(first)
+        single_file = len(items) == 1 and os.path.isfile(first)
+        if folder_input:
+            folder = first.rstrip(os.sep) or first
+            return folder, os.path.basename(folder), True, False
+        return os.path.dirname(first), os.path.splitext(os.path.basename(first))[0], False, single_file
+
+    def _batch_dir(self, base: str, stem: str, suffix: str, many_files: bool) -> str:
+        tag = self._dir_tag(suffix)
+        name = f"{stem}等{tag}" if many_files else f"{stem}{tag}"
+        return os.path.join(base, name)
+
     def _guess_output(self, src: str) -> None:
         kind = self.func.get()
         items = self._current_inputs() or [src]
-        first = items[0]
-        base = first if os.path.isdir(first) else os.path.dirname(first)
+        if not items:
+            return
+        base, stem, folder_input, single_file = self._output_place(items)
         suffix = self.suffix.get().strip() or pdf_ops.DEFAULT_SUFFIX.get(kind, "")
-        single = len(items) == 1 and os.path.isfile(first)
-        stem = os.path.splitext(os.path.basename(first))[0] if single else ""
+        many_files = not single_file and not folder_input
         if kind == "merge":
             name = suffix if suffix.lower().endswith(".pdf") else (suffix or "合并.pdf")
             if not name.lower().endswith(".pdf"):
@@ -2007,12 +2106,9 @@ class PdfGui(_TkBase):
             if not name.lower().endswith(".pdf"):
                 name += ".pdf"
             self.output_path.set(os.path.join(base, name))
-        elif kind in MANY_OUTPUT:
-            if single:
-                self.output_path.set(os.path.join(base, f"{stem}{suffix}"))
-            else:
-                self.output_path.set(base)
-        elif single:
+        elif kind in MANY_OUTPUT or not single_file:
+            self.output_path.set(self._batch_dir(base, stem, suffix, many_files))
+        else:
             ext = self._output_ext()
             name = suffix or f"{stem}{ext}"
             if suffix.startswith(".") or suffix.startswith("_"):
@@ -2020,8 +2116,7 @@ class PdfGui(_TkBase):
             if ext and not name.lower().endswith(ext):
                 name += ext
             self.output_path.set(os.path.join(base, name))
-        else:
-            self.output_path.set(base)
+        self._guessed_output = self.output_path.get()
         self.after_idle(self._reveal_paths)
 
     def _append(self, text: str) -> None:
