@@ -15,6 +15,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -29,10 +32,12 @@ TEXT_EXTS = {
 WORD_EXTS = {".docx", ".doc", ".wps"}
 EXCEL_EXTS = {".xlsx", ".xls", ".et"}
 PDF_EXTS = {".pdf"}
-SKIP_DIRS = {".git", ".svn", ".hg", "__pycache__", "node_modules", ".venv", "venv"}
+CONVERT_DIRNAME = "office_mirror"
+SKIP_DIRS = {".git", ".svn", ".hg", "__pycache__", "node_modules", ".venv", "venv", CONVERT_DIRNAME}
 MAX_TEXT_BYTES = 8 * 1024 * 1024
 MAX_OFFICE_BYTES = 40 * 1024 * 1024
 SNIPPET = 80
+OLD_OFFICE_EXTS = {".doc", ".wps", ".xls", ".et"}
 
 
 @dataclass
@@ -51,6 +56,16 @@ class SearchResult:
     skipped: list[str] = field(default_factory=list)
     empty_pdf: int = 0
     stopped: bool = False
+    limited: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ConvertResult:
+    written: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    limited: list[str] = field(default_factory=list)
+    stopped: bool = False
+    out_dir: str = ""
 
 
 def data_dir() -> Path:
@@ -215,7 +230,46 @@ def extract_xls(path: Path) -> str:
     return ""
 
 
-def extract_office(path: Path) -> tuple[str, str]:
+def find_soffice() -> str:
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        for key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            base = os.environ.get(key) or ""
+            if not base:
+                continue
+            candidate = Path(base) / "LibreOffice" / "program" / "soffice.exe"
+            if candidate.is_file():
+                return str(candidate)
+    if sys.platform == "darwin":
+        candidate = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def extract_via_libreoffice(path: Path) -> str:
+    tool = find_soffice()
+    if not tool:
+        return ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="search-lo-") as tmp:
+            subprocess.check_output(
+                [tool, "--headless", "--convert-to", "txt:Text", "--outdir", tmp, str(path)],
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+            )
+            produced = sorted(Path(tmp).glob("*.txt"))
+            if not produced:
+                return ""
+            return _read_text(produced[0])
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def extract_office(path: Path, allow_libreoffice: bool = False) -> tuple[str, str]:
     """返回 (正文, 跳过原因)。跳过原因为空表示抽到了，正文仍可能是空串。"""
     ext = path.suffix.lower()
     cached = _cache_get(path)
@@ -230,12 +284,16 @@ def extract_office(path: Path) -> tuple[str, str]:
             text = extract_pdf(path)
         elif ext in {".doc", ".wps"}:
             text = extract_doc(path)
+            if not text.strip() and allow_libreoffice:
+                text = extract_via_libreoffice(path)
             if not text.strip():
-                return "", "没有能抽取 .doc / .wps 的工具"
+                return "", "功能受限：没有能抽取 .doc / .wps 的工具"
         elif ext in {".xls", ".et"}:
             text = extract_xls(path)
+            if not text.strip() and allow_libreoffice:
+                text = extract_via_libreoffice(path)
             if not text.strip():
-                return "", "没有能抽取 .xls / .et 的工具"
+                return "", "功能受限：没有能抽取 .xls / .et 的工具"
         else:
             return "", "不支持的类型"
     except Exception as exc:
@@ -244,11 +302,57 @@ def extract_office(path: Path) -> tuple[str, str]:
     return text, ""
 
 
-def _compile(query: str, case_sensitive: bool, regex: bool) -> re.Pattern[str]:
+def default_workers() -> int:
+    cpu = os.cpu_count() or 1
+    return max(1, min(8, cpu))
+
+
+def kind_of_ext(ext: str) -> str:
+    ext = ext.lower()
+    if ext in TEXT_EXTS:
+        return "text"
+    if ext in WORD_EXTS:
+        return "word"
+    if ext in EXCEL_EXTS:
+        return "excel"
+    if ext in PDF_EXTS:
+        return "pdf"
+    return ""
+
+
+def _compile(query: str, case_sensitive: bool, regex: bool, whole_word: bool = False) -> re.Pattern[str]:
     flags = 0 if case_sensitive else re.IGNORECASE
-    if regex:
-        return re.compile(query, flags)
-    return re.compile(re.escape(query), flags)
+    body = query if regex else re.escape(query)
+    if whole_word:
+        body = rf"(?<!\w)(?:{body})(?!\w)"
+    return re.compile(body, flags)
+
+
+def _split_words(text: str) -> list[str]:
+    parts = re.split(r"[\s,，;；]+", text or "")
+    return [part for part in parts if part]
+
+
+def _excluded(text: str, exclude: str, case_sensitive: bool) -> bool:
+    words = _split_words(exclude)
+    if not words:
+        return False
+    hay = text if case_sensitive else text.lower()
+    for word in words:
+        needle = word if case_sensitive else word.lower()
+        if needle in hay:
+            return True
+    return False
+
+
+def _blacklisted(path: Path, root: Path, blacklist: str, case_sensitive: bool) -> bool:
+    if not blacklist.strip():
+        return False
+    try:
+        shown = str(path.relative_to(root))
+    except ValueError:
+        shown = str(path)
+    return _excluded(shown, blacklist, case_sensitive) or _excluded(path.name, blacklist, case_sensitive)
 
 
 def _snippet(text: str, match: re.Match[str]) -> str:
@@ -263,14 +367,42 @@ def _snippet(text: str, match: re.Match[str]) -> str:
     return piece
 
 
+def _context_block(text: str, match: re.Match[str], context: int) -> str:
+    if context <= 0:
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        if line_end < 0:
+            line_end = len(text)
+        line = text[line_start:line_end].replace("\r", "").strip()
+        return line or _snippet(text, match)
+    lines = text.splitlines()
+    index = _line_of(text, match.start()) - 1
+    start = max(0, index - context)
+    end = min(len(lines), index + context + 1)
+    return "\n".join(lines[start:end])
+
+
 def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def _match_text(path: Path, text: str, pattern: re.Pattern[str], kind: str, limit: int) -> list[Hit]:
+def _match_text(
+    path: Path,
+    text: str,
+    pattern: re.Pattern[str],
+    kind: str,
+    limit: int,
+    context: int = 0,
+) -> list[Hit]:
     hits: list[Hit] = []
+    seen_lines: set[int] = set()
     for match in pattern.finditer(text):
-        hits.append(Hit(str(path), kind, _snippet(text, match), _line_of(text, match.start())))
+        line = _line_of(text, match.start())
+        if context > 0 and line in seen_lines:
+            continue
+        seen_lines.add(line)
+        snippet = _context_block(text, match, context)
+        hits.append(Hit(str(path), kind, snippet, line))
         if len(hits) >= limit:
             break
     return hits
@@ -295,38 +427,53 @@ def iter_files(root: Path, recursive: bool) -> Iterable[Path]:
             yield Path(dirpath) / name
 
 
-def _wanted(path: Path, kinds: set[str]) -> str:
+def _wanted(path: Path, kinds: set[str], exts: Optional[set[str]]) -> str:
     ext = path.suffix.lower()
-    if "text" in kinds and ext in TEXT_EXTS:
-        return "text"
-    if "word" in kinds and ext in WORD_EXTS:
-        return "word"
-    if "excel" in kinds and ext in EXCEL_EXTS:
-        return "excel"
-    if "pdf" in kinds and ext in PDF_EXTS:
-        return "pdf"
+    if exts is not None and ext not in exts:
+        return ""
+    kind = kind_of_ext(ext)
+    if kind and kind in kinds:
+        return kind
     return ""
 
 
-def _search_names(files: list[Path], pattern: re.Pattern[str]) -> list[Hit]:
+def _search_names(files: list[Path], pattern: re.Pattern[str], exts: Optional[set[str]]) -> list[Hit]:
     hits = []
     for path in files:
+        if exts is not None and path.suffix.lower() not in exts:
+            continue
         match = pattern.search(path.name)
         if match:
             hits.append(Hit(str(path), "name", path.name, 0))
     return hits
 
 
-def _rg_text(rg: str, root: Path, query: str, recursive: bool, case_sensitive: bool, regex: bool) -> list[Hit]:
+def _rg_text(
+    rg: str,
+    root: Path,
+    query: str,
+    recursive: bool,
+    case_sensitive: bool,
+    regex: bool,
+    whole_word: bool,
+    exts: Optional[set[str]],
+) -> list[Hit]:
     cmd = [rg, "--json", "--no-messages"]
     if not regex:
         cmd.append("-F")
     if not case_sensitive:
         cmd.append("-i")
+    if whole_word:
+        cmd.append("-w")
     if not recursive:
         cmd.extend(["--max-depth", "1"])
-    for ext in sorted(TEXT_EXTS):
+    chosen = TEXT_EXTS if exts is None else (TEXT_EXTS & exts)
+    if not chosen:
+        return []
+    for ext in sorted(chosen):
         cmd.extend(["-g", f"*{ext}"])
+    if CONVERT_DIRNAME not in root.resolve().parts:
+        cmd.extend(["-g", f"!**/{CONVERT_DIRNAME}/**"])
     cmd.extend(["--", query, str(root)])
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
@@ -355,9 +502,16 @@ def search(
     query: str,
     *,
     kinds: Optional[set[str]] = None,
+    exts: Optional[set[str]] = None,
     recursive: bool = True,
     case_sensitive: bool = False,
     regex: bool = False,
+    whole_word: bool = False,
+    exclude: str = "",
+    blacklist: str = "",
+    context: int = 0,
+    scope: str = "all",
+    workers: int = 0,
     per_file: int = 8,
     progress: Progress = None,
     cancel: Cancel = None,
@@ -370,30 +524,46 @@ def search(
     if not base.exists():
         result.skipped.append(f"目录不存在：{base}")
         return result
-    kinds = kinds or {"text", "word", "excel", "pdf", "name"}
+    kinds = set(kinds or {"text", "word", "excel", "pdf", "name"})
+    if scope == "name":
+        kinds = {"name"}
+    elif scope == "content":
+        kinds.discard("name")
+    context = max(0, int(context or 0))
     try:
-        pattern = _compile(query, case_sensitive, regex)
+        pattern = _compile(query, case_sensitive, regex, whole_word)
     except re.error as exc:
         result.skipped.append(f"正则无效：{exc}")
         return result
 
-    files = [path for path in iter_files(base, recursive) if path.is_file()]
+    files = [
+        path
+        for path in iter_files(base, recursive)
+        if path.is_file() and not _blacklisted(path, base if base.is_dir() else base.parent, blacklist, case_sensitive)
+    ]
     result.scanned = len(files)
     if "name" in kinds:
-        result.hits.extend(_search_names(files, pattern))
+        for hit in _search_names(files, pattern, exts):
+            if not _excluded(hit.snippet, exclude, case_sensitive):
+                result.hits.append(hit)
 
-    text_files = [path for path in files if _wanted(path, kinds) == "text"]
-    rg = find_rg() if "text" in kinds else ""
+    text_files = [path for path in files if _wanted(path, kinds, exts) == "text"]
+    use_rg = (
+        "text" in kinds
+        and not exclude.strip()
+        and not blacklist.strip()
+        and context <= 0
+    )
+    rg = find_rg() if use_rg else ""
     used_rg = False
     if rg and text_files and base.is_dir():
-        rg_hits = _rg_text(rg, base, query, recursive, case_sensitive, regex)
-        if rg_hits or not text_files:
-            result.hits.extend(rg_hits)
-            used_rg = True
+        rg_hits = _rg_text(rg, base, query, recursive, case_sensitive, regex, whole_word, exts)
+        result.hits.extend(rg_hits)
+        used_rg = True
 
     todo = []
     for path in files:
-        kind = _wanted(path, kinds)
+        kind = _wanted(path, kinds, exts)
         if not kind:
             continue
         if kind == "text" and used_rg:
@@ -401,44 +571,174 @@ def search(
         todo.append((path, kind))
 
     total = len(todo)
-    for index, (path, kind) in enumerate(todo, start=1):
-        if _cancelled(cancel):
-            result.stopped = True
-            break
-        if progress:
-            progress(index, total, str(path))
+    lock = threading.Lock()
+    done = 0
+    workers = workers if workers > 0 else default_workers()
+
+    def scan_one(path: Path, kind: str) -> tuple[list[Hit], str, bool]:
         try:
             size = path.stat().st_size
         except OSError:
-            continue
+            return [], "", False
         limit = MAX_TEXT_BYTES if kind == "text" else MAX_OFFICE_BYTES
         if size > limit:
-            result.skipped.append(f"太大，跳过：{path}")
-            continue
+            return [], f"太大，跳过：{path}", False
         if kind == "text":
             try:
                 text = _read_text(path)
             except OSError as exc:
-                result.skipped.append(f"读不了：{path}（{exc}）")
-                continue
-            result.hits.extend(_match_text(path, text, pattern, "text", per_file))
-            continue
-        text, reason = extract_office(path)
+                return [], f"读不了：{path}（{exc}）", False
+        else:
+            text, reason = extract_office(path)
+            if reason:
+                return [], f"{path.name}：{reason}", False
+            if kind == "pdf" and not text.strip():
+                return [], "", True
+        if _excluded(text, exclude, case_sensitive):
+            return [], "", False
+        return _match_text(path, text, pattern, kind, per_file, context), "", False
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(scan_one, path, kind) for path, kind in todo]
+            for fut in as_completed(futures):
+                if _cancelled(cancel):
+                    result.stopped = True
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                try:
+                    hits, note, empty = fut.result()
+                except CancelledError:
+                    continue
+                with lock:
+                    done += 1
+                    result.hits.extend(hits)
+                    if note:
+                        result.skipped.append(note)
+                        if note.startswith("功能受限") or "功能受限" in note:
+                            result.limited.append(note)
+                    if empty:
+                        result.empty_pdf += 1
+                    current = done
+                if progress:
+                    progress(current, total, "")
+    result.hits.sort(key=lambda hit: (hit.kind, hit.path.lower(), hit.line))
+    return result
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        path.resolve().relative_to(folder.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def convert_one(path: Path, src_root: Path, out_root: Path) -> tuple[str, str]:
+    rel = path.relative_to(src_root) if src_root.is_dir() else Path(path.name)
+    dest = (out_root / rel).with_suffix(".txt")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ext = path.suffix.lower()
+    if ext in TEXT_EXTS:
+        text = _read_text(path)
+    else:
+        text, reason = extract_office(path, allow_libreoffice=True)
         if reason:
-            result.skipped.append(f"{path.name}：{reason}")
+            return "", reason
+        if ext == ".pdf" and not text.strip():
+            return "", "这份 PDF 没有可抽取文字"
+    dest.write_text(text, encoding="utf-8")
+    return str(dest), ""
+
+
+def convert_folder(
+    root: str | Path,
+    out_dir: str | Path = "",
+    *,
+    recursive: bool = True,
+    workers: int = 0,
+    progress: Progress = None,
+    cancel: Cancel = None,
+) -> ConvertResult:
+    result = ConvertResult()
+    base = Path(root).expanduser()
+    if not base.exists():
+        result.skipped.append(f"目录不存在：{base}")
+        return result
+    src_root = base if base.is_dir() else base.parent
+    out_root = Path(out_dir).expanduser() if str(out_dir).strip() else src_root / CONVERT_DIRNAME
+    result.out_dir = str(out_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    files = []
+    for path in iter_files(base, recursive):
+        if not path.is_file():
             continue
-        if kind == "pdf" and not text.strip():
-            result.empty_pdf += 1
+        if _inside(path, out_root):
             continue
-        result.hits.extend(_match_text(path, text, pattern, kind, per_file))
+        ext = path.suffix.lower()
+        if ext in TEXT_EXTS or ext in WORD_EXTS or ext in EXCEL_EXTS or ext in PDF_EXTS:
+            files.append(path)
+
+    workers = workers if workers > 0 else default_workers()
+    total = len(files)
+    done = 0
+    lock = threading.Lock()
+
+    def work(path: Path) -> tuple[str, str]:
+        try:
+            return convert_one(path, src_root, out_root)
+        except Exception as exc:
+            return "", f"{path.name}：转换失败：{exc}"
+
+    if files:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(work, path) for path in files]
+            for fut in as_completed(futures):
+                if _cancelled(cancel):
+                    result.stopped = True
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                try:
+                    dest, reason = fut.result()
+                except CancelledError:
+                    continue
+                with lock:
+                    done += 1
+                    if dest:
+                        result.written.append(dest)
+                    elif reason:
+                        result.skipped.append(reason)
+                        if "功能受限" in reason:
+                            result.limited.append(reason)
+                    current = done
+                if progress:
+                    progress(current, total, dest or reason)
+    log_dir = out_root / "_logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "fail.txt").write_text("\n".join(result.skipped) + ("\n" if result.skipped else ""), encoding="utf-8")
+    except OSError:
+        pass
     return result
 
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2 or argv[1] in {"-h", "--help"}:
         print("用法: search_ops.py 关键字 [目录]")
-        print("默认搜当前目录，含子目录。")
+        print("      search_ops.py --to-txt [目录] [输出目录]")
+        print("默认搜当前目录，含子目录。转 txt 默认写到 目录/office_mirror。")
         return 0 if argv[1:] == ["--help"] or argv[1:] == ["-h"] else 2
+    if argv[1] == "--to-txt":
+        root = argv[2] if len(argv) > 2 else os.getcwd()
+        out = argv[3] if len(argv) > 3 else ""
+        converted = convert_folder(root, out)
+        print(f"写出 {len(converted.written)} 个 txt 到 {converted.out_dir}")
+        for note in converted.skipped[:20]:
+            print(note, file=sys.stderr)
+        return 0 if converted.written else 1
     query = argv[1]
     root = argv[2] if len(argv) > 2 else os.getcwd()
     found = search(root, query)

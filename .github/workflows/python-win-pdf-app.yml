@@ -126,8 +126,10 @@ jobs:
       - name: 安装打包环境
         env:
           DISTRO: ${{ matrix.distro }}
+        # 容器里默认是 sh。Debian 10 的 dash 不支持 pipefail。
+        shell: sh
         run: |
-          set -euo pipefail
+          set -eu
           export DEBIAN_FRONTEND=noninteractive
           if [ "$DISTRO" = "debian10" ]; then
             cat >/etc/apt/sources.list <<'EOF'
@@ -137,7 +139,7 @@ jobs:
             printf 'Acquire::Check-Valid-Until "false";\n' >/etc/apt/apt.conf.d/99archive
             apt-get update
             apt-get install -y --no-install-recommends \
-              build-essential git ca-certificates wget binutils \
+              bash build-essential git ca-certificates wget binutils \
               libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
               libffi-dev liblzma-dev tk-dev tcl-dev uuid-dev libgdbm-dev libncursesw5-dev
             PYVER=3.11.13
@@ -157,7 +159,7 @@ jobs:
           else
             apt-get update
             apt-get install -y --no-install-recommends \
-              git ca-certificates binutils \
+              bash git ca-certificates binutils \
               python3 python3-tk python3-pip python3-venv
             # Debian 的 python3 自己不链 libpython。共享库在单独的 libpython3.X 包里，
             # PyInstaller 找不到 libpython3.13.so.1.0 就会停。
