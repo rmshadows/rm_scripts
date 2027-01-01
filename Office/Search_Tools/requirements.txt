@@ -1,0 +1,6 @@
+# 文档搜索窗口
+# python-docx、openpyxl、pypdf 已在 Office/requirements.txt
+python-docx
+openpyxl
+pypdf
+tkinterdnd2

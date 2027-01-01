@@ -144,17 +144,28 @@ jobs:
             wget -q "https://www.python.org/ftp/python/${PYVER}/Python-${PYVER}.tar.xz"
             tar xf "Python-${PYVER}.tar.xz"
             cd "Python-${PYVER}"
-            ./configure --prefix=/opt/py --with-ensurepip=install
+            # PyInstaller 要把 libpython 打进单文件。默认编译不生成共享库。
+            ./configure --prefix=/opt/py --enable-shared --with-ensurepip=install
             make -j"$(nproc)"
             make install
+            echo /opt/py/lib >/etc/ld.so.conf.d/opt-py.conf
+            ldconfig
             /opt/py/bin/python3 -c "import ssl, tkinter; print('python', __import__('sys').version.split()[0], 'tk', tkinter.TkVersion)"
+            ls /opt/py/lib/libpython*.so*
             echo "PY=/opt/py/bin/python3" >> "$GITHUB_ENV"
+            echo "LD_LIBRARY_PATH=/opt/py/lib" >> "$GITHUB_ENV"
           else
             apt-get update
             apt-get install -y --no-install-recommends \
               git ca-certificates binutils \
               python3 python3-tk python3-pip python3-venv
+            # Debian 的 python3 自己不链 libpython。共享库在单独的 libpython3.X 包里，
+            # PyInstaller 找不到 libpython3.13.so.1.0 就会停。
+            pyver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+            apt-get install -y --no-install-recommends "libpython${pyver}"
             python3 -m venv --system-site-packages /tmp/py
+            python3 -c 'import sysconfig; print("INSTSONAME", sysconfig.get_config_var("INSTSONAME"))'
+            ls /usr/lib/*/libpython*.so*
             echo "PY=/tmp/py/bin/python" >> "$GITHUB_ENV"
           fi
 
