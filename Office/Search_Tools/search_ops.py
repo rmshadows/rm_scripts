@@ -54,6 +54,9 @@ class Condition:
     op: str
     text: str
     where: str = "both"
+    open: bool = False
+    close: bool = False
+    join: str = "and"
     # op: must = 全部都有（和），any = 任一即可（或），must_not = 不要出现
 
 
@@ -410,10 +413,16 @@ def normalize_conditions(
             text = item.text.strip()
             op = item.op
             where = item.where
+            opened = bool(item.open)
+            closed = bool(item.close)
+            join = item.join
         elif isinstance(item, dict):
             text = str(item.get("text") or "").strip()
             op = str(item.get("op") or "must")
             where = str(item.get("where") or "both")
+            opened = bool(item.get("open"))
+            closed = bool(item.get("close"))
+            join = str(item.get("join") or "and")
         else:
             continue
         if not text:
@@ -422,7 +431,9 @@ def normalize_conditions(
             op = "must"
         if where not in {"name", "content", "both"}:
             where = "both"
-        found.append(Condition(op, text, where))
+        if join not in {"and", "or"}:
+            join = "and"
+        found.append(Condition(op, text, where, opened, closed, join))
     if blacklist.strip():
         found.append(Condition("must_not", blacklist, "name"))
     if exclude.strip():
@@ -435,42 +446,145 @@ def _condition_patterns(
     case_sensitive: bool,
     regex: bool,
     whole_word: bool,
-) -> list[tuple[Condition, list[re.Pattern[str]]]]:
+) -> list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]]:
     compiled = []
     for item in conditions:
-        compiled.append((item, _compile_words(item.text, case_sensitive, regex, whole_word)))
+        expr = None
+        if not regex:
+            expr = parse_bool_query(item.text)
+        if expr is not None:
+            compile_bool(expr, case_sensitive, whole_word)
+            terms = positive_terms(expr) or [item.text]
+            patterns = [_compile(term, case_sensitive, False, whole_word) for term in terms]
+        else:
+            patterns = _compile_words(item.text, case_sensitive, regex, whole_word)
+        compiled.append((item, patterns, expr))
     return compiled
 
 
-def _passes_name(path: Path, root: Path, compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
-    hay = _name_haystack(path, root)
-    for item, patterns in compiled:
-        if item.where == "content" or not patterns:
-            continue
-        if item.op == "must" and not _has_all(hay, patterns):
-            return False
-        if item.op == "any" and not _has_any(hay, patterns):
-            return False
-        if item.op == "must_not" and _has_any(hay, patterns):
-            return False
+def _row_matches(item: Condition, patterns: list[re.Pattern[str]], expr: Optional[BoolNode], hay: str) -> bool:
+    if expr is not None:
+        ok = eval_bool(expr, hay)
+        return (not ok) if item.op == "must_not" else ok
+    if not patterns:
+        return True
+    if item.op == "must":
+        return _has_all(hay, patterns)
+    if item.op == "any":
+        return _has_any(hay, patterns)
+    if item.op == "must_not":
+        return not _has_any(hay, patterns)
     return True
 
 
-def _passes_content(text: str, compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
-    for item, patterns in compiled:
-        if item.where == "name" or not patterns:
-            continue
-        if item.op == "must" and not _has_all(text, patterns):
-            return False
-        if item.op == "any" and not _has_any(text, patterns):
-            return False
-        if item.op == "must_not" and _has_any(text, patterns):
-            return False
-    return True
+def _row_passes(
+    path: Path,
+    root: Path,
+    text: Optional[str],
+    item: Condition,
+    patterns: list[re.Pattern[str]],
+    expr: Optional[BoolNode],
+) -> bool:
+    name_ok = _row_matches(item, patterns, expr, _name_haystack(path, root))
+    if item.where == "name" or text is None:
+        return True if item.where == "content" and text is None else name_ok
+    content_ok = _row_matches(item, patterns, expr, text)
+    if item.where == "content":
+        return content_ok
+    return name_ok and content_ok
 
 
-def _needs_content(compiled: list[tuple[Condition, list[re.Pattern[str]]]]) -> bool:
-    return any(item.where in {"content", "both"} and patterns for item, patterns in compiled)
+def _has_group_logic(compiled: list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]]) -> bool:
+    return any(item.open or item.close or item.join == "or" or expr is not None for item, _patterns, expr in compiled)
+
+
+def _eval_group(matches: list[bool], items: list[Condition]) -> bool:
+    if not items:
+        return True
+    if not any(item.open or item.close or item.join == "or" for item in items):
+        return all(matches)
+    tokens: list[str] = []
+    for index, item in enumerate(items):
+        if index:
+            tokens.append(item.join if item.join in {"and", "or"} else "and")
+        if item.open:
+            tokens.append("(")
+        tokens.append(f"#{index}")
+        if item.close:
+            tokens.append(")")
+
+    class Parser:
+        def __init__(self) -> None:
+            self.pos = 0
+
+        def peek(self) -> str:
+            return tokens[self.pos] if self.pos < len(tokens) else ""
+
+        def parse_or(self) -> bool:
+            value = self.parse_and()
+            while self.peek() == "or":
+                self.pos += 1
+                right = self.parse_and()
+                value = value or right
+            return value
+
+        def parse_and(self) -> bool:
+            value = self.parse_primary()
+            while self.peek() == "and":
+                self.pos += 1
+                right = self.parse_primary()
+                value = value and right
+            return value
+
+        def parse_primary(self) -> bool:
+            token = self.peek()
+            if token == "(":
+                self.pos += 1
+                value = self.parse_or()
+                if self.peek() != ")":
+                    raise ValueError("条件括号没有配对")
+                self.pos += 1
+                return value
+            if token.startswith("#"):
+                self.pos += 1
+                return matches[int(token[1:])]
+            raise ValueError("条件括号没有配对")
+
+    parser = Parser()
+    value = parser.parse_or()
+    if parser.peek():
+        raise ValueError("条件括号没有配对")
+    return value
+
+
+def _passes_conditions(
+    path: Path,
+    root: Path,
+    text: Optional[str],
+    compiled: list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]],
+) -> bool:
+    if not compiled:
+        return True
+    items = [item for item, _patterns, _expr in compiled]
+    matches = [_row_passes(path, root, text, item, patterns, expr) for item, patterns, expr in compiled]
+    return _eval_group(matches, items)
+
+
+def _passes_name(path: Path, root: Path, compiled: list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]]) -> bool:
+    if _has_group_logic(compiled):
+        return True
+    return _passes_conditions(path, root, None, compiled)
+
+
+def _passes_content(text: str, compiled: list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]]) -> bool:
+    return all(
+        True if item.where == "name" else _row_matches(item, patterns, expr, text)
+        for item, patterns, expr in compiled
+    )
+
+
+def _needs_content(compiled: list[tuple[Condition, list[re.Pattern[str]], Optional[BoolNode]]]) -> bool:
+    return any(item.where in {"content", "both"} and (patterns or expr is not None) for item, patterns, expr in compiled)
 
 
 def _snippet(text: str, match: re.Match[str]) -> str:
@@ -589,8 +703,166 @@ def query_patterns(query: str, case_sensitive: bool, regex: bool, whole_word: bo
         return []
     if regex:
         return [_compile(query, case_sensitive, True, whole_word)]
-    words = _split_words(query) or [query]
+    words = highlight_terms(query) or [query]
     return [_compile(word, case_sensitive, False, whole_word) for word in words]
+
+
+BOOL_OR = {"or", "或"}
+BOOL_AND = {"and", "和", "与"}
+BOOL_NOT = {"not", "非"}
+
+
+@dataclass
+class BoolNode:
+    kind: str
+    value: str = ""
+    pattern: Optional[re.Pattern[str]] = None
+    children: list = field(default_factory=list)
+
+
+def _tokenize_bool(query: str) -> list[str]:
+    text = (query or "").replace("（", "(").replace("）", ")")
+    text = re.sub(r"([()])", r" \1 ", text)
+    return [part for part in text.split() if part]
+
+
+def _bool_op(token: str) -> str:
+    low = token.lower()
+    if low in BOOL_OR or token in BOOL_OR:
+        return "or"
+    if low in BOOL_AND or token in BOOL_AND:
+        return "and"
+    if low in BOOL_NOT or token in BOOL_NOT:
+        return "not"
+    return ""
+
+
+def looks_like_bool(query: str) -> bool:
+    tokens = _tokenize_bool(query)
+    return any(token in {"(", ")"} or _bool_op(token) for token in tokens)
+
+
+class _BoolParser:
+    def __init__(self, tokens: list[str]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self) -> str:
+        if self.pos >= len(self.tokens):
+            return ""
+        return self.tokens[self.pos]
+
+    def parse(self) -> BoolNode:
+        node = self.parse_or()
+        if self.peek():
+            raise ValueError("表达式无效")
+        return node
+
+    def parse_or(self) -> BoolNode:
+        node = self.parse_and()
+        while _bool_op(self.peek()) == "or":
+            self.pos += 1
+            node = BoolNode("or", children=[node, self.parse_and()])
+        return node
+
+    def parse_and(self) -> BoolNode:
+        node = self.parse_not()
+        while True:
+            if _bool_op(self.peek()) == "and":
+                self.pos += 1
+                node = BoolNode("and", children=[node, self.parse_not()])
+                continue
+            nxt = self.peek()
+            if nxt and nxt != ")" and _bool_op(nxt) not in {"or", "and"}:
+                node = BoolNode("and", children=[node, self.parse_not()])
+                continue
+            break
+        return node
+
+    def parse_not(self) -> BoolNode:
+        if _bool_op(self.peek()) == "not":
+            self.pos += 1
+            return BoolNode("not", children=[self.parse_not()])
+        return self.parse_primary()
+
+    def parse_primary(self) -> BoolNode:
+        token = self.peek()
+        if token == "(":
+            self.pos += 1
+            node = self.parse_or()
+            if self.peek() != ")":
+                raise ValueError("括号没有配对")
+            self.pos += 1
+            return node
+        if not token or token == ")" or _bool_op(token):
+            raise ValueError("表达式无效")
+        self.pos += 1
+        return BoolNode("term", value=token)
+
+
+def parse_bool_query(query: str) -> Optional[BoolNode]:
+    query = (query or "").strip()
+    if not query or not looks_like_bool(query):
+        return None
+    return _BoolParser(_tokenize_bool(query)).parse()
+
+
+def positive_terms(node: BoolNode) -> list[str]:
+    found: list[str] = []
+
+    def walk(item: BoolNode, negated: bool) -> None:
+        if item.kind == "not":
+            walk(item.children[0], True)
+            return
+        if item.kind == "term":
+            if not negated and item.value not in found:
+                found.append(item.value)
+            return
+        for child in item.children:
+            walk(child, negated)
+
+    walk(node, False)
+    return found
+
+
+def highlight_terms(query: str) -> list[str]:
+    query = (query or "").strip()
+    if not query:
+        return []
+    try:
+        node = parse_bool_query(query)
+    except ValueError:
+        node = None
+    if node is not None:
+        return positive_terms(node)
+    return _split_words(query) or [query]
+
+
+def compile_bool(node: BoolNode, case_sensitive: bool, whole_word: bool) -> None:
+    if node.kind == "term":
+        node.pattern = _compile(node.value, case_sensitive, False, whole_word)
+    for child in node.children:
+        compile_bool(child, case_sensitive, whole_word)
+
+
+def eval_bool(node: BoolNode, text: str) -> bool:
+    if node.kind == "term":
+        return bool(node.pattern and node.pattern.search(text))
+    if node.kind == "not":
+        return not eval_bool(node.children[0], text)
+    if node.kind == "and":
+        return all(eval_bool(child, text) for child in node.children)
+    if node.kind == "or":
+        return any(eval_bool(child, text) for child in node.children)
+    return False
+
+
+def _search_names_expr(files: list[Path], node: BoolNode) -> list[Hit]:
+    hits = []
+    for path in files:
+        if eval_bool(node, path.name):
+            hits.append(Hit(str(path), "name", path.name, 0))
+    return hits
 
 
 def _search_names(files: list[Path], patterns: list[re.Pattern[str]], require_all: bool = True) -> list[Hit]:
@@ -676,8 +948,6 @@ def search(
 ) -> SearchResult:
     result = SearchResult()
     query = query.strip()
-    if not query:
-        return result
     base = Path(root).expanduser()
     if not base.exists():
         result.skipped.append(f"目录不存在：{base}")
@@ -688,15 +958,41 @@ def search(
     elif scope == "content":
         kinds.discard("name")
     context = max(0, int(context or 0))
+    expr = None
+    conditions_only = not query
     try:
-        patterns = query_patterns(query, case_sensitive, regex, whole_word)
-        pattern = patterns[0]
         compiled = _condition_patterns(
             normalize_conditions(conditions, exclude, blacklist),
             case_sensitive,
             regex,
             whole_word,
         )
+        if compiled:
+            _eval_group([True] * len(compiled), [item for item, _patterns, _expr in compiled])
+        if conditions_only:
+            patterns = []
+            for item, pats, _expr in compiled:
+                if item.op != "must_not":
+                    patterns.extend(pats)
+            if not patterns:
+                return result
+        else:
+            if not regex:
+                expr = parse_bool_query(query)
+            if expr is not None:
+                compile_bool(expr, case_sensitive, whole_word)
+                terms = positive_terms(expr)
+                if not terms:
+                    result.skipped.append("表达式里至少要有一个要找的词")
+                    return result
+                patterns = [_compile(term, case_sensitive, False, whole_word) for term in terms]
+            else:
+                patterns = query_patterns(query, case_sensitive, regex, whole_word)
+        if not patterns:
+            return result
+    except ValueError as exc:
+        result.skipped.append(str(exc) if str(exc) else "表达式无效")
+        return result
     except re.error as exc:
         result.skipped.append(f"正则无效：{exc}")
         return result
@@ -709,13 +1005,22 @@ def search(
     ]
     result.scanned = len(files)
     need_content = _needs_content(compiled)
-    require_all = not query_any
+    require_all = False if expr is not None or conditions_only else (not query_any)
     if "name" in kinds:
-        for hit in _search_names(files, patterns, require_all):
-            if need_content:
-                text = _file_text(Path(hit.path))
-                if not _passes_content(text, compiled):
+        if conditions_only:
+            name_hits = []
+            for path in files:
+                hay = path.name
+                if scope != "name" and patterns and not any(pattern.search(hay) for pattern in patterns):
                     continue
+                name_hits.append(Hit(str(path), "name", path.name, 0))
+        else:
+            name_hits = _search_names_expr(files, expr) if expr is not None else _search_names(files, patterns, require_all)
+        for hit in name_hits:
+            path = Path(hit.path)
+            text = _file_text(path) if need_content else None
+            if not _passes_conditions(path, root_dir, text, compiled):
+                continue
             result.hits.append(hit)
 
     text_files = [path for path in files if _wanted(path, kinds, exts) == "text"]
@@ -725,6 +1030,8 @@ def search(
         and context <= 0
         and len(patterns) == 1
         and require_all
+        and expr is None
+        and not conditions_only
     )
     rg = find_rg() if use_rg else ""
     used_rg = False
@@ -766,9 +1073,15 @@ def search(
                 return [], f"{path.name}：{reason}", False
             if kind == "pdf" and not text.strip():
                 return [], "", True
-        if not _passes_content(text, compiled):
+        if not _passes_conditions(path, root_dir, text, compiled):
             return [], "", False
-        return _match_patterns(path, text, patterns, kind, per_file, context, require_all), "", False
+        if expr is not None and not eval_bool(expr, text):
+            return [], "", False
+        hits = _match_patterns(path, text, patterns, kind, per_file, context, require_all)
+        if conditions_only and not hits:
+            first = next((line.strip() for line in text.splitlines() if line.strip()), path.name)
+            hits = [Hit(str(path), kind, first, 1)]
+        return hits, "", False
 
     if todo:
         with ThreadPoolExecutor(max_workers=workers) as pool:

@@ -66,6 +66,8 @@ def _linux_tk_looks_limited() -> bool:
 
 def ensure_modern_tk() -> None:
     """conda 自带的 Tk 常常没有 Xft，中文字会变成又小又糊的点阵字。"""
+    if getattr(sys, "frozen", False):
+        return
     if os.environ.get("SEARCHTOOLS_TK_REEXEC") == "1":
         return
     if not sys.platform.startswith("linux"):
@@ -96,7 +98,11 @@ _add_venv_site()
 import search_ops
 
 APP_TITLE = "文档搜索"
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.10"
+QUERY_MODE_TIP = (
+    "多个词时：全部都有 (and) 表示每个词都要出现；任一即可 (or) 表示出现其中一个就算。\n"
+    "只输入一个词时，选哪一项结果都一样。打开高级后，这里会禁用，关系改在高级条件里选。"
+)
 SHORTCUT_HINT = "回车搜索，Ctrl+F 定位关键字，Ctrl+O 选文件夹，Ctrl+E 打开所在文件夹，Ctrl+S 导出，Ctrl+L 清空，Esc 停止，Ctrl+加/减/0 缩放，F1 关于"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html"
@@ -160,9 +166,10 @@ DISPLAYS = (
     ("3", "上下 3 行"),
     ("5", "上下 5 行"),
 )
-COND_OPS = (("must", "还要出现"), ("any", "出现任一"), ("must_not", "不要出现"))
+COND_OPS = (("must", "还要出现 (and)"), ("any", "出现任一 (or)"), ("must_not", "不要出现 (not)"))
 COND_WHERES = (("name", "文件名"), ("content", "内容"), ("both", "文件名或内容"))
-QUERY_MODES = (("all", "全部都有"), ("any", "任一即可"))
+COND_JOINS = (("and", "和 (and)"), ("or", "或 (or)"))
+QUERY_MODES = (("all", "全部都有 (and)"), ("any", "任一即可 (or)"))
 LEVEL_TAGS = ("hit", "hit2", "hit3", "hit4", "hit5", "hit6", "hit7", "hit8", "hit9", "hit10", "hit11", "hit12")
 
 try:
@@ -365,6 +372,206 @@ def make_radio_image(size: int, checked: bool) -> tk.PhotoImage:
     return img
 
 
+def app_resource(name: str) -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", HERE)) / name
+    return HERE / name
+
+
+def _linux_client_id(root) -> int:
+    try:
+        frame = str(root.wm_frame())
+        out = subprocess.check_output(["xprop", "-id", frame, "_MUTTER_FRAME_FOR"], text=True, stderr=subprocess.DEVNULL)
+        if "window id #" in out:
+            return int(out.split("#", 1)[1].strip(), 16)
+        return int(frame, 16)
+    except Exception:
+        return int(root.winfo_id())
+
+
+def _image_pixels(image) -> list[tuple[int, int, int, int]]:
+    getter = getattr(image, "get_flattened_data", None)
+    data = getter() if callable(getter) else image.getdata()
+    if data and isinstance(data[0], (tuple, list)):
+        return [tuple(item) for item in data]
+    return [tuple(data[index : index + 4]) for index in range(0, len(data), 4)]
+
+
+def _icon_pixels(png: Path) -> tuple[int, int, list[int]]:
+    try:
+        from PIL import Image
+
+        image = Image.open(png).convert("RGBA")
+        image.thumbnail((128, 128))
+        width, height = image.size
+        pixels = [width, height]
+        for red, green, blue, alpha in _image_pixels(image):
+            pixels.append((alpha << 24) | (red << 16) | (green << 8) | blue)
+        return width, height, pixels
+    except Exception:
+        photo = tk.PhotoImage(file=str(png))
+        width, height = photo.width(), photo.height()
+        pixels = [width, height]
+        for y in range(height):
+            for x in range(width):
+                red, green, blue = photo.get(x, y)
+                pixels.append((255 << 24) | (red << 16) | (green << 8) | blue)
+        return width, height, pixels
+
+
+def _set_linux_icon(root, png: Path) -> None:
+    if not sys.platform.startswith("linux") or not png.is_file():
+        return
+    try:
+        import ctypes
+        import ctypes.util
+
+        _width, _height, pixels = _icon_pixels(png)
+        lib_name = ctypes.util.find_library("X11")
+        if not lib_name:
+            return
+        lib = ctypes.cdll.LoadLibrary(lib_name)
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        display = lib.XOpenDisplay(None)
+        if not display:
+            return
+        window = _linux_client_id(root)
+        atom = lib.XInternAtom(display, b"_NET_WM_ICON", False)
+        cardinal = lib.XInternAtom(display, b"CARDINAL", False)
+        data = (ctypes.c_ulong * len(pixels))(*pixels)
+        lib.XChangeProperty(display, window, atom, cardinal, 32, 0, data, len(pixels))
+        lib.XFlush(display)
+        lib.XCloseDisplay(display)
+    except Exception:
+        pass
+
+
+def apply_app_icon(root) -> None:
+    png = app_resource("search_tools.png")
+    ico = app_resource("search_tools.ico")
+    try:
+        image = tk.PhotoImage(file=str(png))
+        root.iconphoto(True, image)
+        root._app_icon = image
+    except Exception:
+        pass
+    if sys.platform.startswith("win") and ico.is_file():
+        try:
+            root.iconbitmap(str(ico))
+        except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        root.after_idle(lambda: _set_linux_icon(root, png))
+
+
+def load_header_icon(root, size: int):
+    png = app_resource("search_tools.png")
+    if not png.is_file():
+        return None
+    try:
+        image = tk.PhotoImage(file=str(png))
+    except Exception:
+        return None
+    factor = max(1, round(image.width() / max(size, 1)))
+    if factor > 1:
+        image = image.subsample(factor, factor)
+    root._header_icon = image
+    return image
+
+
+class HoverTip:
+    def __init__(self, widget, text: str, delay: int = 400) -> None:
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self._job = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None) -> None:
+        self._cancel()
+        self._job = self.widget.after(self.delay, self._show)
+
+    def _cancel(self) -> None:
+        if self._job is not None:
+            try:
+                self.widget.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+
+    def _show(self) -> None:
+        self._job = None
+        if self._tip is not None or not self.widget.winfo_ismapped():
+            return
+        tip = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        tip.attributes("-topmost", True)
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        tip.geometry(f"+{x}+{y}")
+        tk.Label(
+            tip,
+            text=self.text,
+            justify=tk.LEFT,
+            bg="#111827",
+            fg="#ffffff",
+            padx=8,
+            pady=6,
+            wraplength=320,
+        ).pack()
+        self._tip = tip
+
+    def _hide(self, _event=None) -> None:
+        self._cancel()
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
+class FlowBar(ttk.Frame):
+    """窗口变窄时，把这一行的控件折到下一行。"""
+
+    def __init__(self, master, gap: int = 6, **kwargs):
+        super().__init__(master, **kwargs)
+        self._gap = gap
+        self._items: list[tuple[tk.Widget, int]] = []
+        self.bind("<Configure>", self._reflow)
+        self.bind("<Map>", self._reflow)
+
+    def add(self, widget: tk.Widget, gap: int | None = None) -> tk.Widget:
+        self._items.append((widget, self._gap if gap is None else gap))
+        widget.place(x=0, y=0)
+        self.after_idle(self._reflow)
+        return widget
+
+    def _reflow(self, _event=None) -> None:
+        width = self.winfo_width()
+        if width <= 1:
+            width = max(self.winfo_reqwidth(), self.master.winfo_width(), 1)
+        x = 0
+        y = 0
+        row_h = 0
+        for widget, gap in self._items:
+            if not widget.winfo_exists():
+                continue
+            widget.update_idletasks()
+            item_w = widget.winfo_reqwidth()
+            item_h = widget.winfo_reqheight()
+            if x > 0 and x + item_w > width:
+                x = 0
+                y += row_h + self._gap
+                row_h = 0
+            widget.place(x=x, y=y)
+            x += item_w + gap
+            row_h = max(row_h, item_h)
+        need_h = max(y + row_h, 1)
+        if abs(int(self.cget("height") or 0) - need_h) > 1 or abs(self.winfo_reqheight() - need_h) > 1:
+            self.configure(height=need_h)
+
+
 def open_path(path: str) -> None:
     if sys.platform == "win32":
         os.startfile(path)  # type: ignore[attr-defined]
@@ -392,6 +599,7 @@ class SearchGui(_TkBase):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
+        apply_app_icon(self)
         self.user_zoom = load_user_zoom()
         self.system_dpi = read_system_dpi(self)
         self.font_family = pick_font_family(self)
@@ -407,8 +615,8 @@ class SearchGui(_TkBase):
         self.scope = tk.StringVar(value=scope if scope in {"all", "name", "content"} else "all")
         saved_conditions = saved.get("conditions") if remember else None
         self._condition_data = saved_conditions if isinstance(saved_conditions, list) and saved_conditions else [
-            {"op": "must", "text": "", "where": "content"},
-            {"op": "must_not", "text": "", "where": "name"},
+            {"op": "must", "text": "", "where": "content", "open": False, "close": False, "join": "and"},
+            {"op": "must_not", "text": "", "where": "name", "open": False, "close": False, "join": "and"},
         ]
         self._condition_vars: list[dict] = []
         display = str(saved.get("display") or "0") if remember else "0"
@@ -440,6 +648,7 @@ class SearchGui(_TkBase):
         self._fit_window()
         self._enable_drop()
         self.query.trace_add("write", self._on_query_changed)
+        self.bind("<Configure>", self._on_window_configure, add="+")
         self.bind("<Return>", lambda _event: self.start_search())
         self.bind("<Escape>", lambda _event: self.stop_search())
         self.bind_all("<Control-Return>", lambda _event: self.start_search())
@@ -583,7 +792,7 @@ class SearchGui(_TkBase):
         sh = self.winfo_screenheight()
         width = min(max(self._px(1080), int(sw * 0.62)), sw - self._px(48))
         height = min(max(self._px(740), int(sh * 0.74)), sh - self._px(72))
-        self.minsize(self._px(860), self._px(560))
+        self.minsize(self._px(640), self._px(640))
         x = max(0, (sw - width) // 2)
         y = max(0, (sh - height) // 3)
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -602,7 +811,7 @@ class SearchGui(_TkBase):
         self.user_zoom = zoom
         save_gui_config(zoom=zoom)
         self._apply_metrics()
-        self.minsize(self._px(860), self._px(560))
+        self.minsize(self._px(640), self._px(640))
         self._build()
         self.geometry(geometry)
         self._fit_window()
@@ -613,13 +822,25 @@ class SearchGui(_TkBase):
 
     def _fit_window(self) -> None:
         self.update_idletasks()
+        self._wrap_hints()
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        need_w = min(max(self.winfo_reqwidth(), self._px(860)), sw - self._px(24))
-        need_h = min(max(self.winfo_reqheight(), self._px(560)), sh - self._px(48))
-        self.minsize(min(need_w, sw - self._px(24)), min(self._px(420), sh - self._px(48)))
-        width = max(self.winfo_width(), need_w)
-        height = max(self.winfo_height(), need_h)
+        self.minsize(min(self._px(640), sw - self._px(24)), min(self._px(640), sh - self._px(48)))
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width < self._px(640):
+            width = self._px(640)
+        if height < self._px(640):
+            height = self._px(640)
+        body = getattr(self, "body", None)
+        if body is not None and body.winfo_ismapped():
+            min_body = self._px(160)
+            if body.winfo_height() < min_body:
+                height = min(height + (min_body - body.winfo_height()) + self._px(8), sh - self._px(40))
+        if self._advanced_open and hasattr(self, "advanced") and self.advanced.winfo_ismapped():
+            missing = self.advanced.winfo_reqheight() - self.advanced.winfo_height()
+            if missing > 4:
+                height = min(height + missing + self._px(8), sh - self._px(40))
         width = min(width, sw - self._px(16))
         height = min(height, sh - self._px(40))
         x = max(0, self.winfo_x())
@@ -629,6 +850,17 @@ class SearchGui(_TkBase):
         if y + height > sh:
             y = max(0, sh - height)
         self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _on_window_configure(self, event) -> None:
+        if event.widget is self:
+            self._wrap_hints()
+
+    def _wrap_hints(self) -> None:
+        width = max(self.winfo_width() - self._px(40), self._px(200))
+        if hasattr(self, "shortcut_label"):
+            self.shortcut_label.configure(wraplength=width)
+        if hasattr(self, "adv_hint"):
+            self.adv_hint.configure(wraplength=width)
 
     def _on_ctrl_wheel(self, event) -> None:
         if event.delta > 0:
@@ -650,6 +882,9 @@ class SearchGui(_TkBase):
                 "op": self._pair_key(item["op"].get(), COND_OPS),
                 "text": item["text"].get(),
                 "where": self._pair_key(item["where"].get(), COND_WHERES),
+                "open": bool(item["open"].get()),
+                "close": bool(item["close"].get()),
+                "join": self._pair_key(item["join"].get(), COND_JOINS) if item.get("join") is not None else "and",
             }
             for item in self._condition_vars
         ]
@@ -660,28 +895,54 @@ class SearchGui(_TkBase):
         self._condition_vars = []
         for data in self._condition_data:
             self._append_condition_widgets(data)
+        self._refresh_legend()
 
     def _append_condition_widgets(self, data: dict) -> None:
-        row = ttk.Frame(self.cond_box)
+        row = FlowBar(self.cond_box, gap=self._px(6))
         row.pack(fill=tk.X, pady=self._px(2))
         op = tk.StringVar(value=data.get("op") or "must")
         text = tk.StringVar(value=data.get("text") or "")
         where = tk.StringVar(value=data.get("where") or "content")
-        op_box = ttk.Combobox(row, textvariable=op, values=[label for _key, label in COND_OPS], state="readonly", width=10)
+        opened = tk.BooleanVar(value=bool(data.get("open")))
+        closed = tk.BooleanVar(value=bool(data.get("close")))
+        join = tk.StringVar(value=data.get("join") or "and")
+        op_box = ttk.Combobox(row, textvariable=op, values=[label for _key, label in COND_OPS], state="readonly", width=16)
         where_box = ttk.Combobox(row, textvariable=where, values=[label for _key, label in COND_WHERES], state="readonly", width=12)
+        join_box = None
         self._sync_combo(op_box, op, COND_OPS)
         self._sync_combo(where_box, where, COND_WHERES)
-        swatch = tk.Frame(row, width=self._px(14), height=self._px(14), bg=COLORS["line"], highlightthickness=0)
-        swatch.pack(side=tk.LEFT, padx=(0, self._px(6)))
-        swatch.pack_propagate(False)
-        op_box.pack(side=tk.LEFT)
-        ttk.Entry(row, textvariable=text).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(6))
-        where_box.pack(side=tk.LEFT)
         index = len(self._condition_vars)
-        ttk.Button(row, text="删除", command=lambda i=index: self._remove_condition_row(i)).pack(side=tk.LEFT, padx=(self._px(6), 0))
-        text.trace_add("write", lambda *_args: self._refresh_legend())
+        if index:
+            join_box = ttk.Combobox(row, textvariable=join, values=[label for _key, label in COND_JOINS], state="readonly", width=10)
+            self._sync_combo(join_box, join, COND_JOINS)
+            row.add(join_box)
+        row.add(ttk.Checkbutton(row, text="(", variable=opened), gap=self._px(4))
+        swatch = tk.Frame(row, width=self._px(14), height=self._px(14), bg=COLORS["line"], highlightthickness=0)
+        swatch.pack_propagate(False)
+        row.add(swatch)
+        row.add(op_box)
+        entry = ttk.Entry(row, textvariable=text, width=24)
+        row.add(entry)
+        row.add(where_box)
+        row.add(ttk.Checkbutton(row, text=")", variable=closed))
+        row.add(ttk.Button(row, text="删除", command=lambda i=index: self._remove_condition_row(i)))
+        text.trace_add("write", lambda *_args: self._on_condition_changed())
         op.trace_add("write", lambda *_args: self._refresh_legend())
-        self._condition_vars.append({"op": op, "text": text, "where": where, "op_box": op_box, "where_box": where_box, "swatch": swatch})
+        self._condition_vars.append(
+            {
+                "op": op,
+                "text": text,
+                "where": where,
+                "open": opened,
+                "close": closed,
+                "join": join,
+                "op_box": op_box,
+                "where_box": where_box,
+                "join_box": join_box,
+                "swatch": swatch,
+                "entry": entry,
+            }
+        )
 
     def _sync_combo(self, box: ttk.Combobox, var: tk.StringVar, pairs: tuple) -> None:
         labels = {key: label for key, label in pairs}
@@ -700,7 +961,7 @@ class SearchGui(_TkBase):
 
     def _add_condition_row(self) -> None:
         self._save_conditions()
-        self._condition_data.append({"op": "must", "text": "", "where": "content"})
+        self._condition_data.append({"op": "must", "text": "", "where": "content", "open": False, "close": False, "join": "and"})
         self._rebuild_condition_rows()
 
     def _remove_condition_row(self, index: int) -> None:
@@ -708,7 +969,7 @@ class SearchGui(_TkBase):
         if 0 <= index < len(self._condition_data):
             del self._condition_data[index]
         if not self._condition_data:
-            self._condition_data = [{"op": "must", "text": "", "where": "content"}]
+            self._condition_data = [{"op": "must", "text": "", "where": "content", "open": False, "close": False, "join": "and"}]
         self._rebuild_condition_rows()
 
     def _conditions_payload(self) -> list[dict]:
@@ -723,6 +984,9 @@ class SearchGui(_TkBase):
                     "op": item.get("op") if item.get("op") in {"must", "any", "must_not"} else "must",
                     "text": text,
                     "where": item.get("where") if item.get("where") in {"name", "content", "both"} else "both",
+                    "open": bool(item.get("open")),
+                    "close": bool(item.get("close")),
+                    "join": item.get("join") if item.get("join") in {"and", "or"} else "and",
                 }
             )
         return payload
@@ -734,6 +998,9 @@ class SearchGui(_TkBase):
 
         header = ttk.Frame(self)
         header.pack(fill=tk.X, padx=self._px(16), pady=(self._px(12), self._px(4)))
+        icon = load_header_icon(self, self._px(22))
+        if icon is not None:
+            tk.Label(header, image=icon, bg=COLORS["bg"]).pack(side=tk.LEFT, padx=(0, self._px(8)))
         ttk.Label(header, text=APP_TITLE).pack(side=tk.LEFT)
         ttk.Label(header, text=APP_VERSION, style="Muted.TLabel").pack(side=tk.LEFT, padx=(self._px(8), 0))
         zoom_bar = ttk.Frame(header)
@@ -748,18 +1015,22 @@ class SearchGui(_TkBase):
         top = ttk.Frame(self)
         top.pack(fill=tk.X, padx=self._px(16), pady=(self._px(6), self._px(4)))
         self.query_entry = ttk.Entry(top, textvariable=self.query, font=self.ui_font)
-        self.query_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=self._px(4))
-        self.query_mode_box = ttk.Combobox(top, textvariable=self.query_mode, values=[label for _key, label in QUERY_MODES], state="readonly", width=8)
+        self.query_entry.pack(fill=tk.X, ipady=self._px(4))
+        actions_top = FlowBar(top, gap=self._px(6))
+        actions_top.pack(fill=tk.X, pady=(self._px(6), 0))
+        self.query_mode_box = ttk.Combobox(actions_top, textvariable=self.query_mode, values=[label for _key, label in QUERY_MODES], state="readonly", width=16)
         self._sync_combo(self.query_mode_box, self.query_mode, QUERY_MODES)
-        self.query_mode_box.pack(side=tk.LEFT, padx=(self._px(8), 0))
+        actions_top.add(self.query_mode_box)
         self.query_mode_box.bind("<<ComboboxSelected>>", self._on_query_mode_changed, add="+")
-        ttk.Button(top, text="搜索", command=self.start_search).pack(side=tk.LEFT, padx=(self._px(8), 0))
-        ttk.Button(top, text="停止", command=self.stop_search).pack(side=tk.LEFT, padx=(self._px(6), 0))
-        ttk.Button(top, text="清空", command=self.clear_search).pack(side=tk.LEFT, padx=(self._px(6), 0))
-        ttk.Button(top, text="高级", command=self.toggle_advanced).pack(side=tk.LEFT, padx=(self._px(6), 0))
-        ttk.Button(top, text="转成 txt", command=self.start_convert).pack(side=tk.LEFT, padx=(self._px(6), 0))
+        self._query_mode_tip = HoverTip(self.query_mode_box, QUERY_MODE_TIP)
+        actions_top.add(ttk.Button(actions_top, text="搜索", command=self.start_search))
+        actions_top.add(ttk.Button(actions_top, text="停止", command=self.stop_search))
+        actions_top.add(ttk.Button(actions_top, text="清空", command=self.clear_search))
+        self.advanced_btn = ttk.Button(actions_top, text="收起" if self._advanced_open else "高级", command=self.toggle_advanced)
+        actions_top.add(self.advanced_btn)
+        actions_top.add(ttk.Button(actions_top, text="转成 txt", command=self.start_convert))
 
-        self.legend = ttk.Frame(self)
+        self.legend = FlowBar(self, gap=self._px(6))
         self.legend.pack(fill=tk.X, padx=self._px(16), pady=(0, self._px(2)))
 
         row = ttk.Frame(self)
@@ -768,37 +1039,52 @@ class SearchGui(_TkBase):
         ttk.Entry(row, textvariable=self.folder).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(8))
         ttk.Button(row, text="选文件夹", command=self.choose_folder).pack(side=tk.LEFT)
 
-        scope_row = ttk.Frame(self)
+        scope_row = FlowBar(self, gap=self._px(8))
         scope_row.pack(fill=tk.X, padx=self._px(16), pady=(self._px(2), self._px(2)))
-        ttk.Label(scope_row, text="范围", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, self._px(8)))
+        scope_row.add(ttk.Label(scope_row, text="范围", style="Muted.TLabel"))
         for key, label in SCOPES:
-            ttk.Radiobutton(scope_row, text=label, value=key, variable=self.scope, command=self._sync_scope_widgets).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Label(scope_row, text="显示", style="Muted.TLabel").pack(side=tk.LEFT, padx=(self._px(12), self._px(6)))
+            scope_row.add(ttk.Radiobutton(scope_row, text=label, value=key, variable=self.scope, command=self._sync_scope_widgets))
+        scope_row.add(ttk.Label(scope_row, text="显示", style="Muted.TLabel"))
         self.display_box = ttk.Combobox(scope_row, textvariable=self.display, values=[label for _key, label in DISPLAYS], state="readonly", width=10)
-        self.display_box.pack(side=tk.LEFT)
+        scope_row.add(self.display_box)
         self.display_box.bind("<<ComboboxSelected>>", self._on_display_changed)
         self._sync_display_label()
-        ttk.Checkbutton(scope_row, text="输入时搜索", variable=self.live).pack(side=tk.LEFT, padx=(self._px(12), 0))
-        ttk.Checkbutton(scope_row, text="记住上次搜索", variable=self.remember_search, command=self._save_remember_pref).pack(side=tk.LEFT, padx=(self._px(12), 0))
+        scope_row.add(ttk.Checkbutton(scope_row, text="输入时搜索", variable=self.live))
+        scope_row.add(ttk.Checkbutton(scope_row, text="记住上次搜索", variable=self.remember_search, command=self._save_remember_pref))
 
-        types = ttk.Frame(self)
+        types = FlowBar(self, gap=self._px(6))
         types.pack(fill=tk.X, padx=self._px(16), pady=(self._px(2), self._px(2)))
-        ttk.Checkbutton(types, text="全部", variable=self.all_types, command=self._toggle_all_types).pack(side=tk.LEFT, padx=(0, self._px(8)))
+        self._type_boxes: dict[tk.Widget, str] = {}
+        self._type_drag = False
+        self._type_drag_start_key = ""
+        self._type_drag_orig: dict[str, bool] = {}
+        all_box = ttk.Checkbutton(types, text="全部", variable=self.all_types, command=self._toggle_all_types)
+        types.add(all_box)
+        self._bind_type_drag(all_box, "all")
         for ext, label in FILE_TYPES:
-            ttk.Checkbutton(types, text=label, variable=self.type_vars[ext], command=self._sync_all_types).pack(side=tk.LEFT, padx=(0, self._px(6)))
+            box = ttk.Checkbutton(types, text=label, variable=self.type_vars[ext], command=self._sync_all_types)
+            types.add(box)
+            self._bind_type_drag(box, ext)
+        types.bind("<B1-Motion>", self._type_drag_move)
+        types.bind("<ButtonRelease-1>", self._type_drag_end)
 
         self.advanced = ttk.Frame(self)
-        opt = ttk.Frame(self.advanced)
-        opt.pack(fill=tk.X)
-        ttk.Checkbutton(opt, text="包含子目录", variable=self.recursive).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Checkbutton(opt, text="区分大小写", variable=self.case_sensitive).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Checkbutton(opt, text="正则", variable=self.regex).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Checkbutton(opt, text="全字匹配", variable=self.whole_word).pack(side=tk.LEFT, padx=(0, self._px(8)))
-        ttk.Label(
+        fold = ttk.Frame(self.advanced)
+        fold.pack(fill=tk.X)
+        ttk.Label(fold, text="高级搜索").pack(side=tk.LEFT)
+        ttk.Button(fold, text="折叠", command=self.toggle_advanced).pack(side=tk.RIGHT)
+        opt = FlowBar(self.advanced, gap=self._px(8))
+        opt.pack(fill=tk.X, pady=(self._px(4), 0))
+        opt.add(ttk.Checkbutton(opt, text="包含子目录", variable=self.recursive))
+        opt.add(ttk.Checkbutton(opt, text="区分大小写", variable=self.case_sensitive))
+        opt.add(ttk.Checkbutton(opt, text="正则", variable=self.regex))
+        opt.add(ttk.Checkbutton(opt, text="全字匹配", variable=self.whole_word))
+        self.adv_hint = ttk.Label(
             self.advanced,
-            text="主搜索框可选全部都有（和）或任一即可（或）。条件之间是和：先按上面找到，再按条件收窄。出现任一表示这一条里有一个词就算过。不要出现有一个就排除。",
+            text="条件框里可写 (A or B) and C。多条条件可勾左右括号分组，中间选和 (and) 或或 (or)。没写括号时，条件之间是 and。",
             style="Muted.TLabel",
-        ).pack(anchor="w", pady=(self._px(4), 0))
+        )
+        self.adv_hint.pack(anchor="w", fill=tk.X, pady=(self._px(4), 0))
         self.cond_box = ttk.Frame(self.advanced)
         self.cond_box.pack(fill=tk.X, pady=(self._px(4), 0))
         self._rebuild_condition_rows()
@@ -806,7 +1092,9 @@ class SearchGui(_TkBase):
         if self._advanced_open:
             self.advanced.pack(fill=tk.X, padx=self._px(16), pady=(0, self._px(4)))
 
-        ttk.Label(self, text=SHORTCUT_HINT, style="Muted.TLabel").pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(8)))
+        self.shortcut_label = ttk.Label(self, text=SHORTCUT_HINT, style="Muted.TLabel")
+        self.shortcut_label.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(8)))
+        self._wrap_hints()
         self.status_label = ttk.Label(self, textvariable=self.status, style="Muted.TLabel")
         self.status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(4)))
         actions = ttk.Frame(self)
@@ -835,7 +1123,9 @@ class SearchGui(_TkBase):
             )
             item.pack(fill=tk.X)
             item.bind("<Button-1>", lambda _event, name=key: self._pick_category(name))
+            self._bind_category_wheel(item)
             self.cat_buttons[key] = item
+        self._bind_category_wheel(side)
         self._paint_categories()
 
         right = tk.Frame(body, bg=COLORS["panel"], highlightbackground=COLORS["line"], highlightthickness=1)
@@ -850,6 +1140,7 @@ class SearchGui(_TkBase):
             pady=self._px(8),
             cursor="arrow",
             font=self.ui_font,
+            height=8,
         )
         scroll = ttk.Scrollbar(right, orient=tk.VERTICAL, command=self.results.yview)
         self.results.configure(yscrollcommand=scroll.set, state=tk.DISABLED)
@@ -863,17 +1154,72 @@ class SearchGui(_TkBase):
         self.results.tag_bind("path", "<Leave>", lambda _event: self.results.configure(cursor="arrow"))
         self.results.bind("<Button-1>", self._click_result)
         self.results.bind("<Double-Button-1>", self._open_clicked)
-        self.query_entry.focus_set()
+        self._sync_query_enabled()
+        self._focus_query()
         self._sync_scope_widgets()
         self._refresh_legend()
 
+    def _sync_query_enabled(self) -> None:
+        if hasattr(self, "query_entry"):
+            self.query_entry.configure(state="disabled" if self._advanced_open else "normal")
+        if hasattr(self, "query_mode_box"):
+            self.query_mode_box.configure(state="disabled" if self._advanced_open else "readonly")
+
+    def _blank_condition(self, text: str = "", op: str = "must") -> dict:
+        return {"op": op, "text": text, "where": "content", "open": False, "close": False, "join": "and"}
+
+    def _move_query_to_advanced(self) -> None:
+        query = self.query.get().strip()
+        self._save_conditions()
+        if query:
+            op = "any" if self._query_any() else "must"
+            if self._condition_data and not (self._condition_data[0].get("text") or "").strip():
+                self._condition_data[0]["text"] = query
+                self._condition_data[0]["op"] = op
+            else:
+                self._condition_data.insert(0, self._blank_condition(query, op))
+            if hasattr(self, "cond_box"):
+                self._rebuild_condition_rows()
+            self._clearing = True
+            self.query.set("")
+            self._clearing = False
+
+    def _move_advanced_to_query(self) -> None:
+        self._save_conditions()
+        first_text = ""
+        first_op = "must"
+        if self._condition_data:
+            first_text = (self._condition_data[0].get("text") or "").strip()
+            first_op = self._condition_data[0].get("op") or "must"
+            if first_text:
+                self._condition_data[0]["text"] = ""
+                if hasattr(self, "cond_box"):
+                    self._rebuild_condition_rows()
+        if first_text:
+            self.query.set(first_text)
+            mode = "任一即可 (or)" if first_op == "any" else "全部都有 (and)"
+            self.query_mode.set(mode)
+            if hasattr(self, "query_mode_box"):
+                self.query_mode_box.set(mode)
+
     def toggle_advanced(self) -> None:
-        self._advanced_open = not self._advanced_open
         if self._advanced_open:
-            self.advanced.pack(fill=tk.X, padx=self._px(16), pady=(0, self._px(4)), before=self.body)
-        else:
+            self._move_advanced_to_query()
+            self._advanced_open = False
             self.advanced.pack_forget()
+        else:
+            self._advanced_open = True
+            self.advanced.pack(fill=tk.X, padx=self._px(16), pady=(0, self._px(4)), before=self.body)
+            self._move_query_to_advanced()
+        if hasattr(self, "advanced_btn"):
+            self.advanced_btn.configure(text="收起" if self._advanced_open else "高级")
+        self._sync_query_enabled()
+        self._focus_query()
+        self._wrap_hints()
+        self.update_idletasks()
         self._fit_window()
+        if self.live.get() and self._search_ready():
+            self.start_search()
 
     def _sync_display_label(self) -> None:
         current = self.display.get()
@@ -909,6 +1255,86 @@ class SearchGui(_TkBase):
         self.all_types.set(all(var.get() for var in self.type_vars.values()))
         self._save_types()
 
+    def _bind_type_drag(self, widget, key: str) -> None:
+        self._type_boxes[widget] = key
+        widget.bind("<ButtonPress-1>", lambda event, name=key: self._type_drag_start(name))
+        widget.bind("<B1-Motion>", self._type_drag_move)
+        widget.bind("<ButtonRelease-1>", self._type_drag_end)
+
+    def _type_key_at(self, x_root: int, y_root: int) -> str | None:
+        for widget, key in self._type_boxes.items():
+            if not widget.winfo_ismapped():
+                continue
+            left = widget.winfo_rootx()
+            top = widget.winfo_rooty()
+            if left <= x_root < left + widget.winfo_width() and top <= y_root < top + widget.winfo_height():
+                return key
+        return None
+
+    def _type_order(self) -> list[str]:
+        return [ext for ext, _label in FILE_TYPES]
+
+    def _apply_type_range(self, current_key: str) -> None:
+        order = self._type_order()
+        if self._type_drag_start_key not in order or current_key not in order:
+            return
+        start = order.index(self._type_drag_start_key)
+        end = order.index(current_key)
+        lo, hi = min(start, end), max(start, end)
+        for index, ext in enumerate(order):
+            original = self._type_drag_orig.get(ext, self.type_vars[ext].get())
+            self.type_vars[ext].set((not original) if lo <= index <= hi else original)
+        self.all_types.set(all(var.get() for var in self.type_vars.values()))
+
+    def _type_drag_start(self, key: str):
+        if key == "all":
+            self._type_drag = False
+            self.all_types.set(not self.all_types.get())
+            self._toggle_all_types()
+            return "break"
+        self._type_drag = True
+        self._type_drag_start_key = key
+        self._type_drag_orig = {ext: var.get() for ext, var in self.type_vars.items()}
+        self._apply_type_range(key)
+        return "break"
+
+    def _type_drag_move(self, event):
+        if not self._type_drag:
+            return
+        key = self._type_key_at(event.x_root, event.y_root)
+        if key is not None and key != "all":
+            self._apply_type_range(key)
+        return "break"
+
+    def _type_drag_end(self, _event=None):
+        if self._type_drag:
+            self._type_drag = False
+            self._type_drag_start_key = ""
+            self._type_drag_orig = {}
+            self._save_types()
+        return "break"
+
+    def _bind_category_wheel(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._on_category_wheel)
+        widget.bind("<Button-4>", self._on_category_wheel)
+        widget.bind("<Button-5>", self._on_category_wheel)
+
+    def _on_category_wheel(self, event):
+        keys = [key for key, _label in CATEGORIES]
+        try:
+            index = keys.index(self.category)
+        except ValueError:
+            index = 0
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            index = max(0, index - 1)
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            index = min(len(keys) - 1, index + 1)
+        else:
+            return "break"
+        if keys[index] != self.category:
+            self._pick_category(keys[index])
+        return "break"
+
     def _save_types(self) -> None:
         save_gui_config(
             types_saved=True,
@@ -916,9 +1342,30 @@ class SearchGui(_TkBase):
         )
 
     def _focus_query(self) -> None:
-        if hasattr(self, "query_entry"):
+        if self._advanced_open and self._condition_vars:
+            entry = self._condition_vars[0].get("entry")
+            if entry is not None:
+                entry.focus_set()
+                entry.selection_range(0, tk.END)
+                return
+        if hasattr(self, "query_entry") and not self._advanced_open:
             self.query_entry.focus_set()
             self.query_entry.selection_range(0, tk.END)
+
+    def _search_ready(self) -> bool:
+        if self._advanced_open:
+            return any((item.get("text") or "").strip() and item.get("op") != "must_not" for item in self._current_conditions())
+        return bool(self.query.get().strip())
+
+    def _export_query(self) -> str:
+        if self._advanced_open:
+            words = []
+            for item in self._current_conditions():
+                text = (item.get("text") or "").strip()
+                if text:
+                    words.append(text)
+            return " ".join(words)
+        return self.query.get().strip()
 
     def _selected_exts(self) -> set[str]:
         chosen = {ext for ext, var in self.type_vars.items() if var.get()}
@@ -1010,7 +1457,7 @@ class SearchGui(_TkBase):
             chosen = os.path.dirname(chosen)
         self.folder.set(chosen)
         self.status.set(f"搜索目录：{chosen}")
-        if self.live.get() and self.query.get().strip():
+        if self.live.get() and self._search_ready():
             self.start_search()
 
     def choose_folder(self) -> None:
@@ -1025,12 +1472,27 @@ class SearchGui(_TkBase):
         if self._live_job is not None:
             self.after_cancel(self._live_job)
             self._live_job = None
+        if self._advanced_open:
+            return
         if not self.live.get() or not self.query.get().strip():
+            return
+        self._live_job = self.after(LIVE_DELAY_MS, self.start_search)
+
+    def _on_condition_changed(self) -> None:
+        self._refresh_legend()
+        if getattr(self, "_clearing", False) or not self._advanced_open:
+            return
+        if self._live_job is not None:
+            self.after_cancel(self._live_job)
+            self._live_job = None
+        if not self.live.get() or not self._search_ready():
             return
         self._live_job = self.after(LIVE_DELAY_MS, self.start_search)
 
     def _on_query_mode_changed(self, _event=None) -> None:
         self._refresh_legend()
+        if self._advanced_open:
+            return
         if self.live.get() and self.query.get().strip():
             self.start_search()
 
@@ -1043,19 +1505,54 @@ class SearchGui(_TkBase):
             return []
         if self.regex.get():
             return [text]
-        return search_ops._split_words(text) or [text]
+        return search_ops.highlight_terms(text)
+
+    def _query_keyword_words(self) -> list[str]:
+        query = self.query.get().strip()
+        if not query:
+            return []
+        if self.regex.get():
+            return [query]
+        return search_ops.highlight_terms(query)
+
+    def _current_conditions(self) -> list[dict]:
+        if self._condition_vars:
+            found = []
+            for item in self._condition_vars:
+                found.append(
+                    {
+                        "op": self._pair_key(item["op"].get(), COND_OPS),
+                        "text": item["text"].get(),
+                        "where": self._pair_key(item["where"].get(), COND_WHERES),
+                        "open": bool(item["open"].get()),
+                        "close": bool(item["close"].get()),
+                        "join": self._pair_key(item["join"].get(), COND_JOINS),
+                    }
+                )
+            return found
+        found = []
+        for item in self._condition_data:
+            found.append(
+                {
+                    "op": self._pair_key(str(item.get("op") or "must"), COND_OPS),
+                    "text": str(item.get("text") or ""),
+                    "where": self._pair_key(str(item.get("where") or "content"), COND_WHERES),
+                    "open": bool(item.get("open")),
+                    "close": bool(item.get("close")),
+                    "join": self._pair_key(str(item.get("join") or "and"), COND_JOINS),
+                }
+            )
+        return found
 
     def _keyword_items(self) -> list[tuple[str, str, str]]:
         items: list[tuple[str, str, str]] = []
-        for word in self._keyword_words(self.query.get()):
+        for word in self._query_keyword_words():
             items.append((word, "", "query"))
-        self._save_conditions()
-        for index, item in enumerate(self._condition_data):
-            op = item.get("op") if item.get("op") in {"must", "any", "must_not"} else self._pair_key(str(item.get("op") or "must"), COND_OPS)
-            if op == "must_not":
+        for index, item in enumerate(self._current_conditions()):
+            if item["op"] == "must_not":
                 continue
-            for word in self._keyword_words(str(item.get("text") or "")):
-                items.append((word, str(index), op))
+            for word in self._keyword_words(item.get("text") or ""):
+                items.append((word, str(index), item["op"]))
         colored = []
         for number, (word, source, op) in enumerate(items):
             colored.append((word, LEVEL_TAGS[number % len(LEVEL_TAGS)], source if source else op))
@@ -1066,10 +1563,11 @@ class SearchGui(_TkBase):
             return
         for child in self.legend.winfo_children():
             child.destroy()
+        self.legend._items = []
         items = self._keyword_items()
-        ttk.Label(self.legend, text="颜色", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, self._px(8)))
+        self.legend.add(ttk.Label(self.legend, text="颜色", style="Muted.TLabel"))
         if not items:
-            ttk.Label(self.legend, text="输入关键词后，每个词一种颜色", style="Muted.TLabel").pack(side=tk.LEFT)
+            self.legend.add(ttk.Label(self.legend, text="输入关键词后，每个词一种颜色", style="Muted.TLabel"))
         for word, tag, _source in items:
             chip = tk.Label(
                 self.legend,
@@ -1080,14 +1578,12 @@ class SearchGui(_TkBase):
                 pady=self._px(1),
                 font=self.small_font,
             )
-            chip.pack(side=tk.LEFT, padx=(0, self._px(6)))
+            self.legend.add(chip)
         colors_by_row: dict[int, str] = {}
-        number = len(self._keyword_words(self.query.get()))
-        self._save_conditions()
-        for index, item in enumerate(self._condition_data):
-            op = item.get("op") if item.get("op") in {"must", "any", "must_not"} else self._pair_key(str(item.get("op") or "must"), COND_OPS)
-            words = self._keyword_words(str(item.get("text") or ""))
-            if op == "must_not" or not words:
+        number = len(self._query_keyword_words())
+        for index, item in enumerate(self._current_conditions()):
+            words = self._keyword_words(item.get("text") or "")
+            if item["op"] == "must_not" or not words:
                 continue
             colors_by_row[index] = LEVEL_TAGS[number % len(LEVEL_TAGS)]
             number += len(words)
@@ -1096,7 +1592,10 @@ class SearchGui(_TkBase):
             if swatch is None:
                 continue
             tag = colors_by_row.get(index)
-            swatch.configure(bg=COLORS[tag] if tag else COLORS["line"])
+            try:
+                swatch.configure(bg=COLORS[tag] if tag else COLORS["line"])
+            except tk.TclError:
+                continue
 
     def clear_search(self) -> None:
         self.stop_search()
@@ -1106,12 +1605,12 @@ class SearchGui(_TkBase):
         self._clearing = True
         self.query.set("")
         self._clearing = False
-        self.query_mode.set("全部都有")
+        self.query_mode.set("全部都有 (and)")
         if hasattr(self, "query_mode_box"):
-            self.query_mode_box.set("全部都有")
+            self.query_mode_box.set("全部都有 (and)")
         self._condition_data = [
-            {"op": "must", "text": "", "where": "content"},
-            {"op": "must_not", "text": "", "where": "name"},
+            {"op": "must", "text": "", "where": "content", "open": False, "close": False, "join": "and"},
+            {"op": "must_not", "text": "", "where": "name", "open": False, "close": False, "join": "and"},
         ]
         if hasattr(self, "cond_box"):
             self._rebuild_condition_rows()
@@ -1123,13 +1622,12 @@ class SearchGui(_TkBase):
         self._render_hits()
         self._refresh_legend()
         self.status.set("已清空。目录和文件类型还在。")
-        if hasattr(self, "query_entry"):
-            self.query_entry.focus_set()
+        self._focus_query()
 
     def start_search(self) -> None:
-        query = self.query.get().strip()
-        if not query:
-            self.status.set("先输入关键字。")
+        query = "" if self._advanced_open else self.query.get().strip()
+        if not self._search_ready():
+            self.status.set("先在高级条件里输入关键字。" if self._advanced_open else "先输入关键字。")
             return
         root = self.folder.get().strip() or os.getcwd()
         if not os.path.isdir(root):
@@ -1153,7 +1651,7 @@ class SearchGui(_TkBase):
         case_sensitive = self.case_sensitive.get()
         regex = self.regex.get()
         whole_word = self.whole_word.get()
-        conditions = self._conditions_payload()
+        conditions = self._conditions_payload() if self._advanced_open else []
         query_any = self._query_any()
         context = 0 if self.scope.get() == "name" else self._context_value()
         scope = self.scope.get()
@@ -1238,7 +1736,11 @@ class SearchGui(_TkBase):
         if found.limited:
             bits.append(f"{len(found.limited)} 项功能受限")
         elif found.skipped:
-            bits.append(f"跳过 {len(found.skipped)} 项")
+            first = found.skipped[0]
+            if first.startswith(("表达式", "括号", "条件", "正则")):
+                bits.append(first)
+            else:
+                bits.append(f"跳过 {len(found.skipped)} 项")
         self.status.set("，".join(bits))
 
     def _show_convert(self, converted: search_ops.ConvertResult) -> None:
@@ -1320,8 +1822,8 @@ class SearchGui(_TkBase):
             shown = self._hit_keyword_labels(hit, patterns)
             if shown:
                 self.results.insert(tk.END, "关键词 ", "muted")
-                for index, (word, tag) in enumerate(shown):
-                    if index:
+                for word_index, (word, tag) in enumerate(shown):
+                    if word_index:
                         self.results.insert(tk.END, " ")
                     self.results.insert(tk.END, f" {word} ", tag)
                 self.results.insert(tk.END, "\n")
@@ -1332,13 +1834,7 @@ class SearchGui(_TkBase):
         self._refresh_legend()
 
     def _hit_keyword_labels(self, hit: search_ops.Hit, patterns: list[tuple[str, re.Pattern[str]]]) -> list[tuple[str, str]]:
-        items = self._keyword_items()
-        hay = f"{hit.path}\n{hit.snippet}"
-        shown = []
-        for (word, tag, _source), (_pattern_tag, pattern) in zip(items, patterns):
-            if pattern.search(hay):
-                shown.append((word, tag))
-        return shown
+        return [(word, tag) for word, tag, _source in self._keyword_items()]
 
     def _hit_index_at(self, event) -> int:
         index = self.results.index(f"@{event.x},{event.y}")
@@ -1427,7 +1923,7 @@ class SearchGui(_TkBase):
         if not chosen:
             return
         try:
-            written = search_ops.export_hits(hits, chosen, self.query.get().strip())
+            written = search_ops.export_hits(hits, chosen, self._export_query())
         except Exception as exc:
             messagebox.showerror(APP_TITLE, str(exc))
             return

@@ -1,0 +1,6 @@
+# Python / PyInstaller 生成物
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/

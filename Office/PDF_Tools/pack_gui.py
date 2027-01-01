@@ -38,6 +38,14 @@ def main() -> None:
         import tkinterdnd2  # noqa: F401
     cmd.extend(["--collect-all", "tkinterdnd2"])
     cmd.extend(["--hidden-import", "pdf_ops", "--hidden-import", "ofd_ops", "--hidden-import", "pdf_to_image_pdf", "--hidden-import", "m_PDF", "--hidden-import", "m_System"])
+    sep = ";" if sys.platform.startswith("win") else ":"
+    icon = os.path.join(HERE, "pdf_tools.ico")
+    if os.path.isfile(icon):
+        cmd.extend(["--icon", icon])
+    for name in ("pdf_tools.png", "pdf_tools.ico"):
+        path = os.path.join(HERE, name)
+        if os.path.isfile(path):
+            cmd.extend(["--add-data", f"{path}{sep}."])
     cmd.append("pdf_gui.py")
     print(" ".join(cmd))
     raise SystemExit(subprocess.call(cmd))

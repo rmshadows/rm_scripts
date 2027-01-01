@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -173,11 +173,125 @@ def _pip_python() -> str:
     return sys.executable
 
 
+def app_resource(name: str) -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", HERE)) / name
+    return HERE / name
+
+
+def _linux_client_id(root) -> int:
+    try:
+        frame = str(root.wm_frame())
+        out = subprocess.check_output(["xprop", "-id", frame, "_MUTTER_FRAME_FOR"], text=True, stderr=subprocess.DEVNULL)
+        if "window id #" in out:
+            return int(out.split("#", 1)[1].strip(), 16)
+        return int(frame, 16)
+    except Exception:
+        return int(root.winfo_id())
+
+
+def _image_pixels(image):
+    getter = getattr(image, "get_flattened_data", None)
+    data = getter() if callable(getter) else image.getdata()
+    if data and isinstance(data[0], (tuple, list)):
+        return [tuple(item) for item in data]
+    return [tuple(data[index : index + 4]) for index in range(0, len(data), 4)]
+
+
+def _icon_pixels(png: Path) -> tuple[int, int, list[int]]:
+    try:
+        from PIL import Image
+
+        image = Image.open(png).convert("RGBA")
+        image.thumbnail((128, 128))
+        width, height = image.size
+        pixels = [width, height]
+        for red, green, blue, alpha in _image_pixels(image):
+            pixels.append((alpha << 24) | (red << 16) | (green << 8) | blue)
+        return width, height, pixels
+    except Exception:
+        import tkinter as tk
+
+        photo = tk.PhotoImage(file=str(png))
+        width, height = photo.width(), photo.height()
+        pixels = [width, height]
+        for y in range(height):
+            for x in range(width):
+                red, green, blue = photo.get(x, y)
+                pixels.append((255 << 24) | (red << 16) | (green << 8) | blue)
+        return width, height, pixels
+
+
+def _set_linux_icon(root, png: Path) -> None:
+    if not sys.platform.startswith("linux") or not png.is_file():
+        return
+    try:
+        import ctypes
+        import ctypes.util
+
+        _width, _height, pixels = _icon_pixels(png)
+        lib_name = ctypes.util.find_library("X11")
+        if not lib_name:
+            return
+        lib = ctypes.cdll.LoadLibrary(lib_name)
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        display = lib.XOpenDisplay(None)
+        if not display:
+            return
+        window = _linux_client_id(root)
+        atom = lib.XInternAtom(display, b"_NET_WM_ICON", False)
+        cardinal = lib.XInternAtom(display, b"CARDINAL", False)
+        data = (ctypes.c_ulong * len(pixels))(*pixels)
+        lib.XChangeProperty(display, window, atom, cardinal, 32, 0, data, len(pixels))
+        lib.XFlush(display)
+        lib.XCloseDisplay(display)
+    except Exception:
+        pass
+
+
+def apply_app_icon(root) -> None:
+    import tkinter as tk
+
+    png = app_resource("pdf_tools.png")
+    ico = app_resource("pdf_tools.ico")
+    try:
+        image = tk.PhotoImage(file=str(png))
+        root.iconphoto(True, image)
+        root._app_icon = image
+    except Exception:
+        pass
+    if sys.platform.startswith("win") and ico.is_file():
+        try:
+            root.iconbitmap(str(ico))
+        except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        root.after_idle(lambda: _set_linux_icon(root, png))
+
+
+def load_header_icon(root, size: int):
+    import tkinter as tk
+
+    png = app_resource("pdf_tools.png")
+    if not png.is_file():
+        return None
+    try:
+        image = tk.PhotoImage(file=str(png))
+    except Exception:
+        return None
+    factor = max(1, round(image.width() / max(size, 1)))
+    if factor > 1:
+        image = image.subsample(factor, factor)
+    root._header_icon = image
+    return image
+
+
 def _show_install_splash(message: str):
     import tkinter as tk
 
     splash = tk.Tk()
     splash.title(APP_TITLE)
+    apply_app_icon(splash)
     splash.resizable(False, False)
     splash.configure(bg="#ffffff")
     label = tk.Label(splash, text=message, bg="#ffffff", fg="#1c2430", padx=28, pady=22, justify=tk.LEFT)
@@ -259,6 +373,8 @@ def find_license_file() -> Path | None:
 
 def ensure_modern_tk() -> None:
     """conda 自带的 Tk 常常没有 Xft，中文字会变成又小又糊的点阵字。"""
+    if getattr(sys, "frozen", False):
+        return
     _add_venv_site()
     if os.environ.get("PDFTOOLS_TK_REEXEC") == "1":
         return
@@ -445,6 +561,7 @@ class PdfGui(_TkBase):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
+        apply_app_icon(self)
         self.busy = False
         self.user_zoom = load_user_zoom()
         self.system_dpi = read_system_dpi(self)
@@ -654,6 +771,9 @@ class PdfGui(_TkBase):
 
         header = ttk.Frame(outer)
         header.pack(fill=tk.X, pady=(0, self._px(10)))
+        icon = load_header_icon(self, self._px(22))
+        if icon is not None:
+            tk.Label(header, image=icon, bg=COLORS["bg"]).pack(side=tk.LEFT, padx=(0, self._px(8)))
         ttk.Label(header, text=APP_TITLE, style="Title.TLabel").pack(side=tk.LEFT)
         ttk.Label(header, text=APP_VERSION, style="HeaderMuted.TLabel").pack(side=tk.LEFT, padx=(self._px(8), 0), pady=(self._px(4), 0))
         zoom_bar = ttk.Frame(header)
