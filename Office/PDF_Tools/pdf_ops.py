@@ -15,6 +15,43 @@ import urllib.request
 import zipfile
 from typing import Callable, Iterable, List, Optional, Sequence, Union
 
+
+def _child_env_without_bundle(env: Optional[dict] = None) -> dict:
+    """打包程序的 LD_LIBRARY_PATH 会盖住系统 Poppler。调用 pdfinfo 时改用系统库。"""
+    cleaned = os.environ.copy() if env is None else dict(env)
+    if not getattr(sys, "frozen", False):
+        return cleaned
+    mei = getattr(sys, "_MEIPASS", "") or ""
+    kept = []
+    for part in cleaned.get("LD_LIBRARY_PATH", "").split(":"):
+        if not part:
+            continue
+        if mei and (part == mei or part.startswith(mei + os.sep)):
+            continue
+        kept.append(part)
+    if kept:
+        cleaned["LD_LIBRARY_PATH"] = ":".join(kept)
+    else:
+        cleaned.pop("LD_LIBRARY_PATH", None)
+    return cleaned
+
+
+def _install_frozen_child_env() -> None:
+    if not getattr(sys, "frozen", False) or getattr(subprocess, "_pdftools_child_env", False):
+        return
+    original = subprocess.Popen
+
+    class _Popen(original):
+        def __init__(self, *args, **kwargs):
+            kwargs["env"] = _child_env_without_bundle(kwargs.get("env"))
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _Popen
+    subprocess._pdftools_child_env = True
+
+
+_install_frozen_child_env()
+
 from PIL import Image
 from pypdf import PdfReader, PdfWriter, Transformation
 from pdf2image import convert_from_path
@@ -60,6 +97,7 @@ DEFAULT_SUFFIX = {
     "imagepdf": "_图片版",
     "split": "_单页",
     "pdf2img": "_图片",
+    "password": "_加密",
 }
 
 
@@ -1320,3 +1358,197 @@ def pdfs_to_image_pdfs(
         log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
     log(progress, f"转图片版 PDF 完成：{output}")
     return written
+
+
+def ensure_pdf_crypto() -> None:
+    try:
+        import cryptography  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError("PDF 加密需要 cryptography。请先安装：pip install cryptography") from exc
+
+
+def _require_password(password: Optional[str], label: str) -> str:
+    text = "" if password is None else str(password)
+    if text == "":
+        raise ValueError(f"请填写{label}")
+    return text
+
+
+def _pdf_is_encrypted(path: str) -> bool:
+    reader = PdfReader(path)
+    return bool(getattr(reader, "is_encrypted", False))
+
+
+def _decrypt_reader(path: str, password: str) -> PdfReader:
+    reader = PdfReader(path)
+    if not getattr(reader, "is_encrypted", False):
+        return reader
+    try:
+        result = reader.decrypt(password)
+    except Exception as exc:
+        raise RuntimeError(f"无法解密：{os.path.basename(path)}") from exc
+    if result == 0:
+        raise RuntimeError(f"密码不对：{os.path.basename(path)}")
+    return reader
+
+
+def _writer_from_reader(reader: PdfReader) -> PdfWriter:
+    writer = PdfWriter()
+    writer.append(reader)
+    if len(writer.pages) <= 0:
+        raise RuntimeError("PDF 没有页面")
+    return writer
+
+
+def _encrypt_writer(writer: PdfWriter, password: str) -> None:
+    ensure_pdf_crypto()
+    writer.encrypt(user_password=password, owner_password=password, algorithm="AES-256")
+
+
+def encrypt_one(input_path: str, output_path: str, password: str) -> None:
+    password = _require_password(password, "新密码")
+    if _pdf_is_encrypted(input_path):
+        probe = PdfReader(input_path)
+        try:
+            opened = probe.decrypt("") != 0
+        except Exception:
+            opened = False
+        if not opened:
+            raise RuntimeError(f"这份 PDF 已有密码，请用修改密码：{os.path.basename(input_path)}")
+        reader = probe
+    else:
+        reader = PdfReader(input_path)
+    writer = _writer_from_reader(reader)
+    _encrypt_writer(writer, password)
+    _write_pdf(writer, output_path)
+
+
+def decrypt_one(input_path: str, output_path: str, password: str) -> None:
+    if not _pdf_is_encrypted(input_path):
+        raise RuntimeError(f"这份 PDF 没有密码：{os.path.basename(input_path)}")
+    reader = _decrypt_reader(input_path, "" if password is None else str(password))
+    writer = _writer_from_reader(reader)
+    _write_pdf(writer, output_path)
+    check = PdfReader(output_path)
+    if getattr(check, "is_encrypted", False):
+        raise RuntimeError(f"取消密码后仍无法打开：{os.path.basename(output_path)}")
+
+
+def change_password_one(input_path: str, output_path: str, old_password: str, new_password: str) -> None:
+    new_password = _require_password(new_password, "新密码")
+    if not _pdf_is_encrypted(input_path):
+        raise RuntimeError(f"这份 PDF 没有密码，请先设置密码：{os.path.basename(input_path)}")
+    reader = _decrypt_reader(input_path, "" if old_password is None else str(old_password))
+    writer = _writer_from_reader(reader)
+    _encrypt_writer(writer, new_password)
+    _write_pdf(writer, output_path)
+
+
+def _password_batch(
+    input_path: PathLike,
+    output: str,
+    worker_one,
+    empty_error: str,
+    done_message: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_加密",
+) -> List[str]:
+    # 改密、解密时，输入文件名常常已经带 _加密，不能按输出后缀跳过。
+    pdfs = list_pdfs(input_path, recursive=recursive, skip_paths=output_skip_paths(input_path, output))
+    if not pdfs:
+        raise FileNotFoundError(empty_error)
+    written = []
+    single = len(pdfs) == 1 and isinstance(input_path, str) and os.path.isfile(input_path)
+
+    def work(pdf: str, index: int, total: int) -> None:
+        dest = dest_pdf_for(pdf, output, suffix, single, input_root=input_path if isinstance(input_path, str) else None)
+        log(progress, f"{done_message}：{os.path.basename(pdf)}", index - 1, total)
+        worker_one(pdf, dest)
+        written.append(dest)
+        log(progress, f"完成：{os.path.basename(dest)}", index, total)
+
+    done, failed = _run_batch(pdfs, work, progress, cancel, continue_on_error)
+    if failed and not done:
+        raise RuntimeError(f"全部{done_message}失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    if failed:
+        log(progress, "部分失败：\n" + "\n".join(f"{os.path.basename(p)}：{err}" for p, err in failed))
+    log(progress, f"{done_message}完成：{output}")
+    return written
+
+
+def encrypt_pdfs(
+    input_path: PathLike,
+    output: str,
+    password: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_加密",
+) -> List[str]:
+    password = _require_password(password, "新密码")
+    return _password_batch(
+        input_path,
+        output,
+        lambda src, dest: encrypt_one(src, dest, password),
+        "没有可加密的 PDF",
+        "设置密码",
+        progress=progress,
+        recursive=recursive,
+        cancel=cancel,
+        continue_on_error=continue_on_error,
+        suffix=suffix,
+    )
+
+
+def decrypt_pdfs(
+    input_path: PathLike,
+    output: str,
+    password: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_解密",
+) -> List[str]:
+    return _password_batch(
+        input_path,
+        output,
+        lambda src, dest: decrypt_one(src, dest, password),
+        "没有可解密的 PDF",
+        "取消密码",
+        progress=progress,
+        recursive=recursive,
+        cancel=cancel,
+        continue_on_error=continue_on_error,
+        suffix=suffix,
+    )
+
+
+def change_pdf_passwords(
+    input_path: PathLike,
+    output: str,
+    old_password: str,
+    new_password: str,
+    progress: Progress = None,
+    recursive: bool = False,
+    cancel: Cancel = None,
+    continue_on_error: bool = True,
+    suffix: str = "_加密",
+) -> List[str]:
+    new_password = _require_password(new_password, "新密码")
+    return _password_batch(
+        input_path,
+        output,
+        lambda src, dest: change_password_one(src, dest, old_password, new_password),
+        "没有可改密码的 PDF",
+        "修改密码",
+        progress=progress,
+        recursive=recursive,
+        cancel=cancel,
+        continue_on_error=continue_on_error,
+        suffix=suffix,
+    )

@@ -112,7 +112,8 @@ def main() -> None:
         import tkinterdnd2  # noqa: F401
     cmd.extend(["--collect-all", "tkinterdnd2"])
     cmd.extend(["--collect-all", "PIL"])
-    cmd.extend(["--hidden-import", "pdf_ops", "--hidden-import", "ofd_ops", "--hidden-import", "pdf_to_image_pdf", "--hidden-import", "m_PDF", "--hidden-import", "m_System", "--hidden-import", "PIL", "--hidden-import", "pypdf", "--hidden-import", "pdf2image", "--hidden-import", "natsort"])
+    cmd.extend(["--collect-all", "cryptography"])
+    cmd.extend(["--hidden-import", "pdf_ops", "--hidden-import", "ofd_ops", "--hidden-import", "pdf_to_image_pdf", "--hidden-import", "m_PDF", "--hidden-import", "m_System", "--hidden-import", "PIL", "--hidden-import", "pypdf", "--hidden-import", "pdf2image", "--hidden-import", "natsort", "--hidden-import", "cryptography"])
     sep = ";" if sys.platform.startswith("win") else ":"
     icon = os.path.join(HERE, "pdf_tools.ico")
     if os.path.isfile(icon):

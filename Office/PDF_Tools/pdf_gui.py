@@ -23,7 +23,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.4.6"
+APP_VERSION = "1.4.8"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -36,6 +36,7 @@ RUNTIME_MODULES = (
     ("PIL", "Pillow"),
     ("pdf2image", "pdf2image"),
     ("natsort", "natsort"),
+    ("cryptography", "cryptography"),
     ("tkinterdnd2", "tkinterdnd2"),
 )
 FUNCTION_GROUPS = (
@@ -53,6 +54,9 @@ FUNCTION_GROUPS = (
     ("打印准备", (
         ("papersize", "统一纸张"),
         ("even", "补成偶数页"),
+    )),
+    ("安全", (
+        ("password", "加密解密"),
     )),
     ("OFD", (
         ("ofd2pdf", "OFD 转 PDF"),
@@ -84,6 +88,7 @@ OUTPUT_EXTS = {
 PAPER_CHOICES = ("A4", "A3", "A5", "Letter", "Legal")
 ORIENT_LABELS = (("auto", "自动"), ("portrait", "竖版"), ("landscape", "横版"))
 ROTATE_LABELS = (("向左", 270), ("向右", 90), ("180°", 180))
+PWD_ACTIONS = (("set", "设置密码"), ("remove", "取消密码"), ("change", "修改密码"))
 CONFIG_PATH = Path.home() / ".config" / "PDF_Tools" / "gui.json"
 ZOOM_MIN = 0.8
 ZOOM_MAX = 2.0
@@ -838,6 +843,11 @@ class PdfGui(_TkBase):
         self.pixel_long = tk.StringVar()
         self.max_render_dpi = tk.StringVar(value="2400")
         self.angle = tk.StringVar(value="向左")
+        self.pwd_action = tk.StringVar(value="设置密码")
+        self.pwd_current = tk.StringVar()
+        self.pwd_new = tk.StringVar()
+        self.pwd_confirm = tk.StringVar()
+        self.pwd_show = tk.BooleanVar(value=False)
         self.paper = tk.StringVar(value="A4")
         self.orientation = tk.StringVar(value="自动")
         self.suffix = tk.StringVar()
@@ -856,6 +866,7 @@ class PdfGui(_TkBase):
 
         self._apply_metrics()
         self._place_window()
+        self._ui_ready = False
         self._build()
         self.bind("<Configure>", self._on_resize)
         self.bind_all("<Control-plus>", lambda e: self._change_zoom(ZOOM_STEP))
@@ -876,6 +887,7 @@ class PdfGui(_TkBase):
         for index in range(1, 10):
             self.bind_all(f"<Control-Key-{index}>", lambda e, i=index: self._choose_func_index(i))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._ui_ready = True
         self._refresh_fields()
         self._load_suffix_for_func()
 
@@ -1220,6 +1232,46 @@ class PdfGui(_TkBase):
 
         self.bookmark_row = ttk.Checkbutton(
             self.opt, text="按文件名加书签", variable=self.bookmark, style="TCheckbutton"
+        )
+
+        self.pwd_action_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        pwd_action_label = ttk.Label(self.pwd_action_row, text="操作", style="Panel.TLabel")
+        pwd_action_label.pack(side=tk.LEFT)
+        pwd_values = tuple(label for _key, label in PWD_ACTIONS)
+        self._bind_choice_wheel(self.pwd_action_row, self.pwd_action, pwd_values)
+        self._bind_choice_wheel(pwd_action_label, self.pwd_action, pwd_values)
+        for _key, label in PWD_ACTIONS:
+            radio = ttk.Radiobutton(
+                self.pwd_action_row,
+                text=label,
+                value=label,
+                variable=self.pwd_action,
+                style="TRadiobutton",
+                command=self._on_pwd_action,
+            )
+            radio.pack(side=tk.LEFT, padx=(self._px(8), 0))
+            self._bind_choice_wheel(radio, self.pwd_action, pwd_values)
+        self.pwd_action.trace_add("write", lambda *_: self._on_pwd_action())
+
+        self.pwd_current_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.pwd_current_row, text="当前密码", style="Panel.TLabel").pack(side=tk.LEFT)
+        self.pwd_current_entry = ttk.Entry(self.pwd_current_row, textvariable=self.pwd_current, width=18, show="*")
+        self.pwd_current_entry.pack(side=tk.LEFT, padx=self._px(8))
+
+        self.pwd_new_row = ttk.Frame(self.opt, style="Panel.TFrame")
+        ttk.Label(self.pwd_new_row, text="新密码", style="Panel.TLabel").pack(side=tk.LEFT)
+        self.pwd_new_entry = ttk.Entry(self.pwd_new_row, textvariable=self.pwd_new, width=18, show="*")
+        self.pwd_new_entry.pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(self.pwd_new_row, text="再输一次", style="Panel.TLabel").pack(side=tk.LEFT)
+        self.pwd_confirm_entry = ttk.Entry(self.pwd_new_row, textvariable=self.pwd_confirm, width=18, show="*")
+        self.pwd_confirm_entry.pack(side=tk.LEFT, padx=self._px(8))
+
+        self.pwd_show_row = ttk.Checkbutton(
+            self.opt,
+            text="显示密码",
+            variable=self.pwd_show,
+            style="TCheckbutton",
+            command=self._toggle_pwd_show,
         )
 
         self.paper_row = ttk.Frame(self.opt, style="Panel.TFrame")
@@ -1624,6 +1676,15 @@ class PdfGui(_TkBase):
         default = pdf_ops.DEFAULT_SUFFIX.get(kind, "")
         if kind == "papersize":
             default = f"_{self.paper.get() or 'A4'}"
+        elif kind == "password":
+            default = "_解密" if self._pwd_action_key() == "remove" else "_加密"
+            current = self.suffix.get().strip()
+            saved = (self._suffix_map.get(kind) or "").strip()
+            if current in ("", "_加密", "_解密") and saved in ("", "_加密", "_解密"):
+                self.suffix.set(default)
+                return
+            if current:
+                return
         self.suffix.set(self._suffix_map.get(kind) or default)
 
     def _on_suffix_changed(self) -> None:
@@ -1806,6 +1867,7 @@ class PdfGui(_TkBase):
             "imagepdf": "把文字 PDF 按页做成图片版 PDF。可按 DPI 或像素。需要 Poppler。" + drag,
             "papersize": "把每一页缩放并居中到指定纸张，保留原来的文字和线条。" + drag,
             "even": "奇数页的 PDF 在末尾补一页空白，方便双面打印。不改原文件。" + drag,
+            "password": "给 PDF 设置打开密码、取消密码或修改密码。不改原文件。密码不会记住。" + drag,
             "ofd2pdf": "选 OFD 文件或文件夹，转成 PDF。需要 ofd-converter，缺了可以点下载。" + drag,
             "pdf2ofd": "选 PDF 文件或文件夹，转成 OFD。需要 ofd-converter，缺了可以点下载。" + drag,
             "ofd2img": "选 OFD 文件或文件夹，按页导出 PNG。可改 DPI。需要 ofd-converter。" + drag,
@@ -1822,6 +1884,10 @@ class PdfGui(_TkBase):
             self.bookmark_row,
             self.paper_row,
             self.orient_row,
+            self.pwd_action_row,
+            self.pwd_current_row,
+            self.pwd_new_row,
+            self.pwd_show_row,
             self.order_box,
         ):
             row.pack_forget()
@@ -1859,6 +1925,15 @@ class PdfGui(_TkBase):
             self._load_suffix_for_func()
         elif kind == "ofd2img":
             self.dpi_row.pack(fill=tk.X, pady=self._px(3))
+        elif kind == "password":
+            self.pwd_action_row.pack(anchor=tk.W, pady=self._px(3))
+            action = self._pwd_action_key()
+            if action in ("remove", "change"):
+                self.pwd_current_row.pack(fill=tk.X, pady=self._px(3))
+            if action in ("set", "change"):
+                self.pwd_new_row.pack(fill=tk.X, pady=self._px(3))
+            self.pwd_show_row.pack(anchor=tk.W, pady=self._px(3))
+            self._load_suffix_for_func()
         self._paint_nav()
         self._refresh_poppler()
         self._refresh_ofd()
@@ -1878,6 +1953,41 @@ class PdfGui(_TkBase):
             if text == label:
                 return degrees
         return 270
+
+    def _pwd_action_key(self) -> str:
+        label = self.pwd_action.get()
+        for key, text in PWD_ACTIONS:
+            if text == label:
+                return key
+        return "set"
+
+    def _on_pwd_action(self) -> None:
+        if not getattr(self, "_ui_ready", False):
+            return
+        if self.func.get() != "password":
+            return
+        self._refresh_fields()
+        if self.input_items:
+            self._guess_output(self.input_items[0] if len(self.input_items) == 1 else self._input_base())
+
+    def _toggle_pwd_show(self) -> None:
+        shown = "" if self.pwd_show.get() else "*"
+        for entry in (
+            getattr(self, "pwd_current_entry", None),
+            getattr(self, "pwd_new_entry", None),
+            getattr(self, "pwd_confirm_entry", None),
+        ):
+            if entry is not None:
+                entry.configure(show=shown)
+
+    def _password_ready(self) -> None:
+        action = self._pwd_action_key()
+        if action in ("set", "change"):
+            new = self.pwd_new.get()
+            if new == "":
+                raise ValueError("请填写新密码")
+            if new != self.pwd_confirm.get():
+                raise ValueError("两次密码不一样")
 
     def _help_text(self, parent, content: str) -> tk.Text:
         wrap = ttk.Frame(parent, style="Panel.TFrame")
@@ -2130,7 +2240,7 @@ class PdfGui(_TkBase):
         self._about_link(box, LICENSE_NAME, LICENSE_URL)
         ttk.Label(
             box,
-            text="合并、拆页、抽取选页、旋转、图片互转、转图片版 PDF、统一纸张、补成偶数页。OFD 可转 PDF、图片、文字、Word，PDF 也可转 OFD。",
+            text="合并、拆页、抽取选页、旋转、图片互转、转图片版 PDF、统一纸张、补成偶数页、加密解密。OFD 可转 PDF、图片、文字、Word，PDF 也可转 OFD。",
             style="Panel.TLabel",
             wraplength=self._px(460),
             justify=tk.LEFT,
@@ -2817,6 +2927,8 @@ class PdfGui(_TkBase):
             return
         try:
             size = self._clarity_size() if self.func.get() in POPPLER_FUNCS else None
+            if self.func.get() == "password":
+                self._password_ready()
             if not self._warn_clarity():
                 return
         except Exception as exc:
@@ -2837,6 +2949,9 @@ class PdfGui(_TkBase):
             "size": size,
             "max_render_dpi": self.max_render_dpi.get().strip() or "2400",
             "items": items,
+            "pwd_action": self._pwd_action_key(),
+            "pwd_current": self.pwd_current.get(),
+            "pwd_new": self.pwd_new.get(),
         }
         self._save_session()
         self.busy = True
@@ -2907,6 +3022,14 @@ class PdfGui(_TkBase):
                 )
             elif kind == "even":
                 written = pdf_ops.make_even_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_偶数页")
+            elif kind == "password":
+                action = options["pwd_action"]
+                if action == "set":
+                    written = pdf_ops.encrypt_pdfs(src, dst, options["pwd_new"], progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_加密")
+                elif action == "remove":
+                    written = pdf_ops.decrypt_pdfs(src, dst, options["pwd_current"], progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_解密")
+                else:
+                    written = pdf_ops.change_pdf_passwords(src, dst, options["pwd_current"], options["pwd_new"], progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix or "_加密")
             elif kind == "ofd2pdf":
                 written = ofd_ops.ofd_to_pdfs(src, dst, progress=progress, recursive=options["recursive"], cancel=cancel, suffix=suffix)
             elif kind == "pdf2ofd":

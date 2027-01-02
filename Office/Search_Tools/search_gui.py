@@ -263,7 +263,7 @@ def with_dialog_parent(root, fn):
                 pass
 
 APP_TITLE = "文档搜索"
-APP_VERSION = "0.4.14"
+APP_VERSION = "0.4.15"
 QUERY_MODE_TIP = (
     "多个词时：全部都有 (and) 表示每个词都要出现；任一即可 (or) 表示出现其中一个就算。\n"
     "只输入一个词时，选哪一项结果都一样。打开高级后，这里会禁用，关系改在高级条件里选。"
@@ -297,6 +297,10 @@ COLORS = {
     "hit12": "#c7d2fe",
     "side": "#f8fafc",
     "active": "#e8f0fe",
+    "row": "#ffffff",
+    "row_alt": "#e8eef5",
+    "row_sel": "#dbeafe",
+    "card": "#e8edf3",
 }
 
 FILE_TYPES = (
@@ -319,6 +323,7 @@ CATEGORIES = (
     ("excel", "Excel"),
     ("pdf", "PDF"),
 )
+KIND_LABELS = {key: label for key, label in CATEGORIES if key != "all"}
 SCOPES = (
     ("all", "全部"),
     ("name", "仅文件名"),
@@ -854,6 +859,7 @@ class SearchGui(_TkBase):
         self.tk.call("tk", "scaling", self.system_dpi / 72.0)
         self.ui_font = tkfont.Font(family=self.font_family, size=self._pt(12))
         self.small_font = tkfont.Font(family=self.font_family, size=self._pt(11))
+        self.name_font = tkfont.Font(family=self.font_family, size=self._pt(15), weight="bold")
         self.option_add("*Font", self.ui_font)
         self.configure(bg=COLORS["bg"])
         style = ttk.Style(self)
@@ -1265,6 +1271,13 @@ class SearchGui(_TkBase):
         self._wrap_hints()
         self.status_label = ttk.Label(self, textvariable=self.status, style="Muted.TLabel")
         self.status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(4)))
+        prog = ttk.Frame(self)
+        prog.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(4)))
+        ttk.Label(prog, text="进度", style="Muted.TLabel").pack(side=tk.LEFT)
+        self.progress = ttk.Progressbar(prog, mode="determinate", maximum=100)
+        self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._px(8))
+        self.progress_label = ttk.Label(prog, text="", style="Muted.TLabel")
+        self.progress_label.pack(side=tk.LEFT)
         actions = ttk.Frame(self)
         actions.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(16), pady=(0, self._px(4)))
         ttk.Button(actions, text="打开文件", command=self.open_selected).pack(side=tk.LEFT)
@@ -1314,7 +1327,14 @@ class SearchGui(_TkBase):
         self.results.configure(yscrollcommand=scroll.set, state=tk.DISABLED)
         self.results.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.results.tag_configure("path", foreground=COLORS["accent"], underline=True)
+        self.results.tag_configure("path", foreground=COLORS["accent"], underline=True, font=self.small_font)
+        self.results.tag_configure("name", font=self.name_font, foreground=COLORS["text"])
+        self.results.tag_configure("kind", foreground=COLORS["muted"], font=self.small_font)
+        self.results.tag_configure("folder", foreground=COLORS["accent"], font=self.small_font, underline=True)
+        self.results.tag_configure("row", background=COLORS["row"], spacing1=self._px(10), spacing3=self._px(10), lmargin1=self._px(10), lmargin2=self._px(10), rmargin=self._px(10))
+        self.results.tag_configure("row_alt", background=COLORS["row_alt"], spacing1=self._px(10), spacing3=self._px(10), lmargin1=self._px(10), lmargin2=self._px(10), rmargin=self._px(10))
+        self.results.tag_configure("row_sel", background=COLORS["row_sel"])
+        self.results.tag_configure("gap", background=COLORS["card"], spacing1=0, spacing3=0, font=self.small_font)
         for tag in LEVEL_TAGS:
             self.results.tag_configure(tag, background=COLORS[tag])
         self.results.tag_configure("muted", foreground=COLORS["muted"])
@@ -1793,6 +1813,7 @@ class SearchGui(_TkBase):
         self._render_hits()
         self._refresh_legend()
         self.status.set("已清空。目录和文件类型还在。")
+        self._set_progress(0, 0, "")
         self._focus_query()
 
     def start_search(self) -> None:
@@ -1815,6 +1836,7 @@ class SearchGui(_TkBase):
         self._selected_index = -1
         self._render_hits()
         self.status.set("正在搜索…")
+        self._set_progress(0, 0, "搜索中")
         self._busy = True
         stop = self._stop
         exts = self._selected_exts()
@@ -1830,7 +1852,7 @@ class SearchGui(_TkBase):
 
         def work() -> None:
             def progress(done: int, total: int, _path: str) -> None:
-                self.after(0, lambda: self.status.set(f"正在搜索 {done}/{total}，{workers} 个线程"))
+                self.after(0, self._on_search_progress, done, total, workers)
 
             found = search_ops.search(
                 root,
@@ -1872,10 +1894,11 @@ class SearchGui(_TkBase):
         recursive = self.recursive.get()
         workers = search_ops.default_workers()
         self.status.set("正在转成 txt…")
+        self._set_progress(0, 0, "转换中")
 
         def work() -> None:
             def progress(done: int, total: int, _path: str) -> None:
-                self.after(0, lambda: self.status.set(f"正在转换 {done}/{total}，{workers} 个线程"))
+                self.after(0, self._on_convert_progress, done, total, workers)
 
             converted = search_ops.convert_folder(
                 root,
@@ -1893,6 +1916,34 @@ class SearchGui(_TkBase):
     def stop_search(self) -> None:
         self._stop.set()
 
+    def _set_progress(self, done: int, total: int, label: str) -> None:
+        if not hasattr(self, "progress"):
+            return
+        if total > 0:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=total, value=max(0, min(done, total)))
+            self.progress_label.configure(text=label or f"{done}/{total}")
+        elif label:
+            self.progress.configure(mode="indeterminate", maximum=100)
+            self.progress.start(12)
+            self.progress_label.configure(text=label)
+        else:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=100, value=0)
+            self.progress_label.configure(text="")
+
+    def _on_search_progress(self, done: int, total: int, workers: int) -> None:
+        if not self._busy:
+            return
+        self.status.set(f"正在搜索 {done}/{total}，{workers} 个线程")
+        self._set_progress(done, total, f"{done}/{total}")
+
+    def _on_convert_progress(self, done: int, total: int, workers: int) -> None:
+        if not self._busy:
+            return
+        self.status.set(f"正在转换 {done}/{total}，{workers} 个线程")
+        self._set_progress(done, total, f"{done}/{total}")
+
     def _show_result(self, found: search_ops.SearchResult) -> None:
         self._busy = False
         self._hits = found.hits
@@ -1902,6 +1953,10 @@ class SearchGui(_TkBase):
         bits = [f"{len(found.hits)} 条", f"看过 {found.scanned} 个文件"]
         if found.stopped:
             bits.append("已停止")
+            self._set_progress(found.scanned, max(found.scanned, 1), "已停止")
+        else:
+            bits.insert(0, "搜索完成")
+            self._set_progress(1, 1, "完成")
         if found.empty_pdf:
             bits.append(f"{found.empty_pdf} 份 PDF 没有可搜索文字")
         if found.limited:
@@ -1919,6 +1974,10 @@ class SearchGui(_TkBase):
         bits = [f"写出 {len(converted.written)} 个 txt", converted.out_dir]
         if converted.stopped:
             bits.append("已停止")
+            self._set_progress(len(converted.written), max(len(converted.written), 1), "已停止")
+        else:
+            bits.insert(0, "转换完成")
+            self._set_progress(1, 1, "完成")
         if converted.limited:
             bits.append(f"{len(converted.limited)} 项功能受限")
         elif converted.skipped:
@@ -1980,29 +2039,52 @@ class SearchGui(_TkBase):
             self.results.insert(tk.END, "没有结果", "muted")
         for index, hit in enumerate(self._visible):
             start = self.results.index(tk.END)
-            path_start = self.results.index(tk.END)
-            self._insert_highlighted(hit.path, patterns)
+            kind = KIND_LABELS.get(hit.kind, hit.kind)
+            self.results.insert(tk.END, f"{kind}  ", "kind")
+            name_start = self.results.index(tk.END)
+            self._insert_highlighted(os.path.basename(hit.path), patterns)
+            self.results.tag_add("name", name_start, self.results.index(tk.END))
+            if hit.line:
+                self.results.insert(tk.END, f"    第 {hit.line} 行", "muted")
             self.results.insert(tk.END, "\n")
-            self.results.tag_add("path", path_start, self.results.index(tk.END))
-            self.results.tag_add(f"hitrow{index}", start, self.results.index(tk.END))
-            line = f"第 {hit.line} 行\n" if hit.line else ""
-            if line:
-                self.results.insert(tk.END, line, "muted")
-            self._insert_highlighted(hit.snippet, patterns)
+            folder = os.path.dirname(hit.path) or hit.path
+            folder_start = self.results.index(tk.END)
+            self.results.insert(tk.END, folder, ("folder", "path"))
             self.results.insert(tk.END, "\n")
-            shown = self._hit_keyword_labels(hit, patterns)
-            if shown:
-                self.results.insert(tk.END, "关键词 ", "muted")
-                for word_index, (word, tag) in enumerate(shown):
-                    if word_index:
-                        self.results.insert(tk.END, " ")
-                    self.results.insert(tk.END, f" {word} ", tag)
-                self.results.insert(tk.END, "\n")
+            snippet = (hit.snippet or "").strip()
+            if hit.kind == "name" and snippet == os.path.basename(hit.path):
+                self.results.insert(tk.END, "文件名匹配", "muted")
+            else:
+                self._insert_highlighted(snippet, patterns)
             self.results.insert(tk.END, "\n")
-            self.results.tag_add(f"hitrow{index}", start, self.results.index(tk.END))
+            end = self.results.index(tk.END)
+            row_tag = "row_alt" if index % 2 else "row"
+            self.results.tag_add(row_tag, start, end)
+            self.results.tag_add(f"hitrow{index}", start, end)
+            self.results.insert(tk.END, "\n", "gap")
         self.results.configure(state=tk.DISABLED)
         self._selected_index = 0 if self._visible else -1
+        self._paint_selection()
         self._refresh_legend()
+
+    def _paint_selection(self) -> None:
+        if not hasattr(self, "results"):
+            return
+        self.results.configure(state=tk.NORMAL)
+        self.results.tag_remove("row_sel", "1.0", tk.END)
+        if 0 <= self._selected_index < len(self._visible):
+            ranges = self.results.tag_ranges(f"hitrow{self._selected_index}")
+            if len(ranges) == 2:
+                self.results.tag_add("row_sel", ranges[0], ranges[1])
+                self.results.tag_raise("row_sel")
+                self.results.tag_raise("kind")
+                self.results.tag_raise("folder")
+                self.results.tag_raise("path")
+                self.results.tag_raise("muted")
+                self.results.tag_raise("name")
+                for tag in LEVEL_TAGS:
+                    self.results.tag_raise(tag)
+        self.results.configure(state=tk.DISABLED)
 
     def _hit_keyword_labels(self, hit: search_ops.Hit, patterns: list[tuple[str, re.Pattern[str]]]) -> list[tuple[str, str]]:
         return [(word, tag) for word, tag, _source in self._keyword_items()]
@@ -2017,6 +2099,7 @@ class SearchGui(_TkBase):
 
     def _click_result(self, event) -> None:
         self._selected_index = self._hit_index_at(event)
+        self._paint_selection()
         index = self.results.index(f"@{event.x},{event.y}")
         if "path" in self.results.tag_names(index):
             self.open_selected_folder()

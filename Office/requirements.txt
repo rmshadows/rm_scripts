@@ -8,5 +8,6 @@ pdf2image
 Pillow
 pypdf
 PyPDF2
+cryptography
 python-docx
 tkinterdnd2

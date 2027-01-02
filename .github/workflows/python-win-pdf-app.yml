@@ -69,7 +69,8 @@ jobs:
             splitPDFPages.py \
             pdf_vector_to_size.py \
             make_even_pdf.py \
-            pdf_to_image_pdf.py
+            pdf_to_image_pdf.py \
+            pdf_password.py
           do
             python -m PyInstaller --noconfirm --clean -F "$script"
           done
@@ -200,7 +201,8 @@ jobs:
             splitPDFPages.py \
             pdf_vector_to_size.py \
             make_even_pdf.py \
-            pdf_to_image_pdf.py
+            pdf_to_image_pdf.py \
+            pdf_password.py
           do
             "$PY" -m PyInstaller --noconfirm --clean -F "$script"
           done

@@ -28,6 +28,43 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+
+def _child_env_without_bundle(env: Optional[dict] = None) -> dict:
+    """打包程序的 LD_LIBRARY_PATH 会盖住系统里的 pdftotext。调用外部程序时改用系统库。"""
+    cleaned = os.environ.copy() if env is None else dict(env)
+    if not getattr(sys, "frozen", False):
+        return cleaned
+    mei = getattr(sys, "_MEIPASS", "") or ""
+    kept = []
+    for part in cleaned.get("LD_LIBRARY_PATH", "").split(":"):
+        if not part:
+            continue
+        if mei and (part == mei or part.startswith(mei + os.sep)):
+            continue
+        kept.append(part)
+    if kept:
+        cleaned["LD_LIBRARY_PATH"] = ":".join(kept)
+    else:
+        cleaned.pop("LD_LIBRARY_PATH", None)
+    return cleaned
+
+
+def _install_frozen_child_env() -> None:
+    if not getattr(sys, "frozen", False) or getattr(subprocess, "_searchtools_child_env", False):
+        return
+    original = subprocess.Popen
+
+    class _Popen(original):
+        def __init__(self, *args, **kwargs):
+            kwargs["env"] = _child_env_without_bundle(kwargs.get("env"))
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _Popen
+    subprocess._searchtools_child_env = True
+
+
+_install_frozen_child_env()
+
 Progress = Optional[Callable[[int, int, str], None]]
 Cancel = Optional[Callable[[], bool]]
 
