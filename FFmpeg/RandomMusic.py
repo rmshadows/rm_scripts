@@ -76,6 +76,16 @@ def run_ffmpeg(cmd: list[str], payload: bytes | None = None) -> None:
         raise SystemExit(f"ffmpeg 失败:\n{err}")
 
 
+def draw_copy_progress(index: int, copies: int, dest: Path) -> None:
+    width = 28
+    pct = int(100 * index / copies) if copies else 100
+    filled = pct * width // 100
+    bar = ("=" * filled).ljust(width)
+    print(f"\r拼接 [{bar}] {pct:3d}%  {index}/{copies}  {dest.name}", end="", flush=True)
+    if index >= copies:
+        print()
+
+
 def concat_from_disk(files: list[Path], dest: Path) -> None:
     list_path = dest.with_suffix(".txt")
     write_playlist(files, list_path)
@@ -138,13 +148,12 @@ def random_music(folder: Path, copies: int) -> None:
         random.shuffle(order)
         dest = output_path(folder, ext, index)
         write_playlist(order, dest.with_suffix(".txt"))
-        print(dest)
         if cached is None:
             concat_from_disk(order, dest)
         else:
             by_name = {path.name: blob for path, blob in zip(files, cached)}
             concat_from_memory([by_name[path.name] for path in order], dest)
-        print(f"完成 {dest}")
+        draw_copy_progress(index, copies, dest)
 
 
 def main() -> None:

@@ -54,6 +54,10 @@
 set -u
 shopt -s nullglob
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ffmpeg_progress.sh
+source "$SCRIPT_DIR/ffmpeg_progress.sh"
+
 # ============ 默认参数（配置面板）===========
 
 # 输出帧率
@@ -190,6 +194,7 @@ echo "------------------------------------------------"
 for f in "${FILES[@]}"; do
   [ -e "$f" ] || { echo "找不到文件: $f"; continue; }
   echo "处理: $f"
+  duration=$(ffmpeg_duration "$f")
 
   if [[ "$FPS" == "auto" ]]; then
     FPS_USE=$(ffprobe -v error -select_streams v:0 \
@@ -203,7 +208,8 @@ for f in "${FILES[@]}"; do
 
   case "$MODE" in
     prores)
-      ffmpeg -y -i "$f" \
+      ffmpeg_run "$duration" "VFR $f" \
+        ffmpeg -y -i "$f" \
         -vf "fps=${FPS_USE}" -fps_mode cfr \
         -c:v prores_ks -profile:v "$QUALITY" \
         -pix_fmt yuv422p10le \
@@ -213,21 +219,24 @@ for f in "${FILES[@]}"; do
 
     iframe)
       if [[ "$GPU" == "nvenc" ]]; then
-        ffmpeg -y -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -i "$f" \
           -vf "fps=${FPS_USE}" -fps_mode cfr \
           -c:v h264_nvenc -preset p1 -tune ll \
           -g 1 -keyint_min 1 -sc_threshold 0 \
           -c:a pcm_s16le \
           "${f%.*}_EDIT_${FPS_USE}fps_IFRAME.mp4"
       elif [[ "$GPU" == "vaapi" ]]; then
-        ffmpeg -y -vaapi_device "$VAAPI_DEVICE" -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -vaapi_device "$VAAPI_DEVICE" -i "$f" \
           -vf "fps=${FPS_USE},format=nv12,hwupload" -fps_mode cfr \
           -c:v h264_vaapi -qp "$QUALITY" \
           -g 1 -keyint_min 1 -sc_threshold 0 \
           -c:a pcm_s16le \
           "${f%.*}_EDIT_${FPS_USE}fps_IFRAME.mp4"
       else
-        ffmpeg -y -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -i "$f" \
           -vf "fps=${FPS_USE}" -fps_mode cfr \
           -c:v libx264 -preset ultrafast -crf "$QUALITY" \
           -g 1 -keyint_min 1 -sc_threshold 0 \
@@ -240,19 +249,22 @@ for f in "${FILES[@]}"; do
       # 体积最接近源文件：普通长 GOP H.264
       # 音频：默认 aac 192k（更接近源文件大小；比 pcm 小很多）
       if [[ "$GPU" == "vaapi" ]]; then
-        ffmpeg -y -vaapi_device "$VAAPI_DEVICE" -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -vaapi_device "$VAAPI_DEVICE" -i "$f" \
           -vf "fps=${FPS_USE},format=nv12,hwupload" -fps_mode cfr \
           -c:v h264_vaapi -qp "$QUALITY" \
           -c:a aac -b:a 192k \
           "${f%.*}_EDIT_${FPS_USE}fps_CFR.mp4"
       elif [[ "$GPU" == "nvenc" ]]; then
-        ffmpeg -y -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -i "$f" \
           -vf "fps=${FPS_USE}" -fps_mode cfr \
           -c:v h264_nvenc -preset p4 -cq "$QUALITY" \
           -c:a aac -b:a 192k \
           "${f%.*}_EDIT_${FPS_USE}fps_CFR.mp4"
       else
-        ffmpeg -y -i "$f" \
+        ffmpeg_run "$duration" "VFR $f" \
+          ffmpeg -y -i "$f" \
           -vf "fps=${FPS_USE}" -fps_mode cfr \
           -c:v libx264 -preset slow -crf "$QUALITY" \
           -c:a aac -b:a 192k \

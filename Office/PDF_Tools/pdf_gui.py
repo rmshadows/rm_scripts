@@ -23,7 +23,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -145,13 +145,36 @@ def _add_path(path: Path) -> None:
         sys.path.insert(0, text)
 
 
+def _drop_user_python_paths() -> None:
+    blocked = (
+        str(Path.home() / ".PythonVenv"),
+        str(_user_deps_dir()),
+    )
+    sys.path[:] = [item for item in sys.path if item and not any(mark in item for mark in blocked)]
+
+
 def _add_venv_site() -> None:
-    """Office 的依赖装在 ~/.PythonVenv。系统 Python 重开窗口时也要能找到。"""
+    """Office 的依赖装在 ~/.PythonVenv。系统 Python 重开窗口时也要能找到。打包程序只用自带依赖。"""
+    if getattr(sys, "frozen", False):
+        _drop_user_python_paths()
+        return
     root = Path.home() / ".PythonVenv" / "lib"
     if root.is_dir():
         for site in sorted(root.glob("python*/site-packages")):
             _add_path(site)
     _add_path(_user_deps_dir())
+
+
+def _tk_int(value, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(str(value))
+        except (TypeError, ValueError):
+            return default
 
 
 def _missing_runtime_packages() -> list[str]:
@@ -1511,7 +1534,7 @@ class PdfGui(_TkBase):
 
     def _count_path_lines(self, box) -> int:
         box.update_idletasks()
-        current = max(1, int(box.cget("height")))
+        current = max(1, _tk_int(box.cget("height"), 1))
         first, last = box.yview()
         if last - first < 0.999:
             visible = max(last - first, 0.001)
@@ -1536,13 +1559,13 @@ class PdfGui(_TkBase):
         try:
             if not box.winfo_exists():
                 return
-            current = max(1, int(box.cget("height")))
+            current = max(1, _tk_int(box.cget("height"), 1))
             wanted = max(1, min(4, self._count_path_lines(box)))
             if current != wanted:
                 box.configure(height=wanted)
                 box.update_idletasks()
                 wanted = max(1, min(4, self._count_path_lines(box)))
-                if int(box.cget("height")) != wanted:
+                if _tk_int(box.cget("height"), 1) != wanted:
                     box.configure(height=wanted)
         except tk.TclError:
             pass

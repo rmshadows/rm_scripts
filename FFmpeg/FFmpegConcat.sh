@@ -13,6 +13,10 @@ EXT="MP4"
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ffmpeg_progress.sh
+source "$SCRIPT_DIR/ffmpeg_progress.sh"
+
 if [[ $# -ge 1 ]]; then
     EXT="$1"
 fi
@@ -33,6 +37,7 @@ list=$(mktemp)
 trap 'rm -f "$list"' EXIT
 
 count=0
+files=()
 while IFS= read -r -d '' path; do
     base=$(basename "$path")
     if [[ "$base" == "$OUTPUT" ]]; then
@@ -41,6 +46,7 @@ while IFS= read -r -d '' path; do
     full="$PWD/$base"
     escaped=${full//\'/\'\\\'\'}
     printf "file '%s'\n" "$escaped" >> "$list"
+    files+=("$full")
     count=$((count + 1))
 done < <(find . -maxdepth 1 -type f -iname "*.${ext}" ! -name '.*' -print0 | sort -zV)
 
@@ -50,10 +56,9 @@ if [[ "$count" -eq 0 ]]; then
 fi
 
 echo "将按此顺序合并 ${count} 个 .${ext} 文件到 ${OUTPUT}："
-while IFS= read -r -d '' path; do
-    base=$(basename "$path")
-    [[ "$base" == "$OUTPUT" ]] && continue
-    echo "  $base"
-done < <(find . -maxdepth 1 -type f -iname "*.${ext}" ! -name '.*' -print0 | sort -zV)
+for full in "${files[@]}"; do
+    echo "  $(basename "$full")"
+done
 
-ffmpeg -f concat -safe 0 -i "$list" -c copy "$OUTPUT"
+duration=$(ffmpeg_sum_durations "${files[@]}")
+ffmpeg_run "$duration" "合并" ffmpeg -f concat -safe 0 -i "$list" -c copy "$OUTPUT"

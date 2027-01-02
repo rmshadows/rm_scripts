@@ -6,6 +6,10 @@
 #🎞 所有视频（mp4 + mov + avi）
 #./vfr_to_edit.sh -i all -f 60 -m iframe -q 18
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ffmpeg_progress.sh
+source "$SCRIPT_DIR/ffmpeg_progress.sh"
+
 # ================= 默认参数 =================
 FPS=60
 MODE="prores"              # prores | iframe
@@ -99,9 +103,11 @@ echo "----------------------------------"
 for f in "${FILES[@]}"; do
   [ -e "$f" ] || continue
   echo "处理: $f"
+  duration=$(ffmpeg_duration "$f")
 
   if [[ "$MODE" == "prores" ]]; then
-    ffmpeg -y -i "$f" \
+    ffmpeg_run "$duration" "VFR $f" \
+      ffmpeg -y -i "$f" \
       -vf "fps=${FPS}" -vsync cfr \
       -c:v prores_ks -profile:v "$QUALITY" \
       -pix_fmt yuv422p10le \
@@ -109,7 +115,8 @@ for f in "${FILES[@]}"; do
       "${f%.*}_EDIT_${FPS}fps_PRORES.mov"
 
   elif [[ "$MODE" == "iframe" ]]; then
-    ffmpeg -y -i "$f" \
+    ffmpeg_run "$duration" "VFR $f" \
+      ffmpeg -y -i "$f" \
       -vf "fps=${FPS}" -vsync cfr \
       -c:v libx264 -preset ultrafast -crf "$QUALITY" \
       -g 1 -keyint_min 1 -sc_threshold 0 \

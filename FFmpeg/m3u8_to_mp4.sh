@@ -21,6 +21,10 @@ fi
 set -u
 set -o pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ffmpeg_progress.sh
+source "$SCRIPT_DIR/ffmpeg_progress.sh"
+
 : '
 【可调整的固定参数（只改这里，不用运行传参）】
   OVERWRITE="1"          # 1 覆盖输出；0 输出存在则跳过
@@ -89,16 +93,29 @@ sanitize_m3u8() {
   tr -d '\r' < "$src" > "$dst"
 }
 
-# 运行命令并把 stdout/stderr 写入 log；失败打印末尾 25 行
+m3u8_duration() {
+  local file="$1"
+  awk '
+    /^#EXTINF:/ {
+      split($0, a, ":")
+      split(a[2], b, ",")
+      total += b[1] + 0
+    }
+    END { printf "%.3f\n", total + 0 }
+  ' "$file"
+}
+
+# 运行 ffmpeg，终端显示进度。失败时把错误追加到日志。
 run_with_log() {
-  local logfile="$1"; shift
-  # shellcheck disable=SC2068
-  "$@" >"$logfile" 2>&1
-  local rc=$?
+  local logfile="$1" duration="$2" label="$3"
+  shift 3
+  local rc=0
+  ffmpeg_run "$duration" "$label" "$@" || rc=$?
   if [[ $rc -ne 0 ]]; then
-    echo "—— 失败，日志末尾 25 行：$logfile ——"
-    tail -n 25 "$logfile" || true
-    echo "—— end ——"
+    echo "ffmpeg 失败: $label" >>"$logfile"
+    echo "—— 失败，详见上方错误 ——"
+  else
+    echo "完成: $label" >>"$logfile"
   fi
   return $rc
 }
@@ -110,6 +127,8 @@ convert_hls() {
   local m3u8="$1"
   local out="$2"
   local logfile="$3"
+  local duration
+  duration=$(m3u8_duration "$m3u8")
 
   local ff=(ffmpeg -hide_banner)
   [[ "$OVERWRITE" == "1" ]] && ff+=(-y) || ff+=(-n)
@@ -131,19 +150,19 @@ convert_hls() {
     [[ "$ADD_AAC_BSF" == "1" ]] && ff_copy+=(-bsf:a aac_adtstoasc)
     ff_copy+=("$out")
 
-    if run_with_log "$logfile" "${ff_copy[@]}"; then
+    if run_with_log "$logfile" "$duration" "m3u8 $out" "${ff_copy[@]}"; then
       return 0
     fi
 
     # copy 失败再重编码
     local ff_re=("${ff[@]}" -c:v libx264 -c:a aac -movflags +faststart "$out")
-    run_with_log "$logfile" "${ff_re[@]}"
+    run_with_log "$logfile" "$duration" "m3u8 $out" "${ff_re[@]}"
     return $?
   else
     ff+=(-c copy -movflags +faststart)
     [[ "$ADD_AAC_BSF" == "1" ]] && ff+=(-bsf:a aac_adtstoasc)
     ff+=("$out")
-    run_with_log "$logfile" "${ff[@]}"
+    run_with_log "$logfile" "$duration" "m3u8 $out" "${ff[@]}"
     return $?
   fi
 }
@@ -155,6 +174,8 @@ convert_concat() {
   local m3u8="$1"
   local out="$2"
   local logfile="$3"
+  local duration
+  duration=$(m3u8_duration "$m3u8")
   local base="${m3u8%.m3u8}"
 
   local m3u8_dir
@@ -263,7 +284,7 @@ convert_concat() {
   [[ "$ADD_AAC_BSF" == "1" ]] && ff+=(-bsf:a aac_adtstoasc)
   ff+=("$out")
 
-  if run_with_log "$logfile" "${ff[@]}"; then
+  if run_with_log "$logfile" "$duration" "m3u8 $out" "${ff[@]}"; then
     # 成功回滚
     if [[ "$FIX_NOEXT" == "1" && -s "$mapfile" && "$KEEP_RENAMED" == "0" ]]; then
       while IFS= read -r pair || [[ -n "$pair" ]]; do

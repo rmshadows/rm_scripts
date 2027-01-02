@@ -106,6 +106,8 @@ def local_site() -> Path:
 
 
 def add_local_site() -> None:
+    if getattr(sys, "frozen", False):
+        return
     path = local_site()
     text = str(path)
     if path.is_dir() and text not in sys.path:

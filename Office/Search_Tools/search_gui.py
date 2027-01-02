@@ -44,12 +44,39 @@ def _add_path(path: Path) -> None:
         sys.path.insert(0, text)
 
 
+def _drop_user_python_paths() -> None:
+    blocked = [str(Path.home() / ".PythonVenv")]
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    blocked.append(str(Path(cache) / "search-tools" / "site-packages"))
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        blocked.append(str(Path(base) / "search-tools" / "site-packages"))
+    elif sys.platform == "darwin":
+        blocked.append(str(Path.home() / "Library" / "Caches" / "search-tools" / "site-packages"))
+    sys.path[:] = [item for item in sys.path if item and not any(mark in item for mark in blocked)]
+
+
 def _add_venv_site() -> None:
-    """Office 依赖在 ~/.PythonVenv。改用系统 Python 开窗口时也要能找到。"""
+    """Office 依赖在 ~/.PythonVenv。改用系统 Python 开窗口时也要能找到。打包程序只用自带依赖。"""
+    if getattr(sys, "frozen", False):
+        _drop_user_python_paths()
+        return
     root = Path.home() / ".PythonVenv" / "lib"
     if root.is_dir():
         for site in sorted(root.glob("python*/site-packages")):
             _add_path(site)
+
+
+def _tk_int(value, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(str(value))
+        except (TypeError, ValueError):
+            return default
 
 
 def _linux_tk_looks_limited() -> bool:
@@ -236,7 +263,7 @@ def with_dialog_parent(root, fn):
                 pass
 
 APP_TITLE = "文档搜索"
-APP_VERSION = "0.4.13"
+APP_VERSION = "0.4.14"
 QUERY_MODE_TIP = (
     "多个词时：全部都有 (and) 表示每个词都要出现；任一即可 (or) 表示出现其中一个就算。\n"
     "只输入一个词时，选哪一项结果都一样。打开高级后，这里会禁用，关系改在高级条件里选。"
@@ -706,7 +733,7 @@ class FlowBar(ttk.Frame):
             x += item_w + gap
             row_h = max(row_h, item_h)
         need_h = max(y + row_h, 1)
-        if abs(int(self.cget("height") or 0) - need_h) > 1 or abs(self.winfo_reqheight() - need_h) > 1:
+        if abs(_tk_int(self.cget("height")) - need_h) > 1 or abs(self.winfo_reqheight() - need_h) > 1:
             self.configure(height=need_h)
 
 
