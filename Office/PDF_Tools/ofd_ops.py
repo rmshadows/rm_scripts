@@ -128,13 +128,14 @@ def converter_help_text() -> str:
         f"  3. 解压，得到 {name}\n"
         f"  4. 把 {name} 放到：\n"
         f"     {dest}\n"
-        "  5. 回到窗口再点开始。也可以点「下载转换器」。\n\n"
+        "  5. 回到窗口再点开始。也可以点「下载转换器」。\n"
+        "     已经下载好的压缩包或程序，点「选择本地文件」，窗口会帮你装到上述位置。\n\n"
         f"当前版本：{CONVERTER_VERSION}\n"
         f"直链：{url}\n\n"
         "也可以把转换器加入 PATH。\n"
         "建议安装中文字体，例如 fonts-noto-cjk。\n"
         "电子签章转成 PDF 后一般只保留印章图，不能再验签。\n"
-        "下载可填代理，例如 10808 或 http://127.0.0.1:10808。空着则先看系统代理，再看本机 10808。"
+        "需要代理时，在安装依赖窗口里填写。默认不用代理。"
     )
 
 
@@ -149,11 +150,60 @@ def local_download_proxy() -> Optional[str]:
     return pdf_ops.resolve_download_proxy()
 
 
+def install_converter_from_path(path: str, progress: Progress = None) -> str:
+    """把用户选的压缩包或 ofd-converter 装到本工具目录。"""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        raise RuntimeError(f"文件不存在：{path}")
+    dest_dir = user_converter_dir()
+    dest = user_converter_path()
+    os.makedirs(dest_dir, exist_ok=True)
+    want = {converter_bin_name().lower(), "ofd-converter", "ofd-converter.exe"}
+    tmp_dir = ""
+
+    def pick(root: str) -> Optional[str]:
+        fallback = None
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                lower = name.lower()
+                full = os.path.join(dirpath, name)
+                if lower in want:
+                    return full
+                if lower.startswith("ofd-converter") and not lower.endswith((".zip", ".txt", ".md")):
+                    fallback = fallback or full
+        return fallback
+
+    try:
+        extracted = None
+        if os.path.isfile(path) and (
+            os.path.basename(path).lower() in want or os.path.basename(path).lower().startswith("ofd-converter")
+        ) and not path.lower().endswith((".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
+            extracted = path
+        elif os.path.isdir(path):
+            extracted = pick(path)
+        elif os.path.isfile(path):
+            tmp_dir = tempfile.mkdtemp(prefix="ofd-converter-local-")
+            pdf_ops.log(progress, f"正在解开：{path}")
+            pdf_ops._extract_archive(path, tmp_dir)
+            extracted = pick(tmp_dir)
+        if not extracted:
+            raise RuntimeError("这里面没有找到 ofd-converter。请选择发布页上的压缩包，或已经解压出来的程序。\n" + converter_help_text())
+        shutil.copy2(extracted, dest)
+        if not sys.platform.startswith("win"):
+            os.chmod(dest, os.stat(dest).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        pdf_ops.log(progress, f"已安装：{dest}")
+        return dest
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def download_converter(progress: Progress = None, version: str = CONVERTER_VERSION, proxy: Optional[str] = None) -> str:
     url = converter_download_url(version)
     dest_dir = user_converter_dir()
     dest = user_converter_path()
     os.makedirs(dest_dir, exist_ok=True)
+    pdf_ops.log(progress, "计划安装到：" + dest)
     pdf_ops.log(progress, f"下载 ofd-converter（{version}）…")
     tmp_dir = tempfile.mkdtemp(prefix="ofd-converter-")
     zip_path = os.path.join(tmp_dir, detect_asset())
@@ -162,24 +212,7 @@ def download_converter(progress: Progress = None, version: str = CONVERTER_VERSI
             pdf_ops.download_file(url, zip_path, progress=progress, proxy=proxy)
         except RuntimeError as exc:
             raise RuntimeError(f"{exc}\n请按下面说明手动下载：\n{converter_help_text()}") from exc
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp_dir)
-        extracted = None
-        want = {converter_bin_name(), "ofd-converter", "ofd-converter.exe"}
-        for root, _dirs, files in os.walk(tmp_dir):
-            for name in files:
-                if name in want:
-                    extracted = os.path.join(root, name)
-                    break
-            if extracted:
-                break
-        if not extracted:
-            raise RuntimeError(f"压缩包里没有找到 ofd-converter。请打开 {CONVERTER_LATEST} 手动下载。")
-        shutil.copy2(extracted, dest)
-        if not sys.platform.startswith("win"):
-            os.chmod(dest, os.stat(dest).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        pdf_ops.log(progress, f"已安装：{dest}")
-        return dest
+        return install_converter_from_path(zip_path, progress=progress)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

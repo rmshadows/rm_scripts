@@ -304,22 +304,57 @@ gui_share() {
         --text="虚拟机里用这个名字认出该文件夹。一般保持 Share。" \
         --entry-text="Share") || return 0
     tag="${tag:-Share}"
-    where=$(zenity --list --title="虚拟机里挂到哪里" --width=520 --height=220 \
-        --radiolist --column="" --column="位置" --column="说明" \
-        TRUE "media" "默认。挂到 /media/用户名/${tag}，文件管理器侧栏能看到" \
-        FALSE "mnt" "挂到 /mnt/${tag}") || return 0
-    where="${where:-media}"
+    local kind proxy
+    kind=$("$SCRIPT_DIR/4-kvm_share.sh" guest-kind "$name" 2>/dev/null || echo unknown)
+    if [ "$kind" = "windows" ]; then
+        where=$(zenity --entry --title="Windows 盘符" --width=420 \
+            --text="Windows 里会把这个文件夹挂成一个盘。默认 Z:。" \
+            --entry-text="Z:") || return 0
+        where="${where:-Z:}"
+        proxy=$(zenity --entry --title="下载代理" --width=460 \
+            --text="下载 VirtIO 和 WinFsp 时用的代理。\n可填 10808，或 http://127.0.0.1:10808。\n空着会自动用系统代理或本机 10808。填 none 表示直连。" \
+            --entry-text="") || return 0
+    else
+        where=$(zenity --list --title="虚拟机里挂到哪里" --width=520 --height=240 \
+            --radiolist --column="" --column="位置" --column="说明" \
+            TRUE "media" "默认。挂到 /media/用户名/${tag}，文件管理器侧栏能看到" \
+            FALSE "mnt" "挂到 /mnt/${tag}" \
+            FALSE "Z:" "如果这是 Windows，挂成 Z: 盘") || return 0
+        where="${where:-media}"
+        proxy=""
+        if [ "$where" = "Z:" ]; then
+            proxy=$(zenity --entry --title="下载代理" --width=460 \
+                --text="下载 VirtIO 和 WinFsp 时用的代理。\n可填 10808。空着会自动检测。填 none 表示直连。" \
+                --entry-text="") || return 0
+        fi
+    fi
     out=$(mktemp)
+    if [ "$kind" = "windows" ] || [ "$where" = "Z:" ]; then
+        if [ "${proxy:-}" = "none" ] || [ "${proxy:-}" = "NONE" ]; then
+            export KVM_DOWNLOAD_PROXY="none"
+        elif [ -n "${proxy:-}" ]; then
+            export KVM_DOWNLOAD_PROXY="$proxy"
+        else
+            export KVM_DOWNLOAD_PROXY="$(kvm_resolve_download_proxy || echo none)"
+        fi
+        zenity --info --title="Windows 共享" --width=460 \
+            --text="接下来会准备 VirtIO 和 WinFsp。\n如果本机还没有这些文件，需要下载，virtio-win.iso 比较大，请稍等。" || true
+    fi
     if "$SCRIPT_DIR/4-kvm_share.sh" add "$name" "$path" "$tag" "$where" >"$out" 2>&1; then
-        zenity --text-info --title="请到虚拟机里面执行这些命令" \
+        zenity --text-info --title="请到虚拟机里面按这些步骤设置" \
             --width=680 --height=460 --filename="$out" || true
-        if zenity --question --title="虚拟机" --width=460 \
-            --text="要现在启动虚拟机，并尝试自动挂载共享文件夹吗？\n这需要虚拟机里已经安装 qemu-guest-agent。"; then
-            if [ "$where" = "mnt" ]; then
-                "$SCRIPT_DIR/4-kvm_share.sh" setup --start --mnt "$name" >>"$out" 2>&1 || true
-            else
-                "$SCRIPT_DIR/4-kvm_share.sh" setup --start --media "$name" >>"$out" 2>&1 || true
+        if zenity --question --title="虚拟机" --width=480 \
+            --text="要现在启动虚拟机，并尝试自动设置共享吗？\nLinux 需要 qemu-guest-agent。\nWindows 会尽量自动安装驱动并挂上盘符；若还没有来宾工具，会提示先从光盘安装。"; then
+            local -a setup_args=(setup --start)
+            case "$where" in
+                mnt) setup_args+=(--mnt) ;;
+                media) setup_args+=(--media) ;;
+                *) setup_args+=(--letter "$where") ;;
+            esac
+            if [ -n "${proxy:-}" ]; then
+                setup_args+=(--proxy "$proxy")
             fi
+            "$SCRIPT_DIR/4-kvm_share.sh" "${setup_args[@]}" "$name" >>"$out" 2>&1 || true
             zenity --text-info --title="自动配置结果" --width=680 --height=360 --filename="$out" || true
         fi
     else

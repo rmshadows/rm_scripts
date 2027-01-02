@@ -215,7 +215,7 @@ kvm_config_save() {
     local uri="$1"
     cat > "$KVM_CONFIG_FILE" <<EOF
 # KVM Manager 本地配置（可手工编辑）
-# 重新配置: ./kvm_info.sh --setup
+# 重新配置: ./0-kvm_info.sh --setup
 # 示例见 kvm.conf.example
 
 KVM_VIRSH_URI="$uri"
@@ -226,7 +226,7 @@ EOF
 kvm_config_hint() {
     echo
     kvm_info "配置已写入: $KVM_CONFIG_FILE"
-    kvm_info "下次可直接运行脚本；修改连接请编辑 KVM_VIRSH_URI，或执行: ./kvm_info.sh --setup"
+    kvm_info "下次可直接运行脚本；修改连接请编辑 KVM_VIRSH_URI，或执行: ./0-kvm_info.sh --setup"
     echo
 }
 
@@ -234,18 +234,18 @@ kvm_config_hint() {
 kvm_probe_uri() {
     local uri="$1"
     local count
-    if ! virsh -c "$uri" uri &>/dev/null; then
+    if ! timeout 15 virsh -c "$uri" uri &>/dev/null; then
         echo "不可连接"
         return 1
     fi
-    count=$(virsh -c "$uri" list --all --name 2>/dev/null | sed '/^$/d' | wc -l)
+    count=$(timeout 15 virsh -c "$uri" list --all --name 2>/dev/null | sed '/^$/d' | wc -l)
     echo "可连接, ${count} 台虚拟机"
 }
 
 # 首次 / 重新配置向导
 kvm_config_wizard() {
     if [ ! -t 0 ]; then
-        kvm_die "未找到配置 $KVM_CONFIG_FILE。请在本机交互运行: ./kvm_info.sh --setup；或设置环境变量 KVM_VIRSH_URI。"
+        kvm_die "未找到配置 $KVM_CONFIG_FILE。请在本机交互运行: ./0-kvm_info.sh --setup；或设置环境变量 KVM_VIRSH_URI。"
     fi
 
     kvm_require_virsh_cmd
@@ -331,7 +331,7 @@ kvm_ensure_config() {
         kvm_config_wizard
     fi
     kvm_config_load
-    [ -n "${KVM_VIRSH_URI:-}" ] || kvm_die "未配置 KVM_VIRSH_URI。请运行: ./kvm_info.sh --setup"
+    [ -n "${KVM_VIRSH_URI:-}" ] || kvm_die "未配置 KVM_VIRSH_URI。请运行: ./0-kvm_info.sh --setup"
 }
 
 # 统一 virsh 调用（使用已配置的 URI）
@@ -351,9 +351,10 @@ kvm_require_virsh_cmd() {
 
 # 检查 virsh / libvirt 连接
 kvm_require_virsh() {
+    local uri="${KVM_VIRSH_URI:-qemu:///system}"
     kvm_require_virsh_cmd
-    if ! kvm_virsh uri &>/dev/null; then
-        kvm_die "无法连接 libvirt（${KVM_VIRSH_URI:-默认}）。请确认 libvirtd 已运行且当前用户有权限，或运行 ./kvm_info.sh --setup 更换连接。"
+    if ! timeout 15 virsh -c "$uri" uri &>/dev/null; then
+        kvm_die "无法连接 libvirt（${uri}）。请确认 libvirtd 已运行。管理员请用 sudo kvm-manager；普通用户若一直卡住，把账号加入 libvirt 组后重新登录。更换连接可运行 ./0-kvm_info.sh --setup。"
     fi
 }
 
@@ -546,7 +547,7 @@ kvm_confirm() {
 kvm_require_shutoff() {
     local domain="$1"
     if kvm_domain_is_running "$domain"; then
-        kvm_die "虚拟机 $domain 正在运行。请先关机: ./kvm_vm.sh shutdown $domain"
+        kvm_die "虚拟机 $domain 正在运行。请先关闭它：sudo kvm-manager 选这台机后按 2，或 sudo ./3-kvm_vm.sh shutdown $domain"
     fi
 }
 

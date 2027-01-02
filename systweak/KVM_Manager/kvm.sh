@@ -394,6 +394,10 @@ kvm_vm_create_snap() {
 
 kvm_vm_add_share() {
     local domain="$1" host_path guest_tag default_dir where
+    if kvm_domain_is_running "$domain"; then
+        kvm_warn "添加共享前请先关闭虚拟机。选 2) 关闭虚拟机。"
+        return 0
+    fi
     kvm_run "$SCRIPT_DIR/4-kvm_share.sh" status "$domain"
     echo
     if "$SCRIPT_DIR/4-kvm_share.sh" has-share "$domain" >/dev/null 2>&1; then
@@ -408,25 +412,17 @@ kvm_vm_add_share() {
     echo -n "标签 [Share]: "
     kvm_read_line guest_tag
     guest_tag="${guest_tag:-Share}"
-    echo "虚拟机里挂到哪里？"
-    echo "  1) /media/用户名/${guest_tag}    默认。图形界面的文件管理器侧栏能看到"
-    echo "  2) /mnt/${guest_tag}"
-    echo -n "请选择 [1]: "
-    kvm_read_line where
-    case "$where" in
-        2|mnt|/mnt) where=mnt ;;
-        *) where=media ;;
-    esac
+    where=$("$SCRIPT_DIR/4-kvm_share.sh" ask-where "$domain" "$guest_tag")
     kvm_run "$SCRIPT_DIR/4-kvm_share.sh" add "$domain" "$host_path" "$guest_tag" "$where"
     echo
-    if kvm_confirm "现在尝试在虚拟机里自动挂载共享?"; then
-        if [ "$where" = "mnt" ]; then
-            kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup --mnt "$domain"
-        else
-            kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup --media "$domain"
-        fi
+    if kvm_confirm "现在尝试在虚拟机里自动设置共享?"; then
+        case "$where" in
+            mnt) kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup --mnt "$domain" ;;
+            media) kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup --media "$domain" ;;
+            *) kvm_run "$SCRIPT_DIR/4-kvm_share.sh" setup --letter "$where" "$domain" ;;
+        esac
     else
-        kvm_info "稍后可按 g 看虚拟机里要执行的命令，或按 u 再试自动挂载"
+        kvm_info "稍后可按 g 看虚拟机里要执行的步骤，或按 u 再试自动设置"
     fi
 }
 

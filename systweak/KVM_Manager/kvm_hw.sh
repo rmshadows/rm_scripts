@@ -7,6 +7,9 @@ KVM_XML_PY="$KVM_HW_DIR/kvm_xml.py"
 
 KVM_VIRTIO_WIN_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 KVM_VIRTIO_WIN_ARCHIVE="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/"
+KVM_VIRTIO_WIN_GT_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win-gt-x64.msi"
+KVM_WINFSP_URL="https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+KVM_WINFSP_NAME="winfsp-2.2.26323.msi"
 
 kvm_xml_py() {
     command -v python3 >/dev/null 2>&1 || kvm_die "需要 python3 才能改虚拟机硬件配置"
@@ -192,6 +195,7 @@ kvm_find_virtio_win() {
         "$home/下载/virtio-win.iso" \
         "$home/Downloads/virtio-win.iso" \
         "$home/下载/Archive/virtio-win.iso" \
+        "$home/下载/kvm-drivers/virtio-win.iso" \
         "/var/lib/libvirt/images/virtio-win.iso" \
         "/usr/share/virtio-win/virtio-win.iso"
     do
@@ -200,6 +204,206 @@ kvm_find_virtio_win() {
         return 0
     done
     return 1
+}
+
+kvm_driver_dir() {
+    printf '%s\n' "$(kvm_desktop_home)/下载/kvm-drivers"
+}
+
+kvm_ensure_driver_dir() {
+    local dir user
+    dir=$(kvm_driver_dir)
+    user=$(kvm_desktop_user)
+    mkdir -p "$dir"
+    if [ "$(id -u)" -eq 0 ] && [ -n "$user" ] && [ "$user" != "root" ]; then
+        chown "$user:$user" "$dir" 2>/dev/null || true
+    fi
+    printf '%s\n' "$dir"
+}
+
+kvm_normalize_proxy() {
+    local value="${1:-}"
+    value=$(kvm_trim "$value")
+    [ -n "$value" ] || return 1
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+        printf 'http://127.0.0.1:%s\n' "$value"
+        return 0
+    fi
+    if [[ "$value" != *://* ]]; then
+        printf 'http://%s\n' "$value"
+        return 0
+    fi
+    printf '%s\n' "$value"
+}
+
+kvm_port_open() {
+    local host="$1" port="$2"
+    python3 - "$host" "$port" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    sock = socket.create_connection((host, port), 0.3)
+    sock.close()
+except OSError:
+    raise SystemExit(1)
+PY
+}
+
+kvm_resolve_download_proxy() {
+    local chosen="" key value
+    case "${KVM_DOWNLOAD_PROXY:-}" in
+        none|NONE|直连|direct) return 1 ;;
+    esac
+    if chosen=$(kvm_normalize_proxy "${KVM_DOWNLOAD_PROXY:-}"); then
+        printf '%s\n' "$chosen"
+        return 0
+    fi
+    for key in https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY; do
+        value="${!key:-}"
+        if chosen=$(kvm_normalize_proxy "$value"); then
+            printf '%s\n' "$chosen"
+            return 0
+        fi
+    done
+    if kvm_port_open 127.0.0.1 10808; then
+        printf '%s\n' "http://127.0.0.1:10808"
+        return 0
+    fi
+    return 1
+}
+
+kvm_ask_download_proxy() {
+    local current hint choice
+    if [ -n "${KVM_DOWNLOAD_PROXY:-}" ]; then
+        return 0
+    fi
+    current=$(kvm_resolve_download_proxy || true)
+    if [ -n "$current" ]; then
+        hint="$current"
+    else
+        hint="直连"
+    fi
+    if [ ! -t 0 ]; then
+        if [ -n "$current" ]; then
+            KVM_DOWNLOAD_PROXY="$current"
+        fi
+        return 0
+    fi
+    echo "下载代理 [$hint]："
+    echo "  空回车用上面的值。可填 10808，或 http://127.0.0.1:10808。填 none 表示直连。"
+    echo -n "代理: "
+    kvm_read_line choice
+    case "$choice" in
+        "")
+            if [ -n "$current" ]; then
+                KVM_DOWNLOAD_PROXY="$current"
+            else
+                KVM_DOWNLOAD_PROXY="none"
+            fi
+            ;;
+        none|NONE|直连|direct)
+            KVM_DOWNLOAD_PROXY="none"
+            ;;
+        *)
+            KVM_DOWNLOAD_PROXY=$(kvm_normalize_proxy "$choice") || kvm_die "代理格式不对: $choice"
+            ;;
+    esac
+}
+
+kvm_download_file() {
+    local url="$1" dest="$2" tmp proxy curl_args=()
+    command -v curl >/dev/null 2>&1 || kvm_die "下载需要 curl。请安装: sudo apt install curl"
+    mkdir -p "$(dirname "$dest")"
+    tmp="${dest}.part"
+    proxy=""
+    if [ "${KVM_DOWNLOAD_PROXY:-}" != "none" ]; then
+        proxy=$(kvm_resolve_download_proxy || true)
+    fi
+    curl_args=(-L --fail --retry 2 --retry-delay 2 --connect-timeout 20 -o "$tmp")
+    if [ -t 1 ]; then
+        curl_args+=(--progress-bar)
+    else
+        curl_args+=(-sS)
+    fi
+    if [ -n "$proxy" ]; then
+        curl_args+=(--proxy "$proxy")
+        kvm_info "通过代理下载: $proxy"
+    fi
+    kvm_info "下载: $url"
+    if ! curl "${curl_args[@]}" "$url"; then
+        rm -f "$tmp"
+        kvm_die "下载失败: $url"
+    fi
+    mv -f "$tmp" "$dest"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "$(kvm_desktop_user):$(kvm_desktop_user)" "$dest" 2>/dev/null || true
+    fi
+    kvm_ok "已保存: $dest"
+}
+
+kvm_file_ready() {
+    local path="$1" min_bytes="${2:-1024}"
+    [ -f "$path" ] || return 1
+    [ "$(stat -c%s "$path" 2>/dev/null || echo 0)" -ge "$min_bytes" ]
+}
+
+kvm_ensure_virtio_win_iso() {
+    local found dest
+    if found=$(kvm_find_virtio_win); then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    dest="$(kvm_desktop_home)/下载/virtio-win.iso"
+    mkdir -p "$(dirname "$dest")"
+    kvm_download_file "$KVM_VIRTIO_WIN_URL" "$dest" >&2
+    printf '%s\n' "$dest"
+}
+
+kvm_ensure_winfsp_msi() {
+    local dest
+    dest="$(kvm_ensure_driver_dir)/$KVM_WINFSP_NAME"
+    if kvm_file_ready "$dest" 1000000; then
+        printf '%s\n' "$dest"
+        return 0
+    fi
+    kvm_download_file "$KVM_WINFSP_URL" "$dest" >&2
+    printf '%s\n' "$dest"
+}
+
+kvm_ensure_virtio_gt_msi() {
+    local dest
+    dest="$(kvm_ensure_driver_dir)/virtio-win-gt-x64.msi"
+    if kvm_file_ready "$dest" 1000000; then
+        printf '%s\n' "$dest"
+        return 0
+    fi
+    kvm_download_file "$KVM_VIRTIO_WIN_GT_URL" "$dest" >&2
+    printf '%s\n' "$dest"
+}
+
+kvm_make_windows_driver_iso() {
+    local dir iso winfsp gt
+    dir=$(kvm_ensure_driver_dir)
+    iso="$dir/kvm-windows-drivers.iso"
+    winfsp=$(kvm_ensure_winfsp_msi)
+    gt=$(kvm_ensure_virtio_gt_msi)
+    if kvm_file_ready "$iso" 1000000 && [ "$iso" -nt "$winfsp" ] && [ "$iso" -nt "$gt" ]; then
+        printf '%s\n' "$iso"
+        return 0
+    fi
+    if command -v genisoimage >/dev/null 2>&1; then
+        genisoimage -quiet -o "$iso" -J -R -V KVMDRV "$winfsp" "$gt"
+    elif command -v xorriso >/dev/null 2>&1; then
+        xorriso -as mkisofs -quiet -o "$iso" -J -R -V KVMDRV "$winfsp" "$gt"
+    elif command -v mkisofs >/dev/null 2>&1; then
+        mkisofs -quiet -o "$iso" -J -R -V KVMDRV "$winfsp" "$gt"
+    else
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "$(kvm_desktop_user):$(kvm_desktop_user)" "$iso" 2>/dev/null || true
+    fi
+    printf '%s\n' "$iso"
 }
 
 # 实时过滤。参数：提示语，然后 id|显示名 ...

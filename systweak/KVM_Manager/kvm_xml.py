@@ -307,6 +307,53 @@ def attach_virtio_iso(root: ET.Element, path: str) -> None:
     add_cdrom(root, path, next_sata_target(root, "sdb" if "sda" in used_targets(root) else "sda"))
 
 
+def attach_cdrom_path(root: ET.Element, path: str) -> None:
+    for disk in cdroms(root):
+        if cdrom_path(disk) == path:
+            return
+    add_cdrom(root, path, next_sata_target(root, "sdb" if "sda" in used_targets(root) else "sda"))
+
+
+def ensure_memory_backing(root: ET.Element) -> None:
+    backing = root.find("memoryBacking")
+    if backing is None:
+        backing = ET.Element("memoryBacking")
+        insert_at = 0
+        for idx, node in enumerate(list(root)):
+            if node.tag in ("name", "uuid", "title", "description", "memory", "currentMemory", "maxMemory"):
+                insert_at = idx + 1
+        root.insert(insert_at, backing)
+    source = ensure(backing, "source")
+    source.set("type", "memfd")
+    access = ensure(backing, "access")
+    access.set("mode", "shared")
+
+
+def ensure_guest_agent(root: ET.Element) -> None:
+    for channel in devices(root).findall("channel"):
+        target = channel.find("target")
+        if target is not None and target.get("name") == "org.qemu.guest_agent.0":
+            return
+    channel = ET.SubElement(devices(root), "channel", {"type": "unix"})
+    ET.SubElement(channel, "target", {"type": "virtio", "name": "org.qemu.guest_agent.0"})
+
+
+def ensure_virtiofs(root: ET.Element) -> None:
+    ensure_memory_backing(root)
+    virtiofsd = Path("/usr/libexec/virtiofsd")
+    for fs in devices(root).findall("filesystem"):
+        driver = fs.find("driver")
+        if driver is None:
+            driver = ET.Element("driver")
+            fs.insert(0, driver)
+        driver.set("type", "virtiofs")
+        if virtiofsd.is_file() and fs.find("binary") is None:
+            binary = ET.Element("binary")
+            binary.set("path", str(virtiofsd))
+            binary.set("xattr", "on")
+            fs.insert(1, binary)
+
+
 def detach_virtio_iso(root: ET.Element) -> None:
     path = virtio_iso_of(root)
     if not path:
@@ -376,6 +423,8 @@ def generate(args: argparse.Namespace) -> str:
 
     set_metadata_os(root, args.os_id)
     set_firmware(root, args.firmware, args.loader, args.nvram_template, args.nvram)
+    if args.os_id.startswith("win"):
+        ensure_memory_backing(root)
 
     devs = ET.SubElement(root, "devices")
     ET.SubElement(devs, "emulator").text = "/usr/bin/qemu-system-x86_64"
@@ -474,6 +523,12 @@ def main() -> None:
 
     sub.add_parser("detach-virtio-iso")
 
+    cd = sub.add_parser("attach-cdrom")
+    cd.add_argument("--path", required=True)
+
+    sub.add_parser("ensure-virtiofs")
+    sub.add_parser("ensure-guest-agent")
+
     meta = sub.add_parser("set-os")
     meta.add_argument("--os-id", required=True)
 
@@ -500,6 +555,12 @@ def main() -> None:
         attach_virtio_iso(root, args.path)
     elif args.cmd == "detach-virtio-iso":
         detach_virtio_iso(root)
+    elif args.cmd == "attach-cdrom":
+        attach_cdrom_path(root, args.path)
+    elif args.cmd == "ensure-virtiofs":
+        ensure_virtiofs(root)
+    elif args.cmd == "ensure-guest-agent":
+        ensure_guest_agent(root)
     elif args.cmd == "set-os":
         set_metadata_os(root, args.os_id)
     else:

@@ -57,6 +57,13 @@
 
 - [x] README 补上选系统、Windows 11、存储池删除、改硬件、路径权限、virtio-win。
 
+## 8. Windows 共享
+
+- [x] Windows 虚拟机问盘符，不再问 `/media` 或 `/mnt`。
+- [x] 添加 Windows 共享时改用 virtiofs，并打开共享内存。
+- [x] 可代理下载 virtio-win、WinFsp，挂到虚拟机光驱。
+- [x] 来宾已有 guest agent 时，尝试自动安装驱动并挂上盘符。
+
 ## 不做
 
 - 删除存储池时不删磁盘文件

@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import socket
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -214,26 +215,30 @@ def normalize_proxy(text: Optional[str]) -> Optional[str]:
     if not value:
         return None
     if value.isdigit():
-        return f"http://127.0.0.1:{value}"
+        port = int(value)
+        if port < 1 or port > 65535:
+            return None
+        return f"http://127.0.0.1:{port}"
     if "://" not in value:
-        return "http://" + value
+        value = "http://" + value
     return value
 
 
 def resolve_download_proxy(user_proxy: Optional[str] = None) -> Optional[str]:
-    chosen = normalize_proxy(user_proxy)
+    return normalize_proxy(user_proxy)
+
+
+def download_env(proxy: Optional[str] = None) -> dict:
+    env = os.environ.copy()
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env.pop(key, None)
+    chosen = resolve_download_proxy(proxy)
     if chosen:
-        return chosen
-    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
-        value = (os.environ.get(key) or "").strip()
-        if value:
-            return value
-    try:
-        sock = socket.create_connection(("127.0.0.1", 10808), 0.3)
-        sock.close()
-        return "http://127.0.0.1:10808"
-    except OSError:
-        return None
+        env["http_proxy"] = chosen
+        env["https_proxy"] = chosen
+        env["HTTP_PROXY"] = chosen
+        env["HTTPS_PROXY"] = chosen
+    return env
 
 
 def urlopen_download(url: str, timeout: int = 60, proxy: Optional[str] = None):
@@ -243,7 +248,8 @@ def urlopen_download(url: str, timeout: int = 60, proxy: Optional[str] = None):
             urllib.request.ProxyHandler({"http": chosen, "https": chosen})
         )
         return opener.open(url, timeout=timeout)
-    return urllib.request.urlopen(url, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(url, timeout=timeout)
 
 
 def download_file(url: str, dest: str, progress: Progress = None, proxy: Optional[str] = None) -> None:
@@ -308,7 +314,8 @@ def poppler_help_text() -> str:
             f"  2. 下载 {POPPLER_WINDOWS_ZIP}",
             "  3. 解压，找到里面的 pdftoppm.exe",
             f"  4. 把整个解压目录放到：{dest}",
-            "     或者点下面的「下载 Poppler」，窗口会下载并放到上述目录。",
+            "     或者点「下载 Poppler」，窗口会下载并放到上述目录。",
+            "     已经下载好的压缩包，点「选择本地文件」，窗口会帮你装到上述目录。",
             "  5. 回到窗口再点开始。不用改 PATH。",
             "",
             f"直链：{POPPLER_WINDOWS_URL}",
@@ -316,14 +323,15 @@ def poppler_help_text() -> str:
     elif sys.platform == "darwin":
         lines.extend([
             "macOS：",
-            "  brew install poppler",
-            "  或者把 pdftoppm 放到上述目录。",
+            "  把 pdftoppm 放到上述目录。",
+            "  已经下载好的压缩包或文件夹，点「选择本地文件」，窗口会帮你装到上述目录。",
         ])
     else:
         lines.extend([
-            "Linux（Debian / Ubuntu）：",
-            "  sudo apt install poppler-utils",
-            "  装好后 pdftoppm 会在 PATH 里。",
+            "Linux：",
+            "  apt 仓库里有 poppler-utils 时，窗口会先用 apt 安装。这时会要管理员密码。",
+            "  apt 不成，再下载到上述用户目录。",
+            "  已经下载好的压缩包或文件夹，点「选择本地文件」，窗口会帮你装到上述目录。",
         ])
     lines.extend([
         "",
@@ -331,50 +339,247 @@ def poppler_help_text() -> str:
         f"源码下载：{POPPLER_RELEASES}",
         f"安装说明：{PDF2IMAGE_INSTALL}",
         "",
-        "下载可填代理，例如 10808 或 http://127.0.0.1:10808。空着则先看系统代理，再看本机 10808。",
+        "需要代理时，在安装依赖窗口里填写。默认不用代理。",
     ])
     return "\n".join(lines)
 
 
-def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
-    if not sys.platform.startswith("win"):
-        raise RuntimeError("自动下载 Poppler 目前只做了 Windows。Linux 请用 apt 安装 poppler-utils。")
-    dest_dir = user_poppler_dir()
-    os.makedirs(dest_dir, exist_ok=True)
-    log(progress, f"下载 Poppler（{POPPLER_WINDOWS_VERSION}）…")
-    tmp_dir = tempfile.mkdtemp(prefix="poppler-")
-    zip_path = os.path.join(tmp_dir, POPPLER_WINDOWS_ZIP)
-    try:
-        try:
-            download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
-        except RuntimeError as exc:
-            raise RuntimeError(f"{exc}\n请按下面说明手动下载：\n{poppler_help_text()}") from exc
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp_dir)
-        found = _find_named_file(tmp_dir, ("pdftoppm.exe", "pdftoppm"))
-        if not found:
-            raise RuntimeError("压缩包里没有找到 pdftoppm.exe。\n" + poppler_help_text())
+def _extract_archive(archive: str, dest: str) -> None:
+    lower = archive.lower()
+    if lower.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(dest)
+        return
+    if lower.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
+        with tarfile.open(archive) as tf:
+            tf.extractall(dest)
+        return
+    raise RuntimeError("请选择 zip 或 tar 压缩包，或者已经解压出来的程序。")
+
+
+def _poppler_root_from(found: str, extract_root: str) -> str:
+    src_root = os.path.dirname(found)
+    extract_abs = os.path.abspath(extract_root)
+    while os.path.abspath(os.path.dirname(src_root)) != extract_abs:
+        parent = os.path.dirname(src_root)
+        if parent == src_root:
+            break
+        src_root = parent
+    if os.path.abspath(src_root) == extract_abs:
         src_root = os.path.dirname(found)
-        tmp_abs = os.path.abspath(tmp_dir)
-        while os.path.abspath(os.path.dirname(src_root)) != tmp_abs:
-            parent = os.path.dirname(src_root)
-            if parent == src_root:
-                break
-            src_root = parent
-        if os.path.abspath(src_root) == tmp_abs:
-            src_root = os.path.dirname(found)
+    return src_root
+
+
+def install_poppler_from_path(path: str, progress: Progress = None) -> str:
+    """把用户选的压缩包、目录或 pdftoppm 装到本工具的 Poppler 目录。"""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        raise RuntimeError(f"文件不存在：{path}")
+    dest_dir = user_poppler_dir()
+    names = ("pdftoppm.exe", "pdftoppm")
+    tmp_dir = ""
+    try:
+        if os.path.isdir(path):
+            search_root = path
+        elif os.path.isfile(path) and os.path.basename(path).lower() in names:
+            search_root = os.path.dirname(path)
+        elif os.path.isfile(path):
+            tmp_dir = tempfile.mkdtemp(prefix="poppler-local-")
+            log(progress, f"正在解开：{path}")
+            _extract_archive(path, tmp_dir)
+            search_root = tmp_dir
+        else:
+            raise RuntimeError(f"不能识别这个文件：{path}")
+        found = _find_named_file(search_root, names)
+        if not found and os.path.isfile(path) and os.path.basename(path).lower() in {n.lower() for n in names}:
+            found = path
+        if not found:
+            raise RuntimeError("这里面没有找到 pdftoppm。请选择 Poppler 压缩包，或含有 pdftoppm 的文件夹。\n" + poppler_help_text())
+        src_root = _poppler_root_from(found, search_root)
+        os.makedirs(os.path.dirname(dest_dir), exist_ok=True)
         if os.path.isdir(dest_dir):
             shutil.rmtree(dest_dir)
         shutil.copytree(src_root, dest_dir)
-        exe = find_pdftoppm()
+        exe = _find_named_file(dest_dir, names)
         if not exe:
-            raise RuntimeError("Poppler 已解压，但仍找不到 pdftoppm.exe。\n" + poppler_help_text())
+            raise RuntimeError("已经复制，但仍找不到 pdftoppm。\n" + poppler_help_text())
         if not sys.platform.startswith("win"):
             os.chmod(exe, os.stat(exe).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         log(progress, f"已安装：{exe}")
         return exe
     finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def apt_package_available(name: str) -> bool:
+    if not shutil.which("apt-cache"):
+        return False
+    try:
+        subprocess.check_call(
+            ["apt-cache", "show", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def apt_install(packages: List[str], progress: Progress = None) -> None:
+    if not packages:
+        return
+    if not shutil.which("apt-get"):
+        raise RuntimeError("没有 apt-get。")
+    cmd = ["apt-get", "install", "-y", *packages]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        if not shutil.which("pkexec"):
+            raise RuntimeError("请运行：sudo apt install " + " ".join(packages))
+        cmd = ["pkexec", "env", "DEBIAN_FRONTEND=noninteractive", *cmd]
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    log(progress, "apt 安装：" + " ".join(packages))
+    try:
+        subprocess.check_call(cmd, env=env)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"apt 安装失败：{exc}") from exc
+
+
+def _download_env(proxy: Optional[str] = None) -> dict:
+    return download_env(proxy)
+
+
+def _poppler_deb_packages() -> List[str]:
+    packages = ["poppler-utils", "poppler-data"]
+    try:
+        out = subprocess.check_output(
+            ["apt-cache", "depends", "--important", "poppler-utils"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (subprocess.SubprocessError, OSError):
+        packages.append("libpoppler147")
+        return packages
+    for line in out.splitlines():
+        text = line.strip()
+        if "libpoppler" in text and ":" in text:
+            name = text.split(":", 1)[1].strip()
+            if name and name not in packages:
+                packages.append(name)
+    return packages
+
+
+def _write_poppler_wrapper(dest_dir: str, name: str, real_bin: str) -> str:
+    wrapper = os.path.join(dest_dir, name)
+    binary = os.path.join(dest_dir, name + ".bin")
+    shutil.copy2(real_bin, binary)
+    os.chmod(binary, os.stat(binary).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    with open(wrapper, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/bin/sh\n"
+            'HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)\n'
+            'export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+            'if [ -d "$HERE/share/poppler" ]; then\n'
+            '  export POPPLER_DATADIR="$HERE/share/poppler"\n'
+            "fi\n"
+            f'exec "$HERE/{name}.bin" "$@"\n'
+        )
+    os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return wrapper
+
+
+def download_poppler_linux(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
+        raise RuntimeError("这台电脑没法自动下载 Poppler。请选择已经下载的本地文件，窗口会装到用户目录。\n" + poppler_help_text())
+    dest_dir = user_poppler_dir()
+    log(progress, "正在下载 Poppler 到用户目录…")
+    tmp_dir = tempfile.mkdtemp(prefix="poppler-deb-")
+    extract_dir = os.path.join(tmp_dir, "extract")
+    os.makedirs(extract_dir, exist_ok=True)
+    try:
+        packages = _poppler_deb_packages()
+        env = _download_env(proxy)
+        for package in packages:
+            log(progress, f"下载 {package}")
+            try:
+                subprocess.check_call(
+                    ["apt-get", "download", package],
+                    cwd=tmp_dir,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError as exc:
+                if package == "poppler-data":
+                    continue
+                detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"下载 {package} 失败。{detail}\n请选择已经下载的本地文件。") from exc
+        debs = [os.path.join(tmp_dir, name) for name in os.listdir(tmp_dir) if name.endswith(".deb")]
+        if not debs:
+            raise RuntimeError("没有下载到 Poppler 软件包。请选择已经下载的本地文件。")
+        for deb in debs:
+            subprocess.check_call(["dpkg-deb", "-x", deb, extract_dir])
+        found = _find_named_file(extract_dir, ("pdftoppm",))
+        if not found:
+            raise RuntimeError("下载的软件包里没有 pdftoppm。请选择已经下载的本地文件。")
+        if os.path.isdir(dest_dir):
+            shutil.rmtree(dest_dir)
+        os.makedirs(os.path.join(dest_dir, "lib"), exist_ok=True)
+        lib_root = os.path.join(extract_dir, "usr", "lib")
+        if os.path.isdir(lib_root):
+            for dirpath, _dirs, files in os.walk(lib_root):
+                for name in files:
+                    if name.startswith("libpoppler"):
+                        shutil.copy2(os.path.join(dirpath, name), os.path.join(dest_dir, "lib", name))
+        share_src = os.path.join(extract_dir, "usr", "share", "poppler")
+        if os.path.isdir(share_src):
+            shutil.copytree(share_src, os.path.join(dest_dir, "share", "poppler"))
+        bin_dir = os.path.dirname(found)
+        for name in ("pdftoppm", "pdftotext", "pdfinfo"):
+            real_bin = os.path.join(bin_dir, name)
+            if os.path.isfile(real_bin):
+                _write_poppler_wrapper(dest_dir, name, real_bin)
+        exe = os.path.join(dest_dir, "pdftoppm")
+        if not os.path.isfile(exe):
+            raise RuntimeError("已经下载，但仍找不到 pdftoppm。\n" + poppler_help_text())
+        log(progress, f"已安装：{exe}")
+        return exe
+    finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if sys.platform.startswith("linux") and apt_package_available("poppler-utils"):
+        log(progress, "计划：先用 apt 安装 Poppler；不成再放到 " + user_poppler_dir())
+    else:
+        log(progress, "计划安装到：" + user_poppler_dir())
+    if sys.platform.startswith("win"):
+        log(progress, f"下载 Poppler（{POPPLER_WINDOWS_VERSION}）…")
+        tmp_dir = tempfile.mkdtemp(prefix="poppler-")
+        zip_path = os.path.join(tmp_dir, POPPLER_WINDOWS_ZIP)
+        try:
+            try:
+                download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{exc}\n请按下面说明手动下载：\n{poppler_help_text()}") from exc
+            return install_poppler_from_path(zip_path, progress=progress)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if sys.platform.startswith("linux"):
+        if apt_package_available("poppler-utils"):
+            try:
+                packages = ["poppler-utils"]
+                if apt_package_available("poppler-data"):
+                    packages.append("poppler-data")
+                apt_install(packages, progress=progress)
+                found = find_pdftoppm()
+                if found:
+                    log(progress, f"Poppler 已就绪：{found}")
+                    return found
+            except RuntimeError as exc:
+                log(progress, f"{exc} 改下载到用户目录。")
+        return download_poppler_linux(progress=progress, proxy=proxy)
+    raise RuntimeError("请选择已经下载的本地文件，窗口会装到用户目录。\n" + poppler_help_text())
 
 
 def ensure_poppler() -> None:

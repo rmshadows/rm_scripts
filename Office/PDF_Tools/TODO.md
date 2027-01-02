@@ -6,7 +6,7 @@
 
 - Windows：GUI 能开、能选多个文件、能出结果。
 - Windows：已安装 Poppler 时，PDF 转图片、转图片版 PDF 成功，包括 1200 DPI。
-- Windows：未安装 Poppler 时，提示手动下载步骤和放置路径，可指定代理下载。
+- Windows：未安装 Poppler 时，提示手动下载步骤和放置路径。默认不用代理，需要时再填。
 - 需要 exe 时，先安装 PyInstaller，再运行 `python pack_gui.py`，得到 `dist/PDFTools.exe`。
 
 ## 待决定
@@ -42,4 +42,5 @@
 - 输入、输出路径太长时会自动换行。超过四行时，鼠标放在框上滚轮可以上下看。
 - Linux 上这轮功能已跑通。
 - 窗口使用 PDF 工具图标。打包时会带上这个图标。
-- OFD 工具已并入本目录。窗口支持 OFD 转 PDF、PDF 转 OFD、OFD 转图片、提取文字、OFD 转 Word。缺转换器时会提示手动下载和放置路径，也可指定代理下载。Windows 缺 Poppler 时同样提示放置路径，并可下载。
+- OFD 工具已并入本目录。窗口支持 OFD 转 PDF、PDF 转 OFD、OFD 转图片、提取文字、OFD 转 Word。缺转换器时会提示手动下载和放置路径。默认不用代理，需要时再填。Windows 缺 Poppler 时同样提示放置路径，并可下载。
+- 关于页可安装依赖：勾选后优先自动安装；已下载的压缩包或程序可选择本地文件，装到指定目录。

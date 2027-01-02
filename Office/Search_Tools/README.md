@@ -34,4 +34,4 @@ python pack_gui.py
 - macOS：`~/Library/Caches/search-tools/`
 - Windows：`%LOCALAPPDATA%\search-tools\`
 
-窗口「关于」里可以检查依赖、尝试自动补齐，并清除本机数据。下载可填代理，例如 `10808`。Windows 上可下载 `rg` 和 Poppler。LibreOffice 需要自行安装。
+窗口「关于」里可以检测依赖环境、安装依赖，并清除本机数据。安装依赖时可勾选要装的项目，优先自动安装，并显示计划安装路径。Linux 上 `rg`、Poppler 会先用 apt 安装；apt 不成再下载到用户目录。已经下载好的 `rg`、Poppler、Python 包，可选择本地文件，窗口会装到用户目录。LibreOffice 可打开下载页，或选择已经下载的安装包。默认不用代理；需要时再在安装依赖窗口填写。

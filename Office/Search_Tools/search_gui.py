@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -99,8 +100,143 @@ import search_ops
 
 search_ops.add_local_site()
 
+
+def dialog_parent(root):
+    try:
+        grabbed = root.grab_current()
+        if grabbed is not None:
+            return grabbed.winfo_toplevel()
+    except Exception:
+        pass
+    try:
+        focused = root.focus_get()
+        if focused is not None:
+            return focused.winfo_toplevel()
+    except Exception:
+        pass
+    return root
+
+
+def present_dialog(win, parent) -> None:
+    try:
+        parent.grab_release()
+    except Exception:
+        pass
+    win.transient(parent)
+    win.lift()
+    try:
+        win.attributes("-topmost", True)
+
+        def clear_topmost() -> None:
+            try:
+                if win.winfo_exists():
+                    win.attributes("-topmost", False)
+            except Exception:
+                pass
+
+        win.after(120, clear_topmost)
+    except Exception:
+        pass
+    win.grab_set()
+    win.focus_force()
+
+    def restore(event) -> None:
+        if event.widget is not win or not parent.winfo_exists():
+            return
+        try:
+            parent.lift()
+            parent.focus_set()
+            if isinstance(parent, tk.Toplevel):
+                parent.grab_set()
+        except Exception:
+            pass
+
+    win.bind("<Destroy>", restore, add="+")
+
+
+def _zenity_filters(filetypes) -> list[str]:
+    args: list[str] = []
+    for label, pattern in filetypes or ():
+        args.extend(["--file-filter", f"{label} | {pattern}"])
+    return args
+
+
+def _run_zenity(args: list[str]) -> str | None:
+    if not sys.platform.startswith("linux") or not shutil.which("zenity"):
+        return None
+    try:
+        proc = subprocess.run(["zenity", *args], text=True, capture_output=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def ask_open_file(parent, title: str, filetypes=None) -> str:
+    chosen = _run_zenity(["--file-selection", f"--title={title}", *_zenity_filters(filetypes)])
+    if chosen is not None:
+        return chosen
+    return filedialog.askopenfilename(parent=parent, title=title, filetypes=filetypes) or ""
+
+
+def ask_directory(parent, title: str, initialdir: str = "") -> str:
+    args = ["--file-selection", "--directory", f"--title={title}"]
+    if initialdir:
+        args.append(f"--filename={initialdir.rstrip(os.sep) + os.sep}")
+    chosen = _run_zenity(args)
+    if chosen is not None:
+        return chosen
+    kwargs = {"parent": parent, "title": title}
+    if initialdir:
+        kwargs["initialdir"] = initialdir
+    return filedialog.askdirectory(**kwargs) or ""
+
+
+def ask_save_file(parent, title: str, defaultextension: str = "", filetypes=None, initialdir: str = "", initialfile: str = "") -> str:
+    args = ["--file-selection", "--save", "--confirm-overwrite", f"--title={title}"]
+    start = initialfile or ""
+    if initialdir:
+        start = os.path.join(initialdir, start) if start else initialdir.rstrip(os.sep) + os.sep
+    if start:
+        args.append(f"--filename={start}")
+    args.extend(_zenity_filters(filetypes))
+    chosen = _run_zenity(args)
+    if chosen is not None:
+        return chosen
+    kwargs = {"parent": parent, "title": title}
+    if defaultextension:
+        kwargs["defaultextension"] = defaultextension
+    if filetypes:
+        kwargs["filetypes"] = filetypes
+    if initialdir:
+        kwargs["initialdir"] = initialdir
+    if initialfile:
+        kwargs["initialfile"] = initialfile
+    return filedialog.asksaveasfilename(**kwargs) or ""
+
+
+def with_dialog_parent(root, fn):
+    parent = dialog_parent(root)
+    try:
+        parent.grab_release()
+    except Exception:
+        pass
+    try:
+        parent.lift()
+        return fn(parent)
+    finally:
+        if parent.winfo_exists():
+            try:
+                parent.lift()
+                parent.focus_force()
+                if isinstance(parent, tk.Toplevel):
+                    parent.grab_set()
+            except Exception:
+                pass
+
 APP_TITLE = "文档搜索"
-APP_VERSION = "0.4.11"
+APP_VERSION = "0.4.13"
 QUERY_MODE_TIP = (
     "多个词时：全部都有 (and) 表示每个词都要出现；任一即可 (or) 表示出现其中一个就算。\n"
     "只输入一个词时，选哪一项结果都一样。打开高级后，这里会禁用，关系改在高级条件里选。"
@@ -608,9 +744,7 @@ class SearchGui(_TkBase):
         saved = load_gui_config()
         remember = load_remember_search()
         saved_proxy = str(saved.get("download_proxy") or "").strip()
-        if not saved_proxy and search_ops.resolve_download_proxy() == "http://127.0.0.1:10808":
-            saved_proxy = "10808"
-        self.download_proxy = tk.StringVar(value=saved_proxy)
+        self.download_proxy = tk.StringVar(value=saved_proxy if search_ops.normalize_proxy(saved_proxy) else "")
         self._deps_busy = False
         self.remember_search = tk.BooleanVar(value=remember)
         self.query = tk.StringVar(value=str(saved.get("query") or "") if remember else "")
@@ -1468,7 +1602,10 @@ class SearchGui(_TkBase):
             self.start_search()
 
     def choose_folder(self) -> None:
-        chosen = filedialog.askdirectory(initialdir=self.folder.get() or os.getcwd())
+        chosen = with_dialog_parent(
+            self,
+            lambda parent: ask_directory(parent, "选择搜索目录", self.folder.get() or os.getcwd()),
+        )
         if chosen:
             self.folder.set(chosen)
 
@@ -1696,7 +1833,7 @@ class SearchGui(_TkBase):
             self.status.set("目录不存在。")
             return
         default_out = str(Path(root) / search_ops.CONVERT_DIRNAME)
-        chosen = filedialog.askdirectory(title="txt 输出目录", initialdir=root)
+        chosen = with_dialog_parent(self, lambda parent: ask_directory(parent, "txt 输出目录", root))
         out_dir = chosen or default_out
         if not chosen:
             if not messagebox.askyesno(APP_TITLE, f"没有另选目录，写到：\n{default_out}\n继续？"):
@@ -1889,9 +2026,10 @@ class SearchGui(_TkBase):
         if not hits:
             self.status.set("没有可导出的结果。")
             return
-        win = tk.Toplevel(self)
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
         win.title("导出搜索结果")
-        win.transient(self)
+        win.transient(parent)
         win.configure(bg=COLORS["panel"])
         box = tk.Frame(win, bg=COLORS["panel"], padx=self._px(16), pady=self._px(14))
         box.pack(fill=tk.BOTH, expand=True)
@@ -1910,21 +2048,24 @@ class SearchGui(_TkBase):
         ttk.Button(row, text="取消", command=win.destroy).pack(side=tk.LEFT)
         ttk.Button(row, text="选择位置并导出", command=confirm).pack(side=tk.LEFT, padx=(self._px(8), 0))
         win.bind("<Escape>", lambda _event: win.destroy())
-        win.grab_set()
-        win.focus_set()
+        present_dialog(win, parent)
 
     def _write_export(self, hits: list[search_ops.Hit], ext: str) -> None:
         folder = self.folder.get().strip() or os.getcwd()
         suffix = {"xlsx": ".xlsx", "csv": ".csv", "docx": ".docx"}.get(ext, ".xlsx")
-        chosen = filedialog.asksaveasfilename(
-            title="导出搜索结果",
-            initialdir=folder if os.path.isdir(folder) else os.getcwd(),
-            initialfile=f"搜索结果{suffix}",
-            defaultextension=suffix,
-            filetypes=(
-                ("Excel", "*.xlsx"),
-                ("CSV", "*.csv"),
-                ("Word", "*.docx"),
+        chosen = with_dialog_parent(
+            self,
+            lambda owner: ask_save_file(
+                owner,
+                "导出搜索结果",
+                defaultextension=suffix,
+                filetypes=(
+                    ("Excel", "*.xlsx"),
+                    ("CSV", "*.csv"),
+                    ("Word", "*.docx"),
+                ),
+                initialdir=folder if os.path.isdir(folder) else os.getcwd(),
+                initialfile=f"搜索结果{suffix}",
             ),
         )
         if not chosen:
@@ -1978,9 +2119,73 @@ class SearchGui(_TkBase):
         if hasattr(self, "deps_status") and self.deps_status.winfo_exists():
             self.deps_status.configure(text=text)
 
+    def _install_plan_text(self) -> str:
+        data = search_ops.data_dir()
+        rg_name = "rg.exe" if sys.platform == "win32" else "rg"
+        lines = ["计划安装到：", f"Python 包：{search_ops.local_site()}"]
+        if sys.platform.startswith("linux") and search_ops.apt_package_available("ripgrep"):
+            lines.append(f"rg：先用 apt 装到系统；不成再放到 {data / rg_name}")
+        else:
+            lines.append(f"rg：{data / rg_name}")
+        if sys.platform.startswith("linux") and search_ops.apt_package_available("poppler-utils"):
+            lines.append(f"Poppler：先用 apt 装到系统；不成再放到 {data / 'poppler'}")
+        else:
+            lines.append(f"Poppler：{data / 'poppler'}")
+        lines.append("LibreOffice：不自动安装，请自行安装或选择已经下载的安装包")
+        return "\n".join(lines)
+
+    def _dependency_report(self) -> str:
+        lines = ["依赖环境检测：", ""]
+        lines.extend(self._env_lines())
+        lines.append("")
+        lines.append(f"Python：{sys.executable}")
+        lines.append(f"系统：{sys.platform}")
+        lines.append("")
+        lines.append(self._install_plan_text())
+        return "\n".join(lines)
+
+    def _show_report(self, title: str, text: str) -> None:
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
+        win.title(title)
+        win.transient(parent)
+        win.configure(bg=COLORS["panel"])
+        box = tk.Frame(win, bg=COLORS["panel"], padx=self._px(16), pady=self._px(14))
+        box.pack(fill=tk.BOTH, expand=True)
+        report = tk.Text(
+            box,
+            width=64,
+            height=18,
+            wrap=tk.WORD,
+            font=self.small_font,
+            bg=COLORS.get("log_bg", COLORS["panel"]),
+            fg=COLORS["text"],
+            relief=tk.FLAT,
+            padx=self._px(10),
+            pady=self._px(8),
+        )
+        report.pack(fill=tk.BOTH, expand=True)
+        report.insert("1.0", text)
+        report.configure(state=tk.DISABLED)
+        ttk.Button(box, text="关闭", command=win.destroy).pack(anchor="e", pady=(self._px(10), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(520))
+        height = min(max(win.winfo_reqheight(), self._px(320)), self.winfo_screenheight() - self._px(80))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = max(self._px(24), self.winfo_rooty() + self._px(40))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        present_dialog(win, parent)
+
     def _check_deps(self) -> None:
+        try:
+            report = self._dependency_report()
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"检测失败：{exc}", parent=dialog_parent(self))
+            self._set_deps_status(f"检测失败：{exc}")
+            return
         self._refresh_about_env()
         self._set_deps_status("已重新检查。")
+        self._show_report("检测依赖环境", report)
 
     def _fix_deps(self) -> None:
         if self._deps_busy:
@@ -2009,6 +2214,286 @@ class SearchGui(_TkBase):
             self.deps_fix_btn.configure(state=tk.NORMAL)
         self._refresh_about_env()
         self._set_deps_status(message if ok else f"补齐失败：{message}")
+
+    def _local_dep_hint(self, kind: str) -> tuple[str, str, str, list[tuple[str, str]], bool]:
+        if kind == "python":
+            return (
+                "请选择已经下载好的 Python 包",
+                "可以选 .whl 文件，或者放着这些 .whl 的文件夹。\n常见名字像 python-docx-*.whl、openpyxl-*.whl、pypdf-*.whl。",
+                "请选择 Python 包文件",
+                [("Python 包", "*.whl *.zip *.tar.gz"), ("全部文件", "*.*")],
+                True,
+            )
+        if kind == "rg":
+            archive = search_ops._rg_download_url().rsplit("/", 1)[-1]
+            return (
+                "请选择已经下载好的 ripgrep",
+                f"可以选压缩包 {archive}，\n或者解压后的文件夹，或者 rg 程序本身。",
+                "请选择 rg 压缩包或程序",
+                [("压缩包或程序", "*.zip *.tar *.tar.gz *.tgz *.tar.xz *.exe"), ("全部文件", "*.*")],
+                True,
+            )
+        if kind == "poppler":
+            if sys.platform == "win32":
+                detail = (
+                    f"可以选压缩包 {search_ops.POPPLER_WINDOWS_ZIP}，\n"
+                    "或者解压后的文件夹，或者里面的 pdftotext.exe。"
+                )
+            else:
+                detail = "可以选含有 pdftotext 的压缩包或文件夹，或者 pdftotext 程序本身。"
+            return (
+                "请选择已经下载好的 Poppler",
+                detail,
+                "请选择 Poppler 压缩包或 pdftotext",
+                [("压缩包或程序", "*.zip *.tar *.tar.gz *.tgz *.tar.xz *.deb *.exe"), ("全部文件", "*.*")],
+                True,
+            )
+        return (
+            "请选择已经下载好的 LibreOffice 安装包",
+            "请选官网下载的安装包，例如 .deb、.rpm、.msi、.exe、.dmg。\n选好后会打开安装程序，按它的提示装完即可。",
+            "请选择 LibreOffice 安装包",
+            [("安装包", "*.msi *.exe *.dmg *.deb *.rpm *.AppImage"), ("全部文件", "*.*")],
+            False,
+        )
+
+    def _pick_local_path(self, kind: str) -> str:
+        heading, detail, file_title, filetypes, allow_dir = self._local_dep_hint(kind)
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
+        win.title("选择本地文件")
+        win.configure(bg=COLORS["panel"])
+        box = tk.Frame(win, bg=COLORS["panel"], padx=self._px(16), pady=self._px(14))
+        box.pack(fill=tk.BOTH, expand=True)
+        tk.Label(box, text=heading, bg=COLORS["panel"], fg=COLORS["text"], font=self.ui_font, anchor="w").pack(anchor="w")
+        tk.Label(
+            box,
+            text=detail,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=self.small_font,
+            wraplength=self._px(420),
+            justify=tk.LEFT,
+            anchor="w",
+        ).pack(anchor="w", pady=(self._px(8), self._px(12)))
+        chosen = {"path": ""}
+
+        def pick_file() -> None:
+            win.grab_release()
+            chosen["path"] = with_dialog_parent(self, lambda owner: ask_open_file(owner, file_title, filetypes))
+            win.destroy()
+
+        def pick_dir() -> None:
+            win.grab_release()
+            chosen["path"] = with_dialog_parent(self, lambda owner: ask_directory(owner, "请选择解压后的文件夹"))
+            win.destroy()
+
+        row = tk.Frame(box, bg=COLORS["panel"])
+        row.pack(anchor="e")
+        ttk.Button(row, text="选择文件", command=pick_file).pack(side=tk.LEFT)
+        if allow_dir:
+            ttk.Button(row, text="选择文件夹", command=pick_dir).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Button(row, text="取消", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(460))
+        height = max(win.winfo_reqheight(), self._px(180))
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        present_dialog(win, parent)
+        self.wait_window(win)
+        return chosen["path"]
+
+    def _search_dep_status(self, kind: str) -> str:
+        if kind == "python":
+            missing = search_ops.missing_python_packages()
+            return "已齐" if not missing else "缺少 " + "、".join(missing)
+        if kind == "rg":
+            found = search_ops.find_rg()
+            return f"已找到  {found}" if found else "未找到"
+        if kind == "poppler":
+            found = search_ops.find_pdftotext()
+            return f"已找到  {found}" if found else "未找到"
+        if kind == "libreoffice":
+            found = search_ops.find_soffice()
+            return f"已找到  {found}" if found else "未找到"
+        return ""
+
+    def _open_dep_installer(self) -> None:
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
+        win.title("安装依赖")
+        win.transient(parent)
+        win.configure(bg=COLORS["panel"])
+        box = tk.Frame(win, bg=COLORS["panel"], padx=self._px(16), pady=self._px(14))
+        box.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            box,
+            text="勾选要安装的项目。优先自动安装。Linux 上 apt 仓库有的会先用 apt，这时会要管理员密码。已经下载好的压缩包、程序或安装包，可以选本地文件。",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            font=self.ui_font,
+            wraplength=self._px(540),
+            justify=tk.LEFT,
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            box,
+            text=self._install_plan_text(),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=self.small_font,
+            wraplength=self._px(540),
+            justify=tk.LEFT,
+            anchor="w",
+        ).pack(anchor="w", pady=(self._px(6), self._px(8)))
+        proxy_row = tk.Frame(box, bg=COLORS["panel"])
+        proxy_row.pack(anchor="w", fill=tk.X, pady=(0, self._px(8)))
+        tk.Label(proxy_row, text="代理（可选）", bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font).pack(side=tk.LEFT)
+        ttk.Entry(proxy_row, textvariable=self.download_proxy, width=22).pack(side=tk.LEFT, padx=self._px(8))
+        tk.Label(proxy_row, text="没有就空着", bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font).pack(side=tk.LEFT)
+
+        items = (
+            ("python", "Python 包", "抽 Word / Excel / PDF 文字需要"),
+            ("rg", "rg", "搜纯文本和文件名更快"),
+            ("poppler", "Poppler", "抽 PDF 文字更稳"),
+            ("libreoffice", "LibreOffice", "旧格式 .doc / .xls 需要"),
+        )
+        checks: dict[str, tk.BooleanVar] = {}
+        status_labels: dict[str, tk.Label] = {}
+        for key, title, hint in items:
+            row = tk.Frame(box, bg=COLORS["panel"])
+            row.pack(fill=tk.X, pady=self._px(3))
+            status_text = self._search_dep_status(key)
+            missing = status_text != "已齐" and not status_text.startswith("已找到")
+            var = tk.BooleanVar(value=missing)
+            checks[key] = var
+            ttk.Checkbutton(row, text=title, variable=var).pack(side=tk.LEFT)
+            tk.Label(row, text=hint, bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font).pack(side=tk.LEFT, padx=(self._px(8), 0))
+            status = tk.Label(row, text=status_text, bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font)
+            status.pack(side=tk.LEFT, padx=(self._px(8), 0))
+            status_labels[key] = status
+            ttk.Button(row, text="选择本地文件", command=lambda item=key: self._install_search_local_dep(item, status_labels)).pack(side=tk.RIGHT)
+
+        status_line = tk.Label(box, text="", bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font, wraplength=self._px(540), justify=tk.LEFT, anchor="w")
+        status_line.pack(anchor="w", pady=(self._px(10), 0))
+        btns = tk.Frame(box, bg=COLORS["panel"])
+        btns.pack(anchor="e", pady=(self._px(12), 0))
+        auto_btn = ttk.Button(btns, text="自动安装勾选项", command=lambda: self._auto_install_search_checked(checks, status_labels, status_line, auto_btn))
+        auto_btn.pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(580))
+        height = min(max(win.winfo_reqheight(), self._px(320)), self.winfo_screenheight() - self._px(80))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = max(self._px(24), self.winfo_rooty() + self._px(40))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        present_dialog(win, parent)
+
+    def _refresh_search_dep_labels(self, status_labels: dict | None) -> None:
+        self._refresh_about_env()
+        if not status_labels:
+            return
+        for key, label in status_labels.items():
+            if label.winfo_exists():
+                label.configure(text=self._search_dep_status(key))
+
+    def _install_search_local_dep(self, kind: str, status_labels=None) -> None:
+        if self._deps_busy:
+            return
+        path = self._pick_local_path(kind)
+        if not path:
+            return
+        if kind == "libreoffice":
+            try:
+                message = search_ops.open_local_installer(path)
+            except Exception as exc:
+                messagebox.showerror(APP_TITLE, str(exc), parent=dialog_parent(self))
+                return
+            self._set_deps_status(message)
+            messagebox.showinfo(APP_TITLE, message, parent=dialog_parent(self))
+            return
+        self._deps_busy = True
+        if hasattr(self, "deps_fix_btn"):
+            self.deps_fix_btn.configure(state=tk.DISABLED)
+        self._set_deps_status(f"正在从本地安装：{path}")
+        proxy = self._current_proxy()
+
+        def progress(_done, _total, message) -> None:
+            self.after(0, self._set_deps_status, message)
+
+        def work() -> None:
+            try:
+                if kind == "python":
+                    search_ops.install_python_from_path(path, progress=progress, proxy=proxy or None)
+                    message = "Python 包已安装。若窗口仍提示缺少，请关掉后重新打开。"
+                elif kind == "rg":
+                    dest = search_ops.install_rg_from_path(path, progress=progress)
+                    message = f"rg 已就绪：{dest}"
+                else:
+                    dest = search_ops.install_poppler_from_path(path, progress=progress)
+                    message = f"pdftotext 已就绪：{dest}"
+                self.after(0, self._search_local_dep_done, True, message, status_labels)
+            except Exception as exc:
+                self.after(0, self._search_local_dep_done, False, str(exc), status_labels)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _search_local_dep_done(self, ok: bool, message: str, status_labels=None) -> None:
+        self._deps_busy = False
+        if hasattr(self, "deps_fix_btn") and self.deps_fix_btn.winfo_exists():
+            self.deps_fix_btn.configure(state=tk.NORMAL)
+        self._refresh_search_dep_labels(status_labels)
+        self._set_deps_status(message if ok else f"安装失败：{message}")
+        if ok:
+            messagebox.showinfo(APP_TITLE, message, parent=dialog_parent(self))
+        else:
+            messagebox.showerror(APP_TITLE, message, parent=dialog_parent(self))
+
+    def _auto_install_search_checked(self, checks, status_labels, status_line, auto_btn) -> None:
+        if self._deps_busy:
+            return
+        wanted = [key for key, var in checks.items() if var.get()]
+        if not wanted:
+            messagebox.showinfo(APP_TITLE, "请先勾选要安装的项目。", parent=dialog_parent(self))
+            return
+        if "libreoffice" in wanted and not search_ops.find_soffice():
+            webbrowser.open(search_ops.LIBREOFFICE_DOWNLOAD)
+        self._deps_busy = True
+        auto_btn.configure(state=tk.DISABLED)
+        if hasattr(self, "deps_fix_btn"):
+            self.deps_fix_btn.configure(state=tk.DISABLED)
+        status_line.configure(text=self._install_plan_text())
+        proxy = self._current_proxy()
+
+        def progress(_done, _total, message) -> None:
+            self.after(0, self._set_deps_status, message)
+            self.after(0, lambda m=message: status_line.winfo_exists() and status_line.configure(text=m))
+
+        def work() -> None:
+            try:
+                notes = search_ops.fix_deps(progress=progress, proxy=proxy or None, wanted=wanted)
+                if "libreoffice" in wanted and not search_ops.find_soffice():
+                    notes.append("已打开 LibreOffice 下载页。下载完成后，可再选本地安装包。")
+                self.after(0, self._search_auto_install_done, True, "\n".join(notes), status_labels, status_line, auto_btn)
+            except Exception as exc:
+                self.after(0, self._search_auto_install_done, False, str(exc), status_labels, status_line, auto_btn)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _search_auto_install_done(self, ok: bool, message: str, status_labels, status_line, auto_btn) -> None:
+        self._deps_busy = False
+        if auto_btn.winfo_exists():
+            auto_btn.configure(state=tk.NORMAL)
+        if hasattr(self, "deps_fix_btn") and self.deps_fix_btn.winfo_exists():
+            self.deps_fix_btn.configure(state=tk.NORMAL)
+        if status_line.winfo_exists():
+            status_line.configure(text=message)
+        self._refresh_search_dep_labels(status_labels)
+        self._set_deps_status(message if ok else f"安装失败：{message}")
+        if ok:
+            messagebox.showinfo(APP_TITLE, message, parent=dialog_parent(self))
+        else:
+            messagebox.showerror(APP_TITLE, message, parent=dialog_parent(self))
 
     def show_about(self) -> None:
         win = tk.Toplevel(self)
@@ -2063,22 +2548,18 @@ class SearchGui(_TkBase):
             font=self.small_font,
             justify=tk.LEFT,
             anchor="w",
+            wraplength=self._px(460),
         )
         self.about_env.pack(anchor="w", pady=(self._px(4), self._px(8)))
-        proxy_row = tk.Frame(box, bg=COLORS["panel"])
-        proxy_row.pack(anchor="w", fill=tk.X)
-        tk.Label(proxy_row, text="代理", bg=COLORS["panel"], fg=COLORS["text"], font=self.ui_font).pack(side=tk.LEFT)
-        ttk.Entry(proxy_row, textvariable=self.download_proxy, width=28).pack(side=tk.LEFT, padx=self._px(8))
-        tk.Label(proxy_row, text="可填 10808，空着则自动", bg=COLORS["panel"], fg=COLORS["muted"], font=self.small_font).pack(side=tk.LEFT)
         deps_row = tk.Frame(box, bg=COLORS["panel"])
         deps_row.pack(anchor="w", pady=(self._px(8), 0))
-        ttk.Button(deps_row, text="检查依赖", command=self._check_deps).pack(side=tk.LEFT)
-        self.deps_fix_btn = ttk.Button(deps_row, text="尝试解决", command=self._fix_deps)
+        ttk.Button(deps_row, text="检测依赖环境", command=self._check_deps).pack(side=tk.LEFT)
+        self.deps_fix_btn = ttk.Button(deps_row, text="安装依赖", command=self._open_dep_installer)
         self.deps_fix_btn.pack(side=tk.LEFT, padx=(self._px(8), 0))
         ttk.Button(deps_row, text="LibreOffice 下载页", command=lambda: webbrowser.open(search_ops.LIBREOFFICE_DOWNLOAD)).pack(side=tk.LEFT, padx=(self._px(8), 0))
         self.deps_status = tk.Label(
             box,
-            text="缺 Python 包、rg 或 pdftotext 时，可点「尝试解决」。LibreOffice 需要自行安装。",
+            text="缺依赖时点「安装依赖」。可勾选项目后自动安装，也可选择已经下载的本地文件。",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=self.small_font,
@@ -2099,7 +2580,7 @@ class SearchGui(_TkBase):
         y = max(self._px(24), self.winfo_rooty() + max(0, (self.winfo_height() - height) // 3))
         win.geometry(f"{width}x{height}+{x}+{y}")
         win.bind("<Escape>", lambda _event: win.destroy())
-        win.focus_set()
+        present_dialog(win, self)
 
     def _session_payload(self) -> dict:
         self._save_conditions()

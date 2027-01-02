@@ -14,9 +14,10 @@ import os
 import platform
 import re
 import shutil
-import socket
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import urllib.error
@@ -135,26 +136,30 @@ def normalize_proxy(text: Optional[str]) -> Optional[str]:
     if not value:
         return None
     if value.isdigit():
-        return f"http://127.0.0.1:{value}"
+        port = int(value)
+        if port < 1 or port > 65535:
+            return None
+        return f"http://127.0.0.1:{port}"
     if "://" not in value:
-        return "http://" + value
+        value = "http://" + value
     return value
 
 
 def resolve_download_proxy(user_proxy: Optional[str] = None) -> Optional[str]:
-    chosen = normalize_proxy(user_proxy)
+    return normalize_proxy(user_proxy)
+
+
+def download_env(proxy: Optional[str] = None) -> dict:
+    env = os.environ.copy()
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env.pop(key, None)
+    chosen = resolve_download_proxy(proxy)
     if chosen:
-        return chosen
-    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
-        value = (os.environ.get(key) or "").strip()
-        if value:
-            return value
-    try:
-        sock = socket.create_connection(("127.0.0.1", 10808), 0.3)
-        sock.close()
-        return "http://127.0.0.1:10808"
-    except OSError:
-        return None
+        env["http_proxy"] = chosen
+        env["https_proxy"] = chosen
+        env["HTTP_PROXY"] = chosen
+        env["HTTPS_PROXY"] = chosen
+    return env
 
 
 def download_file(url: str, dest: Path, progress: Progress = None, proxy: Optional[str] = None) -> None:
@@ -168,7 +173,8 @@ def download_file(url: str, dest: Path, progress: Progress = None, proxy: Option
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": chosen, "https": chosen}))
             resp_cm = opener.open(url, timeout=60)
         else:
-            resp_cm = urllib.request.urlopen(url, timeout=60)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_cm = opener.open(url, timeout=60)
         with resp_cm as resp, dest.open("wb") as out:
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
@@ -223,54 +229,202 @@ def find_pdftotext() -> str:
     return ""
 
 
-def _windows_rg_url() -> str:
+def _rg_download_url() -> str:
     machine = platform.machine().lower()
-    arch = "aarch64" if machine in {"arm64", "aarch64"} else "x86_64"
-    name = f"ripgrep-{RG_VERSION}-{arch}-pc-windows-msvc.zip"
+    if sys.platform == "win32":
+        arch = "aarch64" if machine in {"arm64", "aarch64"} else "x86_64"
+        name = f"ripgrep-{RG_VERSION}-{arch}-pc-windows-msvc.zip"
+    elif sys.platform == "darwin":
+        arch = "aarch64" if machine in {"arm64", "aarch64"} else "x86_64"
+        name = f"ripgrep-{RG_VERSION}-{arch}-apple-darwin.tar.gz"
+    elif machine in {"arm64", "aarch64"}:
+        name = f"ripgrep-{RG_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+    elif machine in {"i386", "i686", "x86"}:
+        name = f"ripgrep-{RG_VERSION}-i686-unknown-linux-gnu.tar.gz"
+    else:
+        name = f"ripgrep-{RG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
     return f"https://github.com/BurntSushi/ripgrep/releases/download/{RG_VERSION}/{name}"
 
 
-def download_rg(progress: Progress = None, proxy: Optional[str] = None) -> str:
-    if sys.platform != "win32":
-        raise RuntimeError("自动下载 rg 目前只做了 Windows。Linux 可用 apt 安装 ripgrep。")
+def _extract_archive(archive: Path, dest: Path) -> None:
+    name = archive.name.lower()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(dest)
+        return
+    if name.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
+        with tarfile.open(archive) as tf:
+            tf.extractall(dest)
+        return
+    raise RuntimeError("请选择 zip 或 tar 压缩包，或者已经解压出来的程序。")
+
+
+def install_rg_from_path(path: str | Path, progress: Progress = None) -> str:
+    src = Path(path).expanduser().resolve()
+    if not src.exists():
+        raise RuntimeError(f"文件不存在：{src}")
     data_dir().mkdir(parents=True, exist_ok=True)
-    dest = data_dir() / "rg.exe"
-    with tempfile.TemporaryDirectory(prefix="search-rg-") as tmp:
-        zip_path = Path(tmp) / "rg.zip"
-        download_file(_windows_rg_url(), zip_path, progress=progress, proxy=proxy)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp)
-        found = _find_named_file(Path(tmp), ("rg.exe",))
+    dest = data_dir() / ("rg.exe" if sys.platform == "win32" else "rg")
+    names = ("rg.exe", "rg")
+    with tempfile.TemporaryDirectory(prefix="search-rg-local-") as tmp:
+        found = ""
+        if src.is_file() and src.name.lower() in names:
+            found = str(src)
+        elif src.is_dir():
+            found = _find_named_file(src, names)
+        elif src.is_file():
+            if progress:
+                progress(0, 0, f"正在解开：{src}")
+            _extract_archive(src, Path(tmp))
+            found = _find_named_file(Path(tmp), names)
         if not found:
-            raise RuntimeError("压缩包里没有找到 rg.exe")
+            raise RuntimeError("这里面没有找到 rg。请选择 ripgrep 压缩包，或已经解压出来的 rg。")
         shutil.copy2(found, dest)
+    if sys.platform != "win32":
+        dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     if progress:
         progress(0, 0, f"rg 已放到 {dest}")
     return str(dest)
 
 
-def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
-    if sys.platform != "win32":
-        raise RuntimeError("自动下载 Poppler 目前只做了 Windows。Linux 可用 apt 安装 poppler-utils。")
+def install_poppler_from_path(path: str | Path, progress: Progress = None) -> str:
+    src = Path(path).expanduser().resolve()
+    if not src.exists():
+        raise RuntimeError(f"文件不存在：{src}")
     dest_dir = data_dir() / "poppler"
-    with tempfile.TemporaryDirectory(prefix="search-poppler-") as tmp:
-        zip_path = Path(tmp) / POPPLER_WINDOWS_ZIP
-        download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp)
-        found = _find_named_file(Path(tmp), ("pdftotext.exe", "pdftotext"))
+    names = ("pdftotext.exe", "pdftotext", "pdftoppm.exe", "pdftoppm")
+    with tempfile.TemporaryDirectory(prefix="search-poppler-local-") as tmp:
+        search_root = src
+        if src.is_file() and src.name.lower() in names:
+            search_root = src.parent
+        elif src.is_file():
+            if progress:
+                progress(0, 0, f"正在解开：{src}")
+            _extract_archive(src, Path(tmp))
+            search_root = Path(tmp)
+        found = _find_named_file(search_root, names)
         if not found:
-            raise RuntimeError("压缩包里没有找到 pdftotext.exe")
+            raise RuntimeError("这里面没有找到 pdftotext。请选择 Poppler 压缩包，或含有 pdftotext 的文件夹。")
         src_root = Path(found).parent
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
         shutil.copytree(src_root, dest_dir)
-    exe = find_pdftotext()
+    exe = _find_named_file(dest_dir, ("pdftotext.exe", "pdftotext"))
     if not exe:
-        raise RuntimeError("Poppler 已解压，但仍找不到 pdftotext.exe")
+        raise RuntimeError("已经复制，但仍找不到 pdftotext。")
+    if sys.platform != "win32":
+        Path(exe).chmod(Path(exe).stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     if progress:
         progress(0, 0, f"pdftotext 已就绪：{exe}")
     return exe
+
+
+def download_rg(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    url = _rg_download_url()
+    suffix = ".zip" if url.endswith(".zip") else ".tar.gz"
+    with tempfile.TemporaryDirectory(prefix="search-rg-") as tmp:
+        archive = Path(tmp) / f"rg{suffix}"
+        download_file(url, archive, progress=progress, proxy=proxy)
+        return install_rg_from_path(archive, progress=progress)
+
+
+def _download_poppler_linux(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
+        raise RuntimeError("这台电脑没法自动下载 Poppler。请选择已经下载的本地文件，窗口会装到用户目录。")
+    dest_dir = data_dir() / "poppler"
+    if progress:
+        progress(0, 0, "正在下载 Poppler 到用户目录…")
+    env = download_env(proxy)
+    packages = ["poppler-utils", "poppler-data"]
+    try:
+        out = subprocess.check_output(
+            ["apt-cache", "depends", "--important", "poppler-utils"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            text = line.strip()
+            if "libpoppler" in text and ":" in text:
+                name = text.split(":", 1)[1].strip()
+                if name and name not in packages:
+                    packages.append(name)
+    except (subprocess.SubprocessError, OSError):
+        packages.append("libpoppler147")
+    with tempfile.TemporaryDirectory(prefix="search-poppler-deb-") as tmp:
+        tmp_dir = Path(tmp)
+        extract_dir = tmp_dir / "extract"
+        extract_dir.mkdir()
+        for package in packages:
+            if progress:
+                progress(0, 0, f"下载 {package}")
+            try:
+                subprocess.check_call(
+                    ["apt-get", "download", package],
+                    cwd=tmp_dir,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError as exc:
+                if package == "poppler-data":
+                    continue
+                detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"下载 {package} 失败。{detail}\n请选择已经下载的本地文件。") from exc
+        debs = list(tmp_dir.glob("*.deb"))
+        if not debs:
+            raise RuntimeError("没有下载到 Poppler 软件包。请选择已经下载的本地文件。")
+        for deb in debs:
+            subprocess.check_call(["dpkg-deb", "-x", str(deb), str(extract_dir)])
+        found = _find_named_file(extract_dir, ("pdftotext", "pdftoppm"))
+        if not found:
+            raise RuntimeError("下载的软件包里没有 pdftotext。请选择已经下载的本地文件。")
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        (dest_dir / "lib").mkdir(parents=True)
+        lib_root = extract_dir / "usr" / "lib"
+        if lib_root.is_dir():
+            for path in lib_root.rglob("libpoppler*"):
+                if path.is_file():
+                    shutil.copy2(path, dest_dir / "lib" / path.name)
+        share_src = extract_dir / "usr" / "share" / "poppler"
+        if share_src.is_dir():
+            shutil.copytree(share_src, dest_dir / "share" / "poppler")
+        bin_dir = Path(found).parent
+        for name in ("pdftotext", "pdftoppm", "pdfinfo"):
+            real_bin = bin_dir / name
+            if real_bin.is_file():
+                binary = dest_dir / f"{name}.bin"
+                shutil.copy2(real_bin, binary)
+                binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                wrapper = dest_dir / name
+                wrapper.write_text(
+                    "#!/bin/sh\n"
+                    'HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)\n'
+                    'export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+                    'if [ -d "$HERE/share/poppler" ]; then\n'
+                    '  export POPPLER_DATADIR="$HERE/share/poppler"\n'
+                    "fi\n"
+                    f'exec "$HERE/{name}.bin" "$@"\n',
+                    encoding="utf-8",
+                )
+                wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        exe = dest_dir / "pdftotext"
+        if not exe.is_file():
+            raise RuntimeError("已经下载，但仍找不到 pdftotext。")
+        if progress:
+            progress(0, 0, f"pdftotext 已就绪：{exe}")
+        return str(exe)
+
+
+def download_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    if sys.platform == "win32":
+        with tempfile.TemporaryDirectory(prefix="search-poppler-") as tmp:
+            zip_path = Path(tmp) / POPPLER_WINDOWS_ZIP
+            download_file(POPPLER_WINDOWS_URL, zip_path, progress=progress, proxy=proxy)
+            return install_poppler_from_path(zip_path, progress=progress)
+    if sys.platform.startswith("linux"):
+        return _download_poppler_linux(progress=progress, proxy=proxy)
+    raise RuntimeError("请选择已经下载的本地文件，窗口会装到用户目录。")
 
 
 def missing_python_packages() -> list[str]:
@@ -284,6 +438,33 @@ def missing_python_packages() -> list[str]:
     return missing
 
 
+def install_python_from_path(path: str | Path, progress: Progress = None, proxy: Optional[str] = None) -> None:
+    src = Path(path).expanduser().resolve()
+    if not src.exists():
+        raise RuntimeError(f"文件不存在：{src}")
+    if getattr(sys, "frozen", False):
+        raise RuntimeError("打包后的程序已带上常用 Python 包。缺的包请重新打包，或改用 python search_gui.py。")
+    local_site().mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--target", str(local_site())]
+    if src.is_dir():
+        wheels = sorted(src.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError("这个文件夹里没有 .whl。请选择下载好的 Python 包文件。")
+        cmd.extend(str(item) for item in wheels)
+    elif src.suffix.lower() in {".whl", ".zip", ".tar.gz"}:
+        cmd.append(str(src))
+    else:
+        raise RuntimeError("请选择 .whl 文件，或放着这些文件的文件夹。")
+    env = download_env(proxy)
+    if progress:
+        progress(0, 0, f"正在安装：{src.name}")
+    try:
+        subprocess.check_call(cmd, env=env)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"安装 Python 包失败：{exc}") from exc
+    add_local_site()
+
+
 def install_python_packages(packages: list[str], progress: Progress = None, proxy: Optional[str] = None) -> None:
     if getattr(sys, "frozen", False):
         raise RuntimeError("打包后的程序已带上常用 Python 包。缺的包请重新打包，或改用 python search_gui.py。")
@@ -291,16 +472,9 @@ def install_python_packages(packages: list[str], progress: Progress = None, prox
         return
     local_site().mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--target", str(local_site()), *packages]
-    env = os.environ.copy()
-    chosen = resolve_download_proxy(proxy)
-    if chosen:
-        env["http_proxy"] = chosen
-        env["https_proxy"] = chosen
-        env["HTTP_PROXY"] = chosen
-        env["HTTPS_PROXY"] = chosen
-        if progress:
-            progress(0, 0, f"安装走代理：{chosen}")
+    env = download_env(proxy)
     if progress:
+        progress(0, 0, f"计划安装到：{local_site()}")
         progress(0, 0, "安装 " + "、".join(packages))
     try:
         subprocess.check_call(cmd, env=env)
@@ -332,29 +506,131 @@ def check_deps() -> list[str]:
     return lines
 
 
-def fix_deps(progress: Progress = None, proxy: Optional[str] = None) -> list[str]:
+def fix_deps(progress: Progress = None, proxy: Optional[str] = None, wanted: Optional[Iterable[str]] = None) -> list[str]:
     notes = []
+    want = set(wanted) if wanted is not None else {"python", "rg", "poppler", "libreoffice"}
     missing = missing_python_packages()
-    if missing:
+    if "python" in want and missing:
         if getattr(sys, "frozen", False):
             notes.append("打包程序里缺少：" + "、".join(missing))
         else:
+            if progress:
+                progress(0, 0, f"计划安装到：{local_site()}")
             install_python_packages(missing, progress=progress, proxy=proxy)
             notes.append("已安装 Python 包：" + "、".join(missing))
-    if sys.platform == "win32" and not find_rg():
-        download_rg(progress=progress, proxy=proxy)
-        notes.append("已下载 rg")
-    elif not find_rg():
-        notes.append("没有 rg。Linux 可执行：sudo apt install ripgrep")
-    if sys.platform == "win32" and not find_pdftotext():
-        download_poppler(progress=progress, proxy=proxy)
-        notes.append("已下载 Poppler")
-    elif not find_pdftotext():
-        notes.append("没有 pdftotext。Linux 可执行：sudo apt install poppler-utils")
-    if not find_soffice():
-        notes.append("没有 LibreOffice。请自行安装后再检查。")
+    if "rg" in want:
+        if find_rg():
+            notes.append("rg 已在")
+        else:
+            if progress:
+                dest = data_dir() / ("rg.exe" if sys.platform == "win32" else "rg")
+                if sys.platform.startswith("linux") and apt_package_available("ripgrep"):
+                    progress(0, 0, f"计划：先用 apt 安装 rg；不成再放到 {dest}")
+                else:
+                    progress(0, 0, f"计划安装到：{dest}")
+            auto_install_rg(progress=progress, proxy=proxy)
+            notes.append("已安装 rg")
+    if "poppler" in want:
+        if find_pdftotext():
+            notes.append("pdftotext 已在")
+        else:
+            if progress:
+                dest = data_dir() / "poppler"
+                if sys.platform.startswith("linux") and apt_package_available("poppler-utils"):
+                    progress(0, 0, f"计划：先用 apt 安装 Poppler；不成再放到 {dest}")
+                else:
+                    progress(0, 0, f"计划安装到：{dest}")
+            auto_install_poppler(progress=progress, proxy=proxy)
+            notes.append("已安装 Poppler")
+    if "libreoffice" in want and not find_soffice():
+        notes.append("没有 LibreOffice。请自行安装，或选择已经下载的安装包。")
     notes.extend(check_deps())
     return notes
+
+
+def apt_package_available(name: str) -> bool:
+    if not shutil.which("apt-cache"):
+        return False
+    try:
+        subprocess.check_call(
+            ["apt-cache", "show", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def apt_install(packages: list[str], progress: Progress = None) -> None:
+    if not packages:
+        return
+    if not shutil.which("apt-get"):
+        raise RuntimeError("没有 apt-get。")
+    cmd = ["apt-get", "install", "-y", *packages]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        if not shutil.which("pkexec"):
+            raise RuntimeError("请运行：sudo apt install " + " ".join(packages))
+        cmd = ["pkexec", "env", "DEBIAN_FRONTEND=noninteractive", *cmd]
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    if progress:
+        progress(0, 0, "apt 安装：" + " ".join(packages))
+    try:
+        subprocess.check_call(cmd, env=env)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"apt 安装失败：{exc}") from exc
+
+
+def auto_install_rg(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    found = find_rg()
+    if found:
+        return found
+    if sys.platform.startswith("linux") and apt_package_available("ripgrep"):
+        try:
+            apt_install(["ripgrep"], progress=progress)
+            found = find_rg()
+            if found:
+                return found
+        except RuntimeError as exc:
+            if progress:
+                progress(0, 0, f"{exc} 改下载到用户目录。")
+    return download_rg(progress=progress, proxy=proxy)
+
+
+def auto_install_poppler(progress: Progress = None, proxy: Optional[str] = None) -> str:
+    found = find_pdftotext()
+    if found:
+        return found
+    if sys.platform.startswith("linux") and apt_package_available("poppler-utils"):
+        try:
+            packages = ["poppler-utils"]
+            if apt_package_available("poppler-data"):
+                packages.append("poppler-data")
+            apt_install(packages, progress=progress)
+            found = find_pdftotext()
+            if found:
+                return found
+        except RuntimeError as exc:
+            if progress:
+                progress(0, 0, f"{exc} 改下载到用户目录。")
+    return download_poppler(progress=progress, proxy=proxy)
+
+
+def open_local_installer(path: str | Path) -> str:
+    target = Path(path).expanduser().resolve()
+    if not target.is_file():
+        raise RuntimeError(f"文件不存在：{target}")
+    if sys.platform == "win32":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise RuntimeError(f"请自己打开这个安装包：{target}")
+        subprocess.Popen([opener, str(target)])
+    return f"已打开安装包：{target}\n请按安装程序完成。装好后再点检查依赖。"
 
 
 def _cancelled(cancel: Cancel) -> bool:

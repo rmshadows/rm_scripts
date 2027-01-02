@@ -105,11 +105,9 @@ download_converter() {
 
 	echo "下载 $BIN_NAME（$OFD_CONVERTER_VERSION / linux-$arch）…"
 	echo "  $url"
-	local proxy="${PROXY_OPT:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-${all_proxy:-${ALL_PROXY:-}}}}}}}"
+	local proxy="${PROXY_OPT:-}"
 	if [[ -n "$proxy" ]]; then
 		proxy=$(normalize_proxy "$proxy")
-	elif (echo >/dev/tcp/127.0.0.1/10808) >/dev/null 2>&1; then
-		proxy="http://127.0.0.1:10808"
 	fi
 	if [[ -n "$proxy" ]]; then
 		echo "  代理 $proxy"

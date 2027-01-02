@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,7 +23,7 @@ import webbrowser
 from pathlib import Path
 
 APP_TITLE = "PDF 工具"
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.5"
 APP_AUTHOR = "rmshadows"
 REPO_URL = "https://github.com/rmshadows/rm_scripts"
 REPO_DIR = "Office/PDF_Tools"
@@ -173,6 +174,78 @@ def _pip_python() -> str:
     return sys.executable
 
 
+def _pip_env(proxy: str = "") -> dict:
+    env = os.environ.copy()
+    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env.pop(key, None)
+    chosen = (proxy or "").strip()
+    if chosen:
+        if chosen.isdigit():
+            chosen = f"http://127.0.0.1:{chosen}"
+        elif "://" not in chosen:
+            chosen = "http://" + chosen
+        env["http_proxy"] = chosen
+        env["https_proxy"] = chosen
+        env["HTTP_PROXY"] = chosen
+        env["HTTPS_PROXY"] = chosen
+    return env
+
+
+def _pip_install_cmd(extra: list[str]) -> list[str]:
+    py = _pip_python()
+    cmd = [py, "-m", "pip", "install", "--upgrade"]
+    if Path(py).resolve() == Path(sys.executable).resolve() and not (Path.home() / ".PythonVenv").exists():
+        target = _user_deps_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--target", str(target)])
+    cmd.extend(extra)
+    return cmd
+
+
+def install_runtime_packages(progress=None, proxy: str = "") -> None:
+    if getattr(sys, "frozen", False):
+        raise RuntimeError("打包后的程序已带上常用 Python 包。缺的包请重新打包，或改用 python pdf_gui.py。")
+    missing = _missing_runtime_packages()
+    if not missing:
+        return
+    req = HERE / "requirements.txt"
+    extra = ["-r", str(req)] if req.is_file() else missing
+    dest = str(_user_deps_dir()) if Path(_pip_python()).resolve() == Path(sys.executable).resolve() and not (Path.home() / ".PythonVenv").exists() else str(Path.home() / ".PythonVenv")
+    if progress:
+        progress("计划安装到：" + dest)
+        progress("正在安装 Python 包：" + "、".join(missing))
+    try:
+        subprocess.check_call(_pip_install_cmd(extra), env=_pip_env(proxy))
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"安装 Python 包失败：{exc}") from exc
+    _add_venv_site()
+
+
+def install_runtime_from_path(path: str, progress=None, proxy: str = "") -> None:
+    if getattr(sys, "frozen", False):
+        raise RuntimeError("打包后的程序已带上常用 Python 包。缺的包请重新打包，或改用 python pdf_gui.py。")
+    src = Path(path).expanduser().resolve()
+    if not src.exists():
+        raise RuntimeError(f"文件不存在：{src}")
+    if src.is_dir():
+        wheels = sorted(src.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError("这个文件夹里没有 .whl。请选择下载好的 Python 包文件。")
+        extra = [str(item) for item in wheels]
+    elif src.name.lower().endswith((".whl", ".zip", ".tar.gz")):
+        extra = [str(src)]
+    else:
+        raise RuntimeError("请选择 .whl 文件，或放着这些文件的文件夹。")
+    if progress:
+        progress(f"正在安装：{src.name}")
+    try:
+        subprocess.check_call(_pip_install_cmd(extra), env=_pip_env(proxy))
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"安装 Python 包失败：{exc}") from exc
+    _add_venv_site()
+
+
 def app_resource(name: str) -> Path:
     if getattr(sys, "frozen", False):
         return Path(getattr(sys, "_MEIPASS", HERE)) / name
@@ -315,7 +388,8 @@ def ensure_runtime_deps() -> None:
         return
     splash = None
     try:
-        splash = _show_install_splash("第一次运行，正在安装依赖：\n" + "、".join(missing))
+        dest = str(_user_deps_dir()) if Path(_pip_python()).resolve() == Path(sys.executable).resolve() and not (Path.home() / ".PythonVenv").exists() else str(Path.home() / ".PythonVenv")
+        splash = _show_install_splash("第一次运行，正在安装依赖：\n" + "、".join(missing) + "\n计划安装到：" + dest)
     except Exception:
         splash = None
     req = HERE / "requirements.txt"
@@ -329,8 +403,7 @@ def ensure_runtime_deps() -> None:
         cmd.extend(["-r", str(req)])
     else:
         cmd.extend(missing)
-    env = os.environ.copy()
-    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    env = _pip_env()
     try:
         subprocess.check_call(cmd, env=env)
     except Exception as exc:
@@ -537,6 +610,148 @@ _add_venv_site()
 import ofd_ops
 import pdf_ops
 
+
+def dialog_parent(root):
+    try:
+        grabbed = root.grab_current()
+        if grabbed is not None:
+            return grabbed.winfo_toplevel()
+    except Exception:
+        pass
+    try:
+        focused = root.focus_get()
+        if focused is not None:
+            return focused.winfo_toplevel()
+    except Exception:
+        pass
+    return root
+
+
+def present_dialog(win, parent) -> None:
+    try:
+        parent.grab_release()
+    except Exception:
+        pass
+    win.transient(parent)
+    win.lift()
+    try:
+        win.attributes("-topmost", True)
+
+        def clear_topmost() -> None:
+            try:
+                if win.winfo_exists():
+                    win.attributes("-topmost", False)
+            except Exception:
+                pass
+
+        win.after(120, clear_topmost)
+    except Exception:
+        pass
+    win.grab_set()
+    win.focus_force()
+
+    def restore(event) -> None:
+        if event.widget is not win or not parent.winfo_exists():
+            return
+        try:
+            parent.lift()
+            parent.focus_set()
+            if isinstance(parent, tk.Toplevel):
+                parent.grab_set()
+        except Exception:
+            pass
+
+    win.bind("<Destroy>", restore, add="+")
+
+
+def _zenity_filters(filetypes) -> list[str]:
+    args: list[str] = []
+    for label, pattern in filetypes or ():
+        args.extend(["--file-filter", f"{label} | {pattern}"])
+    return args
+
+
+def _run_zenity(args: list[str]) -> str | None:
+    if not sys.platform.startswith("linux") or not shutil.which("zenity"):
+        return None
+    try:
+        proc = subprocess.run(["zenity", *args], text=True, capture_output=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def ask_open_file(parent, title: str, filetypes=None) -> str:
+    chosen = _run_zenity(["--file-selection", f"--title={title}", *_zenity_filters(filetypes)])
+    if chosen is not None:
+        return chosen
+    return filedialog.askopenfilename(parent=parent, title=title, filetypes=filetypes) or ""
+
+
+def ask_open_files(parent, title: str, filetypes=None) -> tuple[str, ...]:
+    chosen = _run_zenity(["--file-selection", "--multiple", "--separator=\n", f"--title={title}", *_zenity_filters(filetypes)])
+    if chosen is not None:
+        return tuple(line for line in chosen.splitlines() if line)
+    return tuple(filedialog.askopenfilenames(parent=parent, title=title, filetypes=filetypes) or ())
+
+
+def ask_directory(parent, title: str, initialdir: str = "") -> str:
+    args = ["--file-selection", "--directory", f"--title={title}"]
+    if initialdir:
+        args.append(f"--filename={initialdir.rstrip(os.sep) + os.sep}")
+    chosen = _run_zenity(args)
+    if chosen is not None:
+        return chosen
+    kwargs = {"parent": parent, "title": title}
+    if initialdir:
+        kwargs["initialdir"] = initialdir
+    return filedialog.askdirectory(**kwargs) or ""
+
+
+def ask_save_file(parent, title: str, defaultextension: str = "", filetypes=None, initialdir: str = "", initialfile: str = "") -> str:
+    args = ["--file-selection", "--save", "--confirm-overwrite", f"--title={title}"]
+    start = initialfile or ""
+    if initialdir:
+        start = os.path.join(initialdir, start) if start else initialdir.rstrip(os.sep) + os.sep
+    if start:
+        args.append(f"--filename={start}")
+    args.extend(_zenity_filters(filetypes))
+    chosen = _run_zenity(args)
+    if chosen is not None:
+        return chosen
+    kwargs = {"parent": parent, "title": title}
+    if defaultextension:
+        kwargs["defaultextension"] = defaultextension
+    if filetypes:
+        kwargs["filetypes"] = filetypes
+    if initialdir:
+        kwargs["initialdir"] = initialdir
+    if initialfile:
+        kwargs["initialfile"] = initialfile
+    return filedialog.asksaveasfilename(**kwargs) or ""
+
+
+def with_dialog_parent(root, fn):
+    parent = dialog_parent(root)
+    try:
+        parent.grab_release()
+    except Exception:
+        pass
+    try:
+        parent.lift()
+        return fn(parent)
+    finally:
+        if parent.winfo_exists():
+            try:
+                parent.lift()
+                parent.focus_force()
+                if isinstance(parent, tk.Toplevel):
+                    parent.grab_set()
+            except Exception:
+                pass
+
 CONFIG_PATH = Path(pdf_ops.user_config_dir()) / "gui.json"
 
 if __name__ == "__main__":
@@ -607,9 +822,7 @@ class PdfGui(_TkBase):
         self.recursive = tk.BooleanVar(value=bool(saved.get("recursive", False)))
         self.popup_on_done = tk.BooleanVar(value=load_popup_on_done())
         saved_proxy = str(saved.get("download_proxy") or "").strip()
-        if not saved_proxy and pdf_ops.resolve_download_proxy() == "http://127.0.0.1:10808":
-            saved_proxy = "http://127.0.0.1:10808"
-        self.download_proxy = tk.StringVar(value=saved_proxy)
+        self.download_proxy = tk.StringVar(value=saved_proxy if pdf_ops.normalize_proxy(saved_proxy) else "")
         self._log_cache = ""
         self._skip_session_save = False
         self._cancel = threading.Event()
@@ -1010,21 +1223,21 @@ class PdfGui(_TkBase):
 
         self.poppler_box = ttk.LabelFrame(panel, text="需要 Poppler", padding=self._px(10))
         self.poppler_text = self._help_text(self.poppler_box, pdf_ops.poppler_help_text())
-        self._proxy_row(self.poppler_box)
         links = ttk.Frame(self.poppler_box, style="Panel.TFrame")
         links.pack(fill=tk.X, pady=(self._px(8), 0))
+        self.poppler_download_btn = ttk.Button(links, text="下载 Poppler", style="Compact.TButton", command=self._download_poppler)
+        self.poppler_download_btn.pack(side=tk.LEFT)
         if sys.platform.startswith("win"):
-            self.poppler_download_btn = ttk.Button(links, text="下载 Poppler", style="Compact.TButton", command=self._download_poppler)
-            self.poppler_download_btn.pack(side=tk.LEFT)
             ttk.Button(links, text="Windows 下载页", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
                 side=tk.LEFT, padx=self._px(6)
             )
         else:
-            self.poppler_download_btn = None
-            ttk.Button(links, text="打开官网", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(side=tk.LEFT)
-            ttk.Button(links, text="Windows 下载", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_WINDOWS)).pack(
+            ttk.Button(links, text="打开官网", style="Compact.TButton", command=lambda: webbrowser.open(pdf_ops.POPPLER_HOME)).pack(
                 side=tk.LEFT, padx=self._px(6)
             )
+        ttk.Button(links, text="选择本地文件", style="Compact.TButton", command=lambda: self._install_local_dep("poppler")).pack(
+            side=tk.LEFT, padx=self._px(6)
+        )
         ttk.Button(links, text="打开放置目录", style="Compact.TButton", command=lambda: self._open_dep_dir(pdf_ops.user_poppler_dir())).pack(
             side=tk.LEFT, padx=self._px(6)
         )
@@ -1032,11 +1245,13 @@ class PdfGui(_TkBase):
 
         self.ofd_box = ttk.LabelFrame(panel, text="需要 ofd-converter", padding=self._px(10))
         self.ofd_text = self._help_text(self.ofd_box, ofd_ops.converter_help_text())
-        self._proxy_row(self.ofd_box)
         ofd_links = ttk.Frame(self.ofd_box, style="Panel.TFrame")
         ofd_links.pack(fill=tk.X, pady=(self._px(8), 0))
         self.ofd_download_btn = ttk.Button(ofd_links, text="下载转换器", style="Compact.TButton", command=self._download_ofd_converter)
         self.ofd_download_btn.pack(side=tk.LEFT)
+        ttk.Button(ofd_links, text="选择本地文件", style="Compact.TButton", command=lambda: self._install_local_dep("ofd")).pack(
+            side=tk.LEFT, padx=self._px(6)
+        )
         ttk.Button(ofd_links, text="打开发布页", style="Compact.TButton", command=lambda: webbrowser.open(ofd_ops.CONVERTER_RELEASES)).pack(
             side=tk.LEFT, padx=self._px(6)
         )
@@ -1717,12 +1932,26 @@ class PdfGui(_TkBase):
         box.bind("<Button-4>", on_wheel)
         box.bind("<Button-5>", on_wheel)
 
+    def _python_install_dest(self) -> str:
+        if Path(_pip_python()).resolve() == Path(sys.executable).resolve() and not (Path.home() / ".PythonVenv").exists():
+            return str(_user_deps_dir())
+        return str(Path.home() / ".PythonVenv")
+
+    def _install_plan_text(self) -> str:
+        lines = ["计划安装到：", f"Python 包：{self._python_install_dest()}"]
+        if sys.platform.startswith("linux") and pdf_ops.apt_package_available("poppler-utils"):
+            lines.append("Poppler：先用 apt 装到系统；不成再放到 " + pdf_ops.user_poppler_dir())
+        else:
+            lines.append("Poppler：" + pdf_ops.user_poppler_dir())
+        lines.append("OFD 转换器：" + ofd_ops.user_converter_path())
+        return "\n".join(lines)
+
     def _proxy_row(self, parent) -> None:
         row = ttk.Frame(parent, style="Panel.TFrame")
         row.pack(fill=tk.X, pady=(self._px(8), 0))
-        ttk.Label(row, text="代理", style="Panel.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(row, textvariable=self.download_proxy, width=28).pack(side=tk.LEFT, padx=self._px(8))
-        ttk.Label(row, text="可填 10808 或 http://127.0.0.1:10808，空着则自动", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Label(row, text="代理（可选）", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(row, textvariable=self.download_proxy, width=22).pack(side=tk.LEFT, padx=self._px(8))
+        ttk.Label(row, text="没有就空着", style="Muted.TLabel").pack(side=tk.LEFT)
 
     def _open_dep_dir(self, path: str) -> None:
         os.makedirs(path, exist_ok=True)
@@ -1905,6 +2134,9 @@ class PdfGui(_TkBase):
         tool_row = ttk.Frame(box, style="Panel.TFrame")
         tool_row.pack(anchor=tk.W, pady=(0, self._px(14)))
         ttk.Button(tool_row, text="检测依赖环境", style="Compact.TButton", command=self._check_dependencies).pack(side=tk.LEFT)
+        ttk.Button(tool_row, text="安装依赖", style="Compact.TButton", command=self._open_dep_installer).pack(
+            side=tk.LEFT, padx=(self._px(8), 0)
+        )
         ttk.Button(tool_row, text="显示本机数据", style="Compact.TButton", command=self._show_local_data).pack(
             side=tk.LEFT, padx=(self._px(8), 0)
         )
@@ -1925,13 +2157,13 @@ class PdfGui(_TkBase):
         x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
         y = max(self._px(24), self.winfo_rooty() + max(0, (self.winfo_height() - height) // 3))
         win.geometry(f"{width}x{height}+{x}+{y}")
-        win.grab_set()
-        win.focus_set()
+        present_dialog(win, self)
 
     def _show_report(self, title: str, text: str) -> None:
-        win = tk.Toplevel(self)
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
         win.title(title)
-        win.transient(self)
+        win.transient(parent)
         win.configure(bg=COLORS["panel"])
         box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(16))
         box.pack(fill=tk.BOTH, expand=True)
@@ -1957,8 +2189,7 @@ class PdfGui(_TkBase):
         x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
         y = max(self._px(24), self.winfo_rooty() + self._px(40))
         win.geometry(f"{width}x{height}+{x}+{y}")
-        win.grab_set()
-        win.focus_set()
+        present_dialog(win, parent)
 
     def _dependency_report(self) -> str:
         lines = ["依赖环境检测：", ""]
@@ -1988,28 +2219,292 @@ class PdfGui(_TkBase):
     def _check_dependencies(self) -> None:
         self._show_report("检测依赖环境", self._dependency_report())
 
+    def _local_dep_hint(self, kind: str) -> tuple[str, str, str, list[tuple[str, str]], bool]:
+        if kind == "python":
+            return (
+                "请选择已经下载好的 Python 包",
+                "可以选 .whl 文件，或者放着这些 .whl 的文件夹。\n常见名字像 pypdf-*.whl、Pillow-*.whl。",
+                "请选择 Python 包文件",
+                [("Python 包", "*.whl *.zip *.tar.gz"), ("全部文件", "*.*")],
+                True,
+            )
+        if kind == "poppler":
+            if sys.platform.startswith("win"):
+                detail = (
+                    f"可以选压缩包 {pdf_ops.POPPLER_WINDOWS_ZIP}，\n"
+                    "或者解压后的文件夹，或者里面的 pdftoppm.exe。"
+                )
+            else:
+                detail = "可以选含有 pdftoppm 的压缩包或文件夹，或者 pdftoppm 程序本身。"
+            return (
+                "请选择已经下载好的 Poppler",
+                detail,
+                "请选择 Poppler 压缩包或 pdftoppm",
+                [("压缩包或程序", "*.zip *.tar *.tar.gz *.tgz *.tar.xz *.deb *.exe"), ("全部文件", "*.*")],
+                True,
+            )
+        try:
+            asset = ofd_ops.detect_asset()
+        except Exception:
+            asset = "ofd-converter 压缩包"
+        return (
+            "请选择已经下载好的 ofd-converter",
+            f"可以选压缩包 {asset}，\n或者解压后的文件夹，或者 {ofd_ops.converter_bin_name()} 程序本身。",
+            "请选择 ofd-converter 压缩包或程序",
+            [("压缩包或程序", "*.zip *.tar *.tar.gz *.tgz *.tar.xz *.exe"), ("全部文件", "*.*")],
+            True,
+        )
+
+    def _pick_local_path(self, kind: str) -> str:
+        heading, detail, file_title, filetypes, allow_dir = self._local_dep_hint(kind)
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
+        win.title("选择本地文件")
+        win.configure(bg=COLORS["panel"])
+        box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(16))
+        box.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(box, text=heading, style="Panel.TLabel").pack(anchor=tk.W)
+        ttk.Label(box, text=detail, style="Muted.TLabel", wraplength=self._px(420), justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(self._px(8), self._px(12))
+        )
+        chosen = {"path": ""}
+
+        def pick_file() -> None:
+            win.grab_release()
+            chosen["path"] = with_dialog_parent(self, lambda owner: ask_open_file(owner, file_title, filetypes))
+            win.destroy()
+
+        def pick_dir() -> None:
+            win.grab_release()
+            chosen["path"] = with_dialog_parent(self, lambda owner: ask_directory(owner, "请选择解压后的文件夹"))
+            win.destroy()
+
+        row = ttk.Frame(box, style="Panel.TFrame")
+        row.pack(anchor=tk.E)
+        ttk.Button(row, text="选择文件", style="Accent.TButton", command=pick_file).pack(side=tk.LEFT)
+        if allow_dir:
+            ttk.Button(row, text="选择文件夹", style="Compact.TButton", command=pick_dir).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        ttk.Button(row, text="取消", style="Compact.TButton", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(460))
+        height = max(win.winfo_reqheight(), self._px(180))
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        present_dialog(win, parent)
+        self.wait_window(win)
+        return chosen["path"]
+
+    def _dep_status_text(self, kind: str) -> str:
+        if kind == "python":
+            missing = _missing_runtime_packages()
+            return "已齐" if not missing else "缺少 " + "、".join(missing)
+        if kind == "poppler":
+            found = pdf_ops.find_pdftoppm()
+            return f"已找到  {found}" if found else "未找到"
+        if kind == "ofd":
+            found = ofd_ops.find_converter()
+            return f"已找到  {found}" if found else "未找到"
+        return ""
+
+    def _open_dep_installer(self) -> None:
+        parent = dialog_parent(self)
+        win = tk.Toplevel(parent)
+        win.title("安装依赖")
+        win.transient(parent)
+        win.configure(bg=COLORS["panel"])
+        box = ttk.Frame(win, style="Panel.TFrame", padding=self._px(16))
+        box.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            box,
+            text="勾选要安装的项目。优先自动安装。Linux 上 apt 仓库有的会先用 apt，这时会要管理员密码。已经下载好的压缩包、程序或文件夹，可以选本地文件，窗口会装到指定目录。",
+            style="Panel.TLabel",
+            wraplength=self._px(520),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            box,
+            text=self._install_plan_text(),
+            style="Muted.TLabel",
+            wraplength=self._px(520),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(self._px(6), self._px(8)))
+        self._proxy_row(box)
+
+        items = (
+            ("python", "Python 包", "窗口运行需要"),
+            ("poppler", "Poppler", "PDF 转图片、转图片版 PDF 需要"),
+            ("ofd", "ofd-converter", "OFD 功能需要"),
+        )
+        checks: dict[str, tk.BooleanVar] = {}
+        status_labels: dict[str, ttk.Label] = {}
+        for key, title, hint in items:
+            row = ttk.Frame(box, style="Panel.TFrame")
+            row.pack(fill=tk.X, pady=self._px(4))
+            missing = self._dep_status_text(key) != "已齐" and not self._dep_status_text(key).startswith("已找到")
+            var = tk.BooleanVar(value=missing)
+            checks[key] = var
+            ttk.Checkbutton(row, text=title, variable=var).pack(side=tk.LEFT)
+            ttk.Label(row, text=hint, style="Muted.TLabel").pack(side=tk.LEFT, padx=(self._px(8), 0))
+            status = ttk.Label(row, text=self._dep_status_text(key), style="Muted.TLabel")
+            status.pack(side=tk.LEFT, padx=(self._px(8), 0))
+            status_labels[key] = status
+            ttk.Button(row, text="选择本地文件", style="Compact.TButton", command=lambda item=key: self._install_local_dep(item, win, status_labels)).pack(
+                side=tk.RIGHT
+            )
+
+        status_line = ttk.Label(box, text="", style="Muted.TLabel", wraplength=self._px(520), justify=tk.LEFT)
+        status_line.pack(anchor=tk.W, pady=(self._px(10), 0))
+        btns = ttk.Frame(box, style="Panel.TFrame")
+        btns.pack(anchor=tk.E, pady=(self._px(12), 0))
+        auto_btn = ttk.Button(
+            btns,
+            text="自动安装勾选项",
+            style="Accent.TButton",
+            command=lambda: self._auto_install_checked(checks, status_labels, status_line, auto_btn),
+        )
+        auto_btn.pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", style="Compact.TButton", command=win.destroy).pack(side=tk.LEFT, padx=(self._px(8), 0))
+        win.update_idletasks()
+        width = max(win.winfo_reqwidth(), self._px(560))
+        height = min(max(win.winfo_reqheight(), self._px(280)), self.winfo_screenheight() - self._px(80))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        y = max(self._px(24), self.winfo_rooty() + self._px(40))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        present_dialog(win, parent)
+
+    def _refresh_dep_labels(self, status_labels: dict | None) -> None:
+        if not status_labels:
+            return
+        for key, label in status_labels.items():
+            if label.winfo_exists():
+                label.configure(text=self._dep_status_text(key))
+        self._refresh_poppler()
+        self._refresh_ofd()
+
+    def _install_local_dep(self, kind: str, parent=None, status_labels=None) -> None:
+        if self.busy:
+            return
+        path = self._pick_local_path(kind)
+        if not path:
+            return
+        self.busy = True
+        self.start_btn.configure(state=tk.DISABLED)
+        self._append(f"正在从本地安装：{path}")
+        proxy = self._current_proxy()
+
+        def work() -> None:
+            def progress(message: str, current=None, total=None) -> None:
+                self.after(0, self._on_progress, message, current, total)
+
+            try:
+                if kind == "python":
+                    install_runtime_from_path(path, progress=progress, proxy=proxy)
+                    message = "Python 包已安装。若窗口仍提示缺少，请关掉后重新打开。"
+                elif kind == "poppler":
+                    dest = pdf_ops.install_poppler_from_path(path, progress=progress)
+                    message = f"Poppler 已就绪：{dest}"
+                else:
+                    dest = ofd_ops.install_converter_from_path(path, progress=progress)
+                    message = f"转换器已就绪：{dest}"
+                self.after(0, self._local_dep_done, True, message, status_labels)
+            except Exception as exc:
+                self.after(0, self._local_dep_done, False, str(exc), status_labels)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _local_dep_done(self, ok: bool, message: str, status_labels=None) -> None:
+        self.busy = False
+        self.start_btn.configure(state=tk.NORMAL)
+        self._append(message)
+        self._refresh_dep_labels(status_labels)
+        if ok:
+            messagebox.showinfo(APP_TITLE, message, parent=dialog_parent(self))
+        else:
+            messagebox.showerror(APP_TITLE, message, parent=dialog_parent(self))
+
+    def _auto_install_checked(self, checks, status_labels, status_line, auto_btn) -> None:
+        if self.busy:
+            return
+        wanted = [key for key, var in checks.items() if var.get()]
+        if not wanted:
+            messagebox.showinfo(APP_TITLE, "请先勾选要安装的项目。", parent=dialog_parent(self))
+            return
+        self.busy = True
+        auto_btn.configure(state=tk.DISABLED)
+        self.start_btn.configure(state=tk.DISABLED)
+        status_line.configure(text=self._install_plan_text())
+        proxy = self._current_proxy() or None
+
+        def work() -> None:
+            notes = []
+
+            def progress(message: str, current=None, total=None) -> None:
+                self.after(0, self._on_progress, message, current, total)
+                self.after(0, status_line.configure, {"text": message})
+
+            try:
+                if "python" in wanted:
+                    if not _missing_runtime_packages():
+                        notes.append("Python 包已齐")
+                    else:
+                        install_runtime_packages(progress=progress, proxy=proxy or "")
+                        notes.append("Python 包已安装。若窗口仍提示缺少，请关掉后重新打开。")
+                if "poppler" in wanted:
+                    if pdf_ops.find_pdftoppm():
+                        notes.append("Poppler 已在")
+                    else:
+                        dest = pdf_ops.download_poppler(progress=progress, proxy=proxy)
+                        notes.append(f"Poppler 已就绪：{dest}")
+                if "ofd" in wanted:
+                    if ofd_ops.find_converter():
+                        notes.append("OFD 转换器已在")
+                    else:
+                        dest = ofd_ops.download_converter(progress=progress, proxy=proxy)
+                        notes.append(f"转换器已就绪：{dest}")
+                self.after(0, self._auto_install_done, True, "\n".join(notes), status_labels, status_line, auto_btn)
+            except Exception as exc:
+                self.after(0, self._auto_install_done, False, str(exc), status_labels, status_line, auto_btn)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_install_done(self, ok: bool, message: str, status_labels, status_line, auto_btn) -> None:
+        self.busy = False
+        self.start_btn.configure(state=tk.NORMAL)
+        if auto_btn.winfo_exists():
+            auto_btn.configure(state=tk.NORMAL)
+        if status_line.winfo_exists():
+            status_line.configure(text=message)
+        self._append(message)
+        self._refresh_dep_labels(status_labels)
+        if ok:
+            messagebox.showinfo(APP_TITLE, message, parent=dialog_parent(self))
+        else:
+            messagebox.showerror(APP_TITLE, message, parent=dialog_parent(self))
+
     def _show_local_data(self) -> None:
         self._show_report("本机数据", pdf_ops.local_data_report())
 
     def _cleanup_user_data(self) -> None:
         paths = pdf_ops.leftover_paths()
         if not paths:
-            messagebox.showinfo(APP_TITLE, "当前没有要清理的本机数据。")
+            messagebox.showinfo(APP_TITLE, "当前没有要清理的本机数据。", parent=dialog_parent(self))
             return
         detail = "\n".join(paths)
         if not messagebox.askyesno(
             APP_TITLE,
             "将删除下载的转换器、Poppler、自动安装的依赖和窗口设置。\n不会动你的 PDF。\n\n" + detail + "\n\n要清除吗？",
+            parent=dialog_parent(self),
         ):
             return
         try:
             removed = pdf_ops.cleanup_user_data()
         except OSError as exc:
-            messagebox.showerror(APP_TITLE, f"清理失败：{exc}")
+            messagebox.showerror(APP_TITLE, f"清理失败：{exc}", parent=dialog_parent(self))
             return
         self._skip_session_save = True
         self._append("已清理本机数据：\n" + "\n".join(removed))
-        messagebox.showinfo(APP_TITLE, "已清理本机数据。")
+        messagebox.showinfo(APP_TITLE, "已清理本机数据。", parent=dialog_parent(self))
         self._refresh_poppler()
         self._refresh_ofd()
 
@@ -2148,15 +2643,15 @@ class PdfGui(_TkBase):
 
     def _browse_files(self) -> None:
         kind = self.func.get()
-        paths = filedialog.askopenfilenames(
-            title="选择文件",
-            filetypes=FILE_TYPES.get(kind, DEFAULT_FILE_TYPES),
+        paths = with_dialog_parent(
+            self,
+            lambda parent: ask_open_files(parent, "选择文件", FILE_TYPES.get(kind, DEFAULT_FILE_TYPES)),
         )
         if paths:
             self._set_inputs(list(paths))
 
     def _browse_folder(self) -> None:
-        path = filedialog.askdirectory(title="选择输入文件夹")
+        path = with_dialog_parent(self, lambda parent: ask_directory(parent, "选择输入文件夹"))
         if path:
             self._set_inputs([path])
 
@@ -2170,13 +2665,17 @@ class PdfGui(_TkBase):
         save_file = kind in PDF_OUTPUT or (kind not in MANY_OUTPUT and single_file)
         if save_file:
             ext = self._output_ext()
-            path = filedialog.asksaveasfilename(
-                title="保存文件",
-                defaultextension=ext,
-                filetypes=[(ext.lstrip(".").upper(), f"*{ext}"), ("全部", "*.*")],
+            path = with_dialog_parent(
+                self,
+                lambda parent: ask_save_file(
+                    parent,
+                    "保存文件",
+                    defaultextension=ext,
+                    filetypes=[(ext.lstrip(".").upper(), f"*{ext}"), ("全部", "*.*")],
+                ),
             )
         else:
-            path = filedialog.askdirectory(title="选择输出文件夹")
+            path = with_dialog_parent(self, lambda parent: ask_directory(parent, "选择输出文件夹"))
         if path:
             self.output_path.set(path)
             self._save_session()

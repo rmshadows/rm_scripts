@@ -98,7 +98,7 @@ kvm-guide
 | 打开 | 启动虚拟机并弹出画面。会先打开 `default` 网络，虚拟机跟着这台电脑上网 |
 | 关闭 | 正常关机。强制断电不在这里 |
 | 新建 | 先选 Linux 或 Windows，再填名字、内存、硬盘，选 ISO 和存放位置。Windows 11 会用 UEFI 和 TPM |
-| 共享文件夹 | 虚拟机必须已关闭。默认打开 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/Share`，也可选 `/mnt/Share`。完成后给出虚拟机内要执行的命令，并可尝试自动挂载 |
+| 共享文件夹 | 虚拟机必须已关闭。默认打开 `~/VM_Share`。Linux 默认挂到 `/media/用户名/Share`，也可选 `/mnt/Share`。Windows 默认挂成 `Z:`，并可代理下载 VirtIO / WinFsp 后尝试自动设置 |
 
 快照、网桥、加硬盘、磁盘**移动 / 复制成副本**、改 libvirt 连接，只在管理员的 `kvm.sh` 里。
 
@@ -113,9 +113,9 @@ kvm-guide
 | 该机 `5`～`7` | 创建 / 恢复 / 删除快照 |
 | 该机 `8`～`9` | 移动到其他存储池、复制到其他存储池 |
 | 该机页上方 | 先显示固件、系统盘、网卡、显卡、TPM，以及共享、剪贴板是否已配置。操作按电源、快照、配置、磁盘、共享分类，序号不变 |
-| 该机 `10`～`11` | 共享文件夹、移除共享。会先显示当前配置，再问要不要改。默认宿主机目录 `~/VM_Share`。虚拟机里默认挂到 `/media/用户名/<标签>`，也可选 `/mnt/<标签>` |
+| 该机 `10`～`11` | 共享文件夹、移除共享。会先显示当前配置，再问要不要改。默认宿主机目录 `~/VM_Share`。Linux 默认挂到 `/media/用户名/<标签>`，也可选 `/mnt/<标签>`。Windows 问盘符，默认可挂成 `Z:` |
 | 该机 `e` | 改内存、CPU、固件、磁盘总线、网卡、显卡、TPM（需关机） |
-| 该机 `g` / `u` | 打印虚拟机里的挂载命令；尝试自动挂载共享 |
+| 该机 `g` / `u` | 打印虚拟机里的挂载步骤；尝试自动挂载共享。Windows 会下载驱动并尽量自动装好、挂上盘符 |
 | 该机 `s` | 先显示剪贴板是否已配置，未配置再询问是否打开 |
 | 该机 `f/a/n/v` | 强制断电、自启、网卡、只开画面 |
 | 首页 `n` | 新建向导 |
@@ -144,7 +144,7 @@ kvm-guide
 | `1-kvm_net.sh` | 网络管理 |
 | `2-kvm_disk.sh` | qcow2 磁盘 |
 | `3-kvm_vm.sh` | 电源与控制台 |
-| `4-kvm_share.sh` | 共享文件夹 (9p) |
+| `4-kvm_share.sh` | 共享文件夹（Linux 用 9p 或 virtiofs，Windows 用 virtiofs） |
 | `5-kvm_snapshot.sh` | 快照 |
 | `6-kvm_create.sh` | 新建 VM |
 | `kvm.local.conf` | 本地 URI 配置（gitignore，首次运行生成） |
@@ -270,16 +270,17 @@ sudo ./2-kvm_disk.sh migrate --copy -p KVM_W debian13 --name debian13-bak
 ### 4 — 共享 `4-kvm_share.sh`
 
 管理 libvirt XML 里的共享目录。默认宿主机路径是桌面用户的 **`~/VM_Share`**（`sudo kvm-manager` 时也是这个目录，不会建到 `/root`）。  
-宿主机加上共享之后，虚拟机里面还要挂载才能看到文件。默认挂到虚拟机里的 `/media/用户名/<标签>`，图形界面文件管理器侧栏能看到；配置时也可改成 `/mnt/<标签>`。脚本会打印 Guest 命令；虚拟机开着且装了 `qemu-guest-agent` 时，可以尝试自动挂载。
+宿主机加上共享之后，虚拟机里面还要挂载才能看到文件。Linux 默认挂到 `/media/用户名/<标签>`，图形界面文件管理器侧栏能看到；也可改成 `/mnt/<标签>`。Windows 挂成盘符，默认 `Z:`。脚本会打印来宾步骤；虚拟机开着且装了 `qemu-guest-agent` 时，可以尝试自动挂载。Windows 还可代理下载 `virtio-win` 和 WinFsp，并尽量自动安装、挂盘。
 
 | 命令 | 说明 |
 |------|------|
 | `status [VM]` | 先查看共享和剪贴板是否已配置 |
-| `list [VM]` | 列出共享；附一行 Linux 挂载示例 |
-| `add [VM] [宿主机路径] [Guest标签] [media\|mnt]` | 添加（需 VM 已关机）。路径默认 `~/VM_Share`，标签默认 `Share`。虚拟机里默认挂到 `/media/用户名/<标签>`，`mnt` 则挂到 `/mnt/<标签>` |
+| `list [VM]` | 列出共享；Linux 附挂载示例，Windows 附盘符命令 |
+| `add [VM] [宿主机路径] [Guest标签] [media\|mnt\|盘符]` | 添加（需 VM 已关机）。路径默认 `~/VM_Share`，标签默认 `Share`。Linux 默认 `/media/用户名/<标签>`；Windows 默认 `Z:` |
 | `remove [VM] <标签>` | 移除 |
-| `guide [VM]` | **完整 Guest 命令**（mount、fstab、剪贴板） |
-| `setup [--start] [--media\|--mnt] [VM]` | 尝试在 Guest 里自动挂载；`--start` 会先开机。默认 `--media` |
+| `guide [VM]` | **完整来宾步骤**（Linux mount / Windows 盘符、剪贴板） |
+| `setup [--start] [--media\|--mnt\|--letter Z:] [--proxy 10808] [VM]` | 尝试在来宾里自动挂载；`--start` 会先开机。Windows 会下载驱动并尽量自动设置 |
+| `drivers [--proxy 10808] [VM]` | 下载并挂上 Windows 共享所需的 VirtIO / WinFsp |
 | `spice [VM]` | 补 Spice 剪贴板 XML 通道（需 VM 已关机） |
 
 **Linux Guest 挂载示例**（标签 `Share` 须与 add 时一致）。默认挂到 `/media/用户名/Share`，这样图形界面的文件管理器侧栏能看到。也可以改挂 `/mnt/Share`。
@@ -294,6 +295,15 @@ sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /media/$USER/Share
 sudo mkdir -p /mnt/Share
 sudo mount -t 9p -o trans=virtio,version=9p2000.L,rw Share /mnt/Share
 ```
+
+**Windows Guest**：先装 WinFsp 和 VirtIO，再把标签挂成盘符。默认 `Z:`。
+
+```bat
+sc start VirtioFsSvc
+net use Z: \\?\VirtioFs\Share /persistent:yes
+```
+
+下载驱动可用代理，例如 `--proxy 10808`。
 
 **剪贴板**：宿主机用 **virt-viewer** 连接；Guest 内 `sudo apt install spice-vdagent && sudo systemctl enable --now spice-vdagent`。  
 新建 VM（`6-kvm_create.sh`）默认已带 Spice 通道；旧 VM 可用 `4-kvm_share.sh spice <VM>`。
@@ -415,7 +425,7 @@ A: 系统盘如果是 VirtIO，原版安装盘没有驱动。改成 SATA，或�
 A: 管理脚本打开的是已登记的虚拟机，不是任意 qcow2 文件。首页若列出「未登记的硬盘」，按 `d` 登记。不要用新建里的「导入」，那会复制一份并丢掉内部快照。
 
 **Q: 共享 add 了但 Guest 里看不到？**  
-A: 宿主机只是把目录交给虚拟机。Linux 里还要 mount。默认挂到 `/media/用户名/<标签>`，文件管理器侧栏能看到；挂在 `/mnt` 时侧栏通常不显示。可运行 `sudo ./4-kvm_share.sh guide <VM>` 看命令，或在虚拟机已启动且安装了 `qemu-guest-agent` 后运行 `sudo ./4-kvm_share.sh setup <VM>` 尝试自动挂载。
+A: 宿主机只是把目录交给虚拟机。Linux 里还要 mount。默认挂到 `/media/用户名/<标签>`，文件管理器侧栏能看到；挂在 `/mnt` 时侧栏通常不显示。Windows 要先装 WinFsp 和 VirtIO，再挂成盘符，默认 `Z:`。可运行 `sudo ./4-kvm_share.sh guide <VM>` 看来宾步骤，或在虚拟机已启动后运行 `sudo ./4-kvm_share.sh setup <VM>` 尝试自动设置。下载驱动可加 `--proxy 10808`。
 
 **Q: 剪贴板不工作？**  
 A: 需 virt-viewer + Guest 内 spice-vdagent + XML 有 spicevmc 通道（`4-kvm_share.sh spice <VM>`）。
