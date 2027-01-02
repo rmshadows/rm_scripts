@@ -11,15 +11,38 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _linux_tk_limited(python: str) -> bool:
-    script = (
-        "import tkinter as tk\n"
-        "from tkinter import font as tkfont\n"
-        "root = tk.Tk(); root.withdraw()\n"
-        "families = set(tkfont.families())\n"
-        "default = str(tkfont.nametofont('TkDefaultFont').actual().get('family', '')).lower()\n"
-        "root.destroy()\n"
-        "print('1' if len(families) < 200 or default in {'helvetica', 'fixed', 'clean'} else '0')\n"
-    )
+    """看 Tk 有没有链上 Xft。CI 没有显示器，不能开窗口检查字体。"""
+    script = r"""
+import os, subprocess, sys
+try:
+    import _tkinter
+except Exception:
+    print("1")
+    raise SystemExit
+paths = []
+so = getattr(_tkinter, "__file__", "")
+if so:
+    paths.append(so)
+seen = set()
+text = []
+while paths:
+    path = paths.pop()
+    if not path or path in seen or not os.path.isfile(path):
+        continue
+    seen.add(path)
+    try:
+        out = subprocess.check_output(["ldd", path], text=True, stderr=subprocess.STDOUT)
+    except Exception:
+        continue
+    text.append(out)
+    for line in out.splitlines():
+        if "libtk" in line and "=>" in line:
+            lib = line.split("=>", 1)[1].strip().split(" ", 1)[0]
+            if lib.startswith("/"):
+                paths.append(lib)
+blob = "\n".join(text)
+print("0" if ("libXft" in blob or "libfontconfig" in blob) else "1")
+"""
     out = subprocess.check_output([python, "-c", script], text=True).strip()
     return out == "1"
 
